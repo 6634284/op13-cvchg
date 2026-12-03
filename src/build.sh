@@ -22,6 +22,11 @@ set -eo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$HERE/.." && pwd)"
+# 允许通过未入库的 .local/build.env 提供本机内核树与 Python 路径
+if [ -f "$REPO_ROOT/.local/build.env" ]; then
+    # shellcheck disable=SC1091
+    . "$REPO_ROOT/.local/build.env"
+fi
 : "${KB:=}"
 if [ -z "${KT:-}" ] && [ -n "$KB" ]; then
     KT="$KB/android_kernel_common_oneplus_sm8750-oneplus-sm8750_b_16.0.0_oneplus_13"
