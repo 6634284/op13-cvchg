@@ -1,0 +1,14 @@
+src/build.sh
+  h_e6a7cc95575228 157
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "eba46317c5ad7b2594ca6b5b56d57e710d790b17",
+  "prompts": {},
+  "humans": {
+    "h_e6a7cc95575228": {
+      "author": "Codex <codex@local.invalid>"
+    }
+  }
+}
