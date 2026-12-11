@@ -1,0 +1,22 @@
+src/cvchg.c
+  h_e6a7cc95575228 158-159,163-166,177-179,189,200-213,249,251-281,292,296-300,304-306,308-309,313-332,335-336,355-362,372,395-397,421,447
+src/cvchg.sh
+  h_e6a7cc95575228 1182,1186-1192,1261-1269
+产物/cvchg/README.md
+  h_e6a7cc95575228 98
+产物/cvchg/bin/cvchg.sh
+  h_e6a7cc95575228 1182,1186-1192,1261-1269
+产物/cvchg/cvchg.conf
+  h_e6a7cc95575228 56
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "e8c9333d9a7f7a7072115b51d70769f080291b5b",
+  "prompts": {},
+  "humans": {
+    "h_e6a7cc95575228": {
+      "author": "Codex <codex@local.invalid>"
+    }
+  }
+}
