@@ -1,0 +1,18 @@
+src/cvchg.sh
+  h_e6a7cc95575228 519,528
+产物/cvchg/bin/cvchg.sh
+  h_e6a7cc95575228 519,528
+产物/cvchg/lib/common.sh
+  h_e6a7cc95575228 200
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "d09b07111b5df27ab83c3f8a013c0079418b1693",
+  "prompts": {},
+  "humans": {
+    "h_e6a7cc95575228": {
+      "author": "Codex <codex@local.invalid>"
+    }
+  }
+}
