@@ -1,0 +1,18 @@
+[package]
+name = "cvchg"
+version = "2.0.0"
+edition = "2021"
+rust-version = "1.80"
+publish = false
+license = "GPL-2.0-only"
+
+[[bin]]
+name = "cvchg"
+path = "src/rust/main.rs"
+
+[profile.release]
+opt-level = 3
+codegen-units = 1
+lto = true
+panic = "unwind"
+strip = "symbols"

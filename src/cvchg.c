@@ -212,6 +212,8 @@ static void ufcs_probe_vote(unsigned long votable, const char *client, u32 en, u
 }
 #endif /* CVCHG_ENABLE_UFCS_PROBE */
 
+static int cv_register_kprobe_mod(struct kprobe *kp, const char *mod_sym, const char *plain_sym);
+
 static int vote_pre(struct kprobe *kp, struct pt_regs *regs)
 {
 	const char *client = (const char *)regs->regs[1];	/* x1 = client name */
@@ -261,7 +263,7 @@ static int vote_pre(struct kprobe *kp, struct pt_regs *regs)
 }
 
 static struct kprobe vote_kp = {
-	.symbol_name = "vote",
+	.symbol_name = "oplus_chg_v2:vote",
 	.pre_handler = vote_pre,
 };
 
@@ -448,7 +450,7 @@ static bool cv_fingerprint(unsigned long fn, int *desc_off)
 		if (rn1 != 0 && !(base_mask & (1u << rn1)))	/* 基址必须为 x0 或其别名 */
 			continue;
 		o1 = (int)(((w[i] >> 10) & 0xFFFu) * 8);
-		if (o1 < 0x200 || o1 > 0x400)
+		if (o1 < 0x180 || o1 > 0x800)
 			continue;
 		{
 			u32 inner_mask = base_mask;
@@ -494,14 +496,18 @@ static bool cv_has_stride(unsigned long fn)
 	return false;
 }
 
-/* 返回 0 且 g_puc_addr 非 0 表示锚点解析成功 */
+/* 返回 0 且 g_puc_addr 非 0 表示锚点解析成功。
+ * 兼容 SM8750 (desc+0x38) 及启用 CONFIG_OPLUS_DYNAMIC_CONFIG_CHARGER 的 SM8850 (desc+0x40)：
+ * 自动探测候选偏移 {0x38, 0x40, 0x48, 0x30} 并结合入口/结构/步长三重指纹 fail-closed 校验。*/
 static int cv_resolve_puc(void)
 {
-	struct kprobe anchor = { .symbol_name = "puc2_strategy_register" };
-	unsigned long an, desc, gd;
-	int doff = 0;
+	static const unsigned long gd_offs[] = { 0x38, 0x40, 0x48, 0x30 };
+	struct kprobe anchor = { 0 };
+	unsigned long an, desc, gd = 0, matched_off = 0;
+	int doff = 0, i;
 
-	if (register_kprobe(&anchor)) {
+	if (cv_register_kprobe_mod(&anchor, "oplus_chg_v2:puc2_strategy_register",
+				   "puc2_strategy_register")) {
 		pr_err("cvchg: anchor puc2_strategy_register 不可解析\n");
 		return -ENOENT;
 	}
@@ -517,28 +523,32 @@ static int cv_resolve_puc(void)
 		pr_err("cvchg: anchor desc 解码失败 %#lx\n", desc);
 		return -EINVAL;
 	}
-	gd = puc_rd_u64((const void *)(desc + 0x38));
-	if (!kaddr_valid(gd) || (gd & 3)) {
-		pr_err("cvchg: anchor get_data 指针非法 %#lx\n", gd);
-		return -EINVAL;
+	for (i = 0; i < (int)ARRAY_SIZE(gd_offs); i++) {
+		unsigned long cand = puc_rd_u64((const void *)(desc + gd_offs[i]));
+		int cand_doff = 0;
+
+		if (!kaddr_valid(cand) || (cand & 3))
+			continue;
+		if (!puc_entry_ok(cv_rd32(cand)))
+			continue;
+		if (!cv_fingerprint(cand, &cand_doff))
+			continue;
+		if (!cv_has_stride(cand))
+			continue;
+		gd = cand;
+		doff = cand_doff;
+		matched_off = gd_offs[i];
+		break;
 	}
-	if (!puc_entry_ok(cv_rd32(gd))) {
-		pr_err("cvchg: anchor get_data 入口指纹不符 %#lx\n", gd);
-		return -EINVAL;
-	}
-	if (!cv_fingerprint(gd, &doff)) {
-		pr_err("cvchg: 结构偏移指纹未匹配\n");
-		return -EINVAL;
-	}
-	if (!cv_has_stride(gd)) {
-		pr_err("cvchg: 行步长指纹未匹配\n");
+	if (!gd) {
+		pr_err("cvchg: anchor get_data/指纹未匹配 (desc=%#lx)\n", desc);
 		return -EINVAL;
 	}
 	g_puc_addr = gd;
 	g_desc_off = doff;
 	g_ladder_src = 1;
-	pr_info("cvchg: anchor ok get_data=%px desc_off=%#x\n",
-		(void *)gd, g_desc_off);
+	pr_info("cvchg: anchor ok get_data=%px (desc+%#lx) desc_off=%#x\n",
+		(void *)gd, matched_off, g_desc_off);
 	return 0;
 }
 
@@ -781,17 +791,17 @@ static int puc_pre(struct kprobe *kp, struct pt_regs *regs)
 		return puc_skip(3, "num out of range", num, PUC_MAXROWS);
 
 	/* 全表逐行校验：
-	 * 行布局（共 0x14 = 20B，5×u32，离线 RE 确认）：
-	 *   row[0] (+0x00): target_curr (mA, 合法 0..12000)
+	 * 行布局（共 0x14 = 20B，5×u32，struct puc_strategy_data 源码确认）：
+	 *   row[0] (+0x00): target_vbus (mV, 合法 0..22000，兼容 11V/15V/20V)
 	 *   row[1] (+0x04): target_vbat (mV, 合法 3800..4700，逐行单调不减)
-	 *   row[2] (+0x08): step/exit 辅参 (合法 0..20000)
+	 *   row[2] (+0x08): target_ibus (mA, 合法 0..20000)
 	 *   row[3] (+0x0c): flags（仅低 3 位有效，末档 bit0 必须置 1）
-	 *   row[4] (+0x10): 保留/辅参
+	 *   row[4] (+0x10): target_time
 	 * 循环正常结束时，row[0..4] 即为末档行（num - 1）。*/
 	for (i = 0; i < (int)num; i++) {
 		puc_rd(row, (const void *)(rows + (unsigned long)i * PUC_ROW_SZ), PUC_ROW_SZ);
 		if (row[1] < 3800 || row[1] > 4700 || row[2] > 20000 ||
-		    row[0] > 12000 || (row[3] & ~7u))
+		    row[0] > 22000 || (row[3] & ~7u))
 			return puc_skip(4, "row range", num, row[1]);
 		if (i && row[1] < prev_vbat)
 			return puc_skip(5, "row order", num, row[1]);
@@ -1128,7 +1138,7 @@ static bool warm_scan_monitor_work(unsigned long fn, int *nh_out, int *def_out)
 					int doff = (int)(a64_imm12(wk) * 4);
 					int diff = nh_off - doff;
 
-					if (diff >= 0x20 && diff <= 0x60) {
+					if (diff >= 0x18 && diff <= 0x80) {
 						bool found = false;
 
 						for (j = 0; j < n_def; j++) {
@@ -1474,13 +1484,28 @@ static const struct kernel_param_ops warm_stat_ops = { .get = warm_stat_get };
 module_param_cb(warm_stat, &warm_stat_ops, NULL, 0444);
 MODULE_PARM_DESC(warm_stat, "read: u_ok u_cap u_act u_orig p_ok p_cap p_act p_orig calls patched skipped");
 
-/* 通过临时 kprobe 取符号地址（不依赖未导出 kallsyms_lookup_name） */
-static unsigned long warm_sym_addr(const char *name)
+/* 优先使用模块限定前缀（oplus_chg_v2:sym）防同名 LOCAL 符号撞车，失败时回退无前缀 */
+static int cv_register_kprobe_mod(struct kprobe *kp, const char *mod_sym, const char *plain_sym)
 {
-	struct kprobe probe = { .symbol_name = name };
+	int ret;
+
+	kp->addr = NULL;
+	kp->symbol_name = mod_sym;
+	ret = register_kprobe(kp);
+	if (ret == 0)
+		return 0;
+	kp->addr = NULL;
+	kp->symbol_name = plain_sym;
+	return register_kprobe(kp);
+}
+
+/* 通过临时 kprobe 取符号地址（不依赖未导出 kallsyms_lookup_name） */
+static unsigned long warm_sym_addr_mod(const char *mod_sym, const char *plain_sym)
+{
+	struct kprobe probe = { 0 };
 	unsigned long a;
 
-	if (register_kprobe(&probe))
+	if (cv_register_kprobe_mod(&probe, mod_sym, plain_sym))
 		return 0;
 	a = (unsigned long)probe.addr;
 	unregister_kprobe(&probe);
@@ -1495,18 +1520,24 @@ static void __init warm_init_hooks(void)
 	int delta;
 
 	/* ---- UFCS ---- */
-	fn_mon = warm_sym_addr("oplus_ufcs_monitor_work");
+	fn_mon = warm_sym_addr_mod("oplus_chg_v2:oplus_ufcs_monitor_work",
+				   "oplus_ufcs_monitor_work");
 	if (fn_mon && warm_scan_monitor_work(fn_mon, &g_ufcs_mon_nh, &g_ufcs_mon_def)) {
 		delta = g_ufcs_mon_nh - g_ufcs_mon_def;
-		if (register_kprobe(&warm_ufcs_mon_kp) == 0) {
+		if (cv_register_kprobe_mod(&warm_ufcs_mon_kp,
+					   "oplus_chg_v2:oplus_ufcs_monitor_work",
+					   "oplus_ufcs_monitor_work") == 0) {
 			warm_ufcs_mon_ok = true;
 			pr_info("cvchg: warm ufcs_mon @ %px (nh=%#x def=%#x delta=%#x)\n",
 				warm_ufcs_mon_kp.addr, g_ufcs_mon_nh, g_ufcs_mon_def, delta);
 		}
-		fn_aux = warm_sym_addr("oplus_ufcs_gauge_update_work");
+		fn_aux = warm_sym_addr_mod("oplus_chg_v2:oplus_ufcs_gauge_update_work",
+					   "oplus_ufcs_gauge_update_work");
 		if (fn_aux && warm_scan_sub10(fn_aux, &g_ufcs_gw_nh) && g_ufcs_gw_nh > delta) {
 			g_ufcs_gw_def = g_ufcs_gw_nh - delta;
-			if (register_kprobe(&warm_ufcs_gw_kp) == 0) {
+			if (cv_register_kprobe_mod(&warm_ufcs_gw_kp,
+						   "oplus_chg_v2:oplus_ufcs_gauge_update_work",
+						   "oplus_ufcs_gauge_update_work") == 0) {
 				warm_ufcs_gw_ok = true;
 				pr_info("cvchg: warm ufcs_gw  @ %px (nh=%#x def=%#x)\n",
 					warm_ufcs_gw_kp.addr, g_ufcs_gw_nh, g_ufcs_gw_def);
@@ -1517,18 +1548,24 @@ static void __init warm_init_hooks(void)
 	}
 
 	/* ---- PPS ---- */
-	fn_mon = warm_sym_addr("oplus_pps_monitor_work");
+	fn_mon = warm_sym_addr_mod("oplus_chg_v2:oplus_pps_monitor_work",
+				   "oplus_pps_monitor_work");
 	if (fn_mon && warm_scan_monitor_work(fn_mon, &g_pps_mon_nh, &g_pps_mon_def)) {
 		delta = g_pps_mon_nh - g_pps_mon_def;
-		if (register_kprobe(&warm_pps_mon_kp) == 0) {
+		if (cv_register_kprobe_mod(&warm_pps_mon_kp,
+					   "oplus_chg_v2:oplus_pps_monitor_work",
+					   "oplus_pps_monitor_work") == 0) {
 			warm_pps_mon_ok = true;
 			pr_info("cvchg: warm pps_mon  @ %px (nh=%#x def=%#x delta=%#x)\n",
 				warm_pps_mon_kp.addr, g_pps_mon_nh, g_pps_mon_def, delta);
 		}
-		fn_aux = warm_sym_addr("oplus_pps_charge_allow_check");
+		fn_aux = warm_sym_addr_mod("oplus_chg_v2:oplus_pps_charge_allow_check",
+					   "oplus_pps_charge_allow_check");
 		if (fn_aux && warm_scan_sub10(fn_aux, &g_pps_ac_nh) && g_pps_ac_nh > delta) {
 			g_pps_ac_def = g_pps_ac_nh - delta;
-			if (register_kprobe(&warm_pps_ac_kp) == 0) {
+			if (cv_register_kprobe_mod(&warm_pps_ac_kp,
+						   "oplus_chg_v2:oplus_pps_charge_allow_check",
+						   "oplus_pps_charge_allow_check") == 0) {
 				warm_pps_ac_ok = true;
 				pr_info("cvchg: warm pps_ac   @ %px (nh=%#x def=%#x)\n",
 					warm_pps_ac_kp.addr, g_pps_ac_nh, g_pps_ac_def);
@@ -1553,7 +1590,7 @@ static void __init warm_init_hooks(void)
  *      -2/-1: ldr  wR, [xOnlineRn, #online_off] ; cbz wR（解析 bcdev->usb_online 偏移）
  *       0   : mov  w0, #0x14 (0x52800280，msleep(20))
  * ==========================================================================*/
-#define PDO_SCAN_MAX_INSNS    512
+#define PDO_SCAN_MAX_INSNS    768
 #define A64_MOV_W0_WZR        0x2A1F03E0u
 #define A64_MOV_W0_NEG1       0x12800000u
 #define A64_MOV_W0_20         0x52800280u
@@ -1590,7 +1627,8 @@ static bool pdo_scan_adsp_ufcs_pdo_set(unsigned long fn)
 	int strb_cnt = 0, err_cnt = 0, loop_cnt = 0;
 	int ready_rn = -1, ready_imm = -1;
 	int online_rn = -1, online_off = -1;
-	int err_off = -1;
+	int err_offs[4];
+	int err_off = -1, loop_pos = -1;
 	bool has_exit = false;
 	int exit_imm = -1;
 	int i;
@@ -1608,12 +1646,13 @@ static bool pdo_scan_adsp_ufcs_pdo_set(unsigned long fn)
 			strb_cnt++;
 		}
 		if (w == A64_MOV_W0_NEG1) {
-			err_off = i * 4;
+			if (err_cnt < 4)
+				err_offs[err_cnt] = i * 4;
 			err_cnt++;
 		}
 	}
 
-	if (strb_cnt != 1 || err_cnt != 1 || ready_rn < 19 || ready_rn > 28 || err_off <= 0)
+	if (strb_cnt != 1 || err_cnt < 1 || err_cnt > 2 || ready_rn < 19 || ready_rn > 28)
 		return false;
 
 	for (i = 4; i < n_insns; i++) {
@@ -1658,10 +1697,28 @@ static bool pdo_scan_adsp_ufcs_pdo_set(unsigned long fn)
 				}
 			}
 		}
+		loop_pos = i * 4;
 		loop_cnt++;
 	}
 
 	if (loop_cnt != 1)
+		return false;
+
+	if (err_cnt == 1) {
+		err_off = err_offs[0];
+	} else {
+		/* 新版 oplus_hal_adsp.c 存在两处 return -1（写属性失败 / 等待超时）：
+		 * 优先选取位于 msleep(20) 等待循环之后的超时返回点。 */
+		for (i = err_cnt - 1; i >= 0; i--) {
+			if (err_offs[i] > loop_pos) {
+				err_off = err_offs[i];
+				break;
+			}
+		}
+		if (err_off <= 0)
+			err_off = err_offs[err_cnt - 1];
+	}
+	if (err_off <= 0)
 		return false;
 
 	g_pdo_err_off    = err_off;
@@ -1772,7 +1829,8 @@ MODULE_PARM_DESC(pdo_stat, "read: ok err_off ready_rn ready_imm online_off has_e
 
 static void __init pdo_init_hook(void)
 {
-	unsigned long fn = warm_sym_addr("oplus_chg_adsp_ufcs_pdo_set");
+	unsigned long fn = warm_sym_addr_mod("oplus_chg_v2:oplus_chg_adsp_ufcs_pdo_set",
+					     "oplus_chg_adsp_ufcs_pdo_set");
 	int ret;
 
 	if (!fn || !pdo_scan_adsp_ufcs_pdo_set(fn)) {
@@ -1813,20 +1871,21 @@ static int __init cvchg_init(void)
 
 	/* 钩子 A：阶梯末档改写。先确定注入点（锚点自定位 / 手工 delta） */
 	if (ladder_dup_delta > 0) {
-		puc_kp.symbol_name = "puc_strategy_get_data";
 		puc_kp.offset = (unsigned int)ladder_dup_delta;
 		g_ladder_src = 2;
 		pr_warn("cvchg: 使用手工 delta %#x\n", ladder_dup_delta);
+		ret = cv_register_kprobe_mod(&puc_kp, "oplus_chg_v2:puc_strategy_get_data",
+					     "puc_strategy_get_data");
 	} else if (cv_resolve_puc() == 0 && g_puc_addr) {
 		puc_kp.symbol_name = NULL;
 		puc_kp.offset = 0;
 		puc_kp.addr = (kprobe_opcode_t *)g_puc_addr;
+		ret = register_kprobe(&puc_kp);
 	} else {
 		pr_err("cvchg: 跨版本锚点解析失败，puc 阶梯改写不启用（fail-closed）\n");
 		goto puc_skip;
 	}
 
-	ret = register_kprobe(&puc_kp);
 	if (!ret) {
 		puc_kp_ok = true;
 		if (!puc_entry_ok((u32)puc_kp.opcode))
@@ -1839,7 +1898,7 @@ static int __init cvchg_init(void)
 puc_skip:;
 
 	/* 钩子 B：满充票拦截 */
-	ret = register_kprobe(&vote_kp);
+	ret = cv_register_kprobe_mod(&vote_kp, "oplus_chg_v2:vote", "vote");
 	if (!ret) {
 		vote_kp_ok = true;
 		pr_info("cvchg: vote kprobe @ %px (full_hook=%d)\n", vote_kp.addr, full_hook);

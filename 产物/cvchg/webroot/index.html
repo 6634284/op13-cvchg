@@ -14,7 +14,7 @@
   </style>
   <script>try{var _t=localStorage.getItem("cvchg_theme");if(_t==="dark"||_t==="light")document.documentElement.setAttribute("data-theme",_t);}catch(e){}</script>
   <link rel="stylesheet" href="https://mui.kernelsu.org/internal/insets.css">
-  <link rel="stylesheet" href="style.css?v=40">
+  <link rel="stylesheet" href="style.css?v=41">
 </head>
 <body>
   <div class="busybar" id="busyBar" hidden><span></span></div>
@@ -30,7 +30,7 @@
         </div>
         <div class="title-wrap">
           <h1>恒压充电模块</h1>
-          <p class="subtitle">PJZ110 <span class="dot">·</span> <span id="verText">—</span></p>
+          <p class="subtitle"><span id="modelText">PJZ110</span> <span class="dot">·</span> <span id="verText">—</span></p>
         </div>
       </div>
       <div class="topbar-actions">
@@ -566,18 +566,19 @@
         <div class="card-head">
           <div>
             <h2>进程与内核钩子</h2>
-            <p>运行守护与 kprobe 拦截计数</p>
+            <p>Rust 守护进程与 kprobe 拦截计数</p>
           </div>
         </div>
         <div class="kv-grid">
-          <div class="kv-cell"><span>service.sh PID</span><b id="pidSvc">—</b></div>
-          <div class="kv-cell"><span>cvchg.sh PID</span><b id="pidZw">—</b></div>
-          <div class="kv-cell"><span>charger_wait PID</span><b id="pidCw">—</b></div>
+          <div class="kv-cell"><span>cvchg service PID</span><b id="pidSvc">—</b></div>
+          <div class="kv-cell"><span>cvchg run PID</span><b id="pidZw">—</b></div>
+          <div class="kv-cell"><span>cvchg wait PID</span><b id="pidCw">—</b></div>
           <div class="kv-cell"><span>电池 SOH / 容量</span><b id="battSoh">—</b></div>
           <div class="kv-cell"><span>WARM 温区 (44→50°C)</span><b id="warmState">—</b></div>
           <div class="kv-cell"><span>满充票拦截 (full)</span><b id="fullHookState">—</b></div>
           <div class="kv-cell"><span>阶梯钩子 (ladder)</span><b id="ladderState">—</b></div>
-          <div class="kv-cell"><span>掉 5V / 重接管</span><b id="dropState">—</b></div>
+          <div class="kv-cell"><span>UFCS PDO 自愈 (pdo)</span><b id="pdoState">—</b></div>
+          <div class="kv-cell kv-span"><span>掉 5V / 重接管</span><b id="dropState">—</b></div>
         </div>
       </section>
 
@@ -732,6 +733,6 @@
   </div>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="app.js?v=47"></script>
+  <script src="app.js?v=49"></script>
 </body>
 </html>

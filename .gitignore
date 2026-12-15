@@ -11,6 +11,7 @@
 
 # build dirs / caches
 /build/
+/target/
 /脚本/__pycache__/
 **/__pycache__/
 *.pyc

@@ -8,13 +8,15 @@
 - **Pre-commit 门禁**：仓库已挂载 `.git/hooks/pre-commit`，提交前自动校验 `noreply` 邮箱、禁止目录及暂存区敏感信息。
 
 ## 2. 目录与构建环境
-- 核心源码：`src/cvchg.c`、`src/charger_wait.c`、`src/cvchg.sh`、`src/build.sh`
-- 模块打包目录：`产物/cvchg/`（`产物/cvchg/bin/cvchg.sh` 需与 `src/cvchg.sh` 保持字节一致）
-- 本机外部内核树与含 `pyelftools` 的 Python 路径通过未入库的 `.local/build.env`（`KB`、`PYTHON_ELF`）自动加载，禁止在 `src/build.sh` 中硬编码本机绝对路径。
+- 核心源码：`src/cvchg.c`、`src/rust/`（零依赖 Rust 统一二进制，替代旧版 Shell+C 主控）、`src/build.sh`、`Cargo.toml`、`.cargo/config.toml`
+- 历史归档：`src/legacy-shell/`（`v1.24.5` 旧版 Shell + `charger_wait.c` 控制器留档，不参与构建打包）
+- 模块打包目录：`产物/cvchg/`（由 `bin/cvchg` 静态二进制、`bin/cvchg.ko`、薄包装 `.sh` 与 `webroot/` 组成）
+- 本机外部内核树与含 `pyelftools` 的 Python 路径通过未入库的 `.local/build.env`（`KB`、`PYTHON_ELF`）自动加载，禁止在 `src/build.sh` 中硬编码本机绝对路径；Rust 交叉编译需安装 `rustup target add aarch64-unknown-linux-musl`（内置 `rust-lld` 静态链接，无需外置交叉 gcc）。
 - 本地排障日志与基线文档：`/.local/issue/`、`/.local/报告/`（不入库）。
 
 ## 3. 常用验证与构建命令
+- 仅编译/测试 Rust 静态主控（含 `cargo test` + `clippy -D warnings`）：`./src/build.sh --rust`
 - 编译内核模块并校验 ELF/CRC：`./src/build.sh`
 - 仅校验打包门禁与生成 zip：`./src/build.sh --pack-only`
-- 构建并打包全量（含 `charger_wait`）：`./src/build.sh --all --pack`
+- 构建并打包全量（Rust 静态二进制 + `cvchg.ko` + 全部门禁）：`./src/build.sh --all --pack`
 - 注意：若仅做构建/门禁回归验证而未改动源码，测试后还原重编译导致的 `产物/cvchg.ko` 与 `产物/cvchg/bin/cvchg.ko` 时间戳变更。

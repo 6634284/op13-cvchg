@@ -1,22 +1,24 @@
 #!/usr/bin/env bash
 # ============================================================================
-# build.sh —— 编译 cvchg.ko / charger_wait、同步至模块目录并可选打包模块 zip
+# build.sh —— 编译 cvchg.ko 与 Rust 静态主控 bin/cvchg、校验门禁并可选打包模块 zip
 #
 #   用法：
-#     ./build.sh                       # 编译 cvchg.c 并同步到 产物/cvchg/bin/cvchg.ko (0644)
-#     ./build.sh --charger-wait        # 编译 charger_wait.c 并同步到 产物/cvchg/bin/charger_wait
-#     ./build.sh --all                 # 同时编译 cvchg.ko 与 charger_wait
-#     ./build.sh --pack                # 编译 cvchg.ko 并打包 产物/cvchg-<version>.zip
-#     ./build.sh --pack-only           # 仅打包模块 zip（校验 ko/charger_wait/门禁后打包）
-#     ./build.sh mymod.c [--pack]      # 编译同目录其它内核模块 .c（输出 产物/<mod>.ko）
+#     ./src/build.sh                   # 编译 cvchg.ko 并同步到 产物/cvchg/bin/cvchg.ko (0644)
+#     ./src/build.sh --rust            # 跑 cargo test/clippy + 交叉编译静态 bin/cvchg
+#     ./src/build.sh --all             # 同时编译 cvchg.ko 与静态 Rust bin/cvchg
+#     ./src/build.sh --pack            # 编译 cvchg.ko（并校验 bin/cvchg）后打包 zip
+#     ./src/build.sh --all --pack      # 全量编译（Rust + ko）+ 全部门禁 + 打包 zip
+#     ./src/build.sh --pack-only       # 仅校验产物门禁（bin/cvchg + cvchg.ko + 脚本/JS）后打包
+#     ./src/build.sh mymod.c [--pack]  # 编译同目录其它内核模块 .c（输出 产物/<mod>.ko）
 #
 #   环境变量：
-#     KT=/path/to/kernel_tree        # 编译 cvchg.ko 时必填（或通过 KB 指定上级内核树目录）
-#     KB=/path/to/kernel_build_root  # 可选：未设 KT 时默认拼出 $KB/android_kernel_common_...
-#     EXTRA_SYMVERS=./cvchg.symvers  # 默认自动匹配 <脚本目录>/<模块名>.symvers（若存在）
-#     LLVM_BIN=/usr/lib/llvm-18/bin  # 可选覆盖 LLVM 工具链目录
-#     PYTHON_ELF=python3             # 可选覆盖含 pyelftools 的 python3 路径
-#     ZIP_NAME=cvchg-v1.24.0.zip     # 可选覆盖导出 zip 文件名
+#     KT=/path/to/kernel_tree          # 编译 cvchg.ko 时必填（或通过 KB 指定上级内核树目录）
+#     KB=/path/to/kernel_build_root    # 可选：未设 KT 时默认拼出 $KB/android_kernel_common_...
+#     EXTRA_SYMVERS=./cvchg.symvers    # 默认自动匹配 <脚本目录>/<模块名>.symvers（若存在）
+#     LLVM_BIN=/usr/lib/llvm-18/bin    # 可选覆盖 LLVM 工具链目录
+#     PYTHON_ELF=python3               # 可选覆盖含 pyelftools 的 python3 路径
+#     RUST_TARGET=aarch64-unknown-linux-musl
+#     ZIP_NAME=cvchg-v2.0.0.zip        # 可选覆盖导出 zip 文件名
 # ============================================================================
 set -eo pipefail
 
@@ -34,6 +36,7 @@ fi
 : "${KT:=}"
 : "${OUT:=$REPO_ROOT/产物}"
 : "${MODPKG:=$OUT/cvchg}"
+: "${RUST_TARGET:=aarch64-unknown-linux-musl}"
 
 if [ -z "${LLVM_BIN:-}" ]; then
     if [ -d /usr/lib/llvm-18/bin ]; then
@@ -46,30 +49,25 @@ fi
 : "${PYTHON_ELF:=python3}"
 
 DO_BUILD_KO=1
-DO_BUILD_CW=0
+DO_BUILD_RUST=0
 DO_PACK=0
 SRC_FILE=""
-EXPLICIT_CW_ONLY=0
-EXPLICIT_CW=0
+EXPLICIT_RUST_ONLY=0
 
 for arg in "$@"; do
     case "$arg" in
         --pack) DO_PACK=1 ;;
-        --pack-only) DO_BUILD_KO=0; DO_BUILD_CW=0; DO_PACK=1 ;;
-        --charger-wait) DO_BUILD_CW=1; EXPLICIT_CW=1; EXPLICIT_CW_ONLY=1 ;;
-        --all) DO_BUILD_KO=1; DO_BUILD_CW=1; EXPLICIT_CW_ONLY=0 ;;
+        --pack-only) DO_BUILD_KO=0; DO_BUILD_RUST=0; DO_PACK=1 ;;
+        --rust) DO_BUILD_RUST=1; EXPLICIT_RUST_ONLY=1 ;;
+        --ko) DO_BUILD_KO=1; EXPLICIT_RUST_ONLY=0 ;;
+        --all) DO_BUILD_KO=1; DO_BUILD_RUST=1; EXPLICIT_RUST_ONLY=0 ;;
         -h|--help)
-            sed -n '2,18p' "$0"
+            sed -n '2,22p' "$0"
             exit 0
-            ;;
-        charger_wait.c|*/charger_wait.c)
-            DO_BUILD_CW=1
-            EXPLICIT_CW=1
-            EXPLICIT_CW_ONLY=1
             ;;
         *.c)
             SRC_FILE="$arg"
-            EXPLICIT_CW_ONLY=0
+            EXPLICIT_RUST_ONLY=0
             ;;
         *)
             echo "未知参数: $arg" >&2
@@ -78,14 +76,15 @@ for arg in "$@"; do
     esac
 done
 
-if [ "$EXPLICIT_CW_ONLY" = "1" ] && [ -z "$SRC_FILE" ]; then
+if [ "$EXPLICIT_RUST_ONLY" = "1" ] && [ -z "$SRC_FILE" ]; then
     DO_BUILD_KO=0
 fi
 
+CARGO_BIN="${CARGO_HOME:-$HOME/.cargo}/bin"
 if [ -n "$LLVM_BIN" ]; then
-    export PATH="$LLVM_BIN:$PATH:/usr/sbin:/sbin"
+    export PATH="$CARGO_BIN:$LLVM_BIN:$PATH:/usr/sbin:/sbin"
 else
-    export PATH="$PATH:/usr/sbin:/sbin"
+    export PATH="$CARGO_BIN:$PATH:/usr/sbin:/sbin"
 fi
 
 if [ -n "$SRC_FILE" ]; then
@@ -152,40 +151,45 @@ with open(sys.argv[1], 'rb') as f:
 PY
 }
 
-build_charger_wait() {
-    local cw_src="$HERE/charger_wait.c"
-    local cw_out="$MODPKG/bin/charger_wait"
-    local cw_tmp="$REPO_ROOT/build/charger_wait"
-    local clang_bin lld_bin
-
-    [ -f "$cw_src" ] || { echo "找不到源码: $cw_src" >&2; exit 2; }
-    clang_bin="$(command -v clang || true)"
-    lld_bin="$(command -v ld.lld || true)"
-    if [ -z "$clang_bin" ] || [ -z "$lld_bin" ]; then
-        if [ "$EXPLICIT_CW" = "1" ]; then
-            echo "错误: 显式请求编译 charger_wait，但缺少 clang/ld.lld 交叉工具链" >&2
-            exit 1
-        fi
-        echo "[WARN] 缺少 clang/ld.lld 交叉工具链，--all 模式下跳过 charger_wait 编译并沿用预编译产物" >&2
-        [ -x "$cw_out" ] || { echo "错误: 预编译产物缺失: $cw_out" >&2; exit 1; }
-        return 0
+verify_rust_bin() {
+    local bin_path="$1"
+    [ -x "$bin_path" ] || { echo "错误: 找不到可执行 Rust 二进制: $bin_path" >&2; exit 1; }
+    echo "-- 校验 Rust 静态二进制 (AArch64 / 无 PT_INTERP): $bin_path --"
+    readelf -h "$bin_path" | grep -q 'Machine:.*AArch64' || {
+        echo "错误: $bin_path 不是 AArch64 ELF 可执行文件" >&2
+        exit 1
+    }
+    if readelf -l "$bin_path" | grep -q 'INTERP'; then
+        echo "错误: $bin_path 包含 PT_INTERP（非纯静态链接）" >&2
+        exit 1
     fi
-
-    mkdir -p "$REPO_ROOT/build" "$MODPKG/bin"
-    echo "== 构建 charger_wait =="
-    echo "   源码   : $cw_src"
-    "$clang_bin" --target=aarch64-linux-android -fuse-ld=lld -nostdlib -static -Os \
-        -fno-stack-protector -Wl,-e,_start -o "$cw_tmp" "$cw_src"
-    [ -f "$cw_tmp" ] || { echo "编译未产出 charger_wait" >&2; exit 1; }
-
-    cp -f "$cw_tmp" "$OUT/charger_wait"
-    chmod 0755 "$OUT/charger_wait"
-    cp -f "$OUT/charger_wait" "$cw_out"
-    chmod 0755 "$cw_out"
-    echo "   产物   : $OUT/charger_wait -> $cw_out ($(stat -c%s "$cw_out") B)"
-    cmp -s "$OUT/charger_wait" "$cw_out" || { echo "charger_wait 同步校验失败" >&2; exit 1; }
-    md5sum "$cw_out"
+    echo "   AArch64 static OK ($(stat -c%s "$bin_path") B)"
 }
+
+build_rust_bin() {
+    command -v cargo >/dev/null 2>&1 || {
+        echo "错误: 未找到 cargo，请先安装 Rust 工具链" >&2
+        exit 1
+    }
+    echo "== 构建与测试 Rust 统一主控 (cvchg) =="
+    cd "$REPO_ROOT"
+    cargo test
+    if cargo clippy --version >/dev/null 2>&1; then
+        cargo clippy --all-targets -- -D warnings
+    fi
+    cargo build --release --target "$RUST_TARGET"
+    local built="$REPO_ROOT/target/$RUST_TARGET/release/cvchg"
+    verify_rust_bin "$built"
+    mkdir -p "$MODPKG/bin"
+    cp -f "$built" "$MODPKG/bin/cvchg"
+    chmod 0755 "$MODPKG/bin/cvchg"
+    echo "   产物   : $MODPKG/bin/cvchg ($(stat -c%s "$MODPKG/bin/cvchg") B)"
+    md5sum "$MODPKG/bin/cvchg"
+}
+
+if [ "$DO_BUILD_RUST" = "1" ]; then
+    build_rust_bin
+fi
 
 if [ "$DO_BUILD_KO" = "1" ]; then
     [ -n "$KT" ] || { echo "错误: 未指定内核树，请设置环境变量 KT（或 KB）" >&2; exit 2; }
@@ -252,31 +256,16 @@ if [ "$DO_BUILD_KO" = "1" ]; then
     fi
 fi
 
-if [ "$DO_BUILD_CW" = "1" ]; then
-    build_charger_wait
-fi
-
 if [ "$DO_PACK" = "1" ]; then
     [ -d "$MODPKG" ] || { echo "找不到模块目录: $MODPKG" >&2; exit 2; }
     [ -x /usr/bin/zip ] || { echo "找不到 /usr/bin/zip" >&2; exit 2; }
-    [ -f "$HERE/cvchg.sh" ] || { echo "门禁缺失: src/cvchg.sh 不存在，拒绝打包" >&2; exit 1; }
-    [ -f "$MODPKG/bin/cvchg.sh" ] || { echo "门禁缺失: 产物/cvchg/bin/cvchg.sh 不存在，拒绝打包" >&2; exit 1; }
-    cmp -s "$HERE/cvchg.sh" "$MODPKG/bin/cvchg.sh" || {
-        echo "错误: src/cvchg.sh 与 产物/cvchg/bin/cvchg.sh 不一致，拒绝打包" >&2
-        exit 1
-    }
+    verify_rust_bin "$MODPKG/bin/cvchg"
     [ -f "$MODPKG/bin/cvchg.ko" ] || { echo "门禁缺失: 产物/cvchg/bin/cvchg.ko 不存在，拒绝打包" >&2; exit 1; }
     verify_ko_elf "$MODPKG/bin/cvchg.ko"
     if [ -f "$OUT/cvchg.ko" ]; then
         cmp -s "$OUT/cvchg.ko" "$MODPKG/bin/cvchg.ko" || { echo "错误: 产物/cvchg.ko 与 产物/cvchg/bin/cvchg.ko 不一致，拒绝打包" >&2; exit 1; }
     else
         echo "[WARN] 顶层副本缺失: $OUT/cvchg.ko 不存在，跳过与 $MODPKG/bin/cvchg.ko 的一致性比对" >&2
-    fi
-    [ -x "$MODPKG/bin/charger_wait" ] || { echo "门禁缺失: 产物/cvchg/bin/charger_wait 不存在或不可执行，拒绝打包" >&2; exit 1; }
-    if [ -f "$OUT/charger_wait" ]; then
-        cmp -s "$OUT/charger_wait" "$MODPKG/bin/charger_wait" || { echo "错误: 产物/charger_wait 与 产物/cvchg/bin/charger_wait 不一致，拒绝打包" >&2; exit 1; }
-    else
-        echo "[WARN] 顶层副本缺失: $OUT/charger_wait 不存在，跳过与 $MODPKG/bin/charger_wait 的一致性比对" >&2
     fi
 
     if command -v mksh >/dev/null 2>&1; then
@@ -286,12 +275,10 @@ if [ "$DO_PACK" = "1" ]; then
         echo "[WARN] 宿主机未安装 mksh，回退使用 sh -n 进行语法检查；请在实机 Android mksh (/system/bin/sh -n) 复核兼容性！" >&2
     fi
     for shf in \
-        "$MODPKG/lib/common.sh" \
         "$MODPKG/service.sh" \
         "$MODPKG/post-fs-data.sh" \
         "$MODPKG/uninstall.sh" \
         "$MODPKG/customize.sh" \
-        "$MODPKG/bin/cvchg.sh" \
         "$MODPKG/bin/webui.sh"; do
         [ -f "$shf" ] || { echo "门禁缺失: $shf 不存在，拒绝打包" >&2; exit 1; }
         "$SH_CHECK" -n "$shf"

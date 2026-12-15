@@ -66,9 +66,9 @@
     unknown_key: "未知配置键名",
     invalid_arg: "命令参数无效",
     unknown_cmd: "未知后端命令",
-    missing_common_sh: "缺少公共库 lib/common.sh，模块文件可能不完整",
     timeout: "命令执行超时，请稍后重试",
     spawn_error: "后台命令启动失败",
+    service_start_failed: "启动控制服务失败，请查看运行日志",
     all_protocols_disabled: "至少保留一种快充协议，不能同时关闭 UFCS / VOOC / PPS",
     use_set_conf: "请通过配置开关修改内核钩子，禁止直接启用内核节点",
     controller_running: "充电中请先停止接管"
@@ -343,7 +343,7 @@
   }
 
   function sh(args) {
-    return "sh " + moduleDir + "/bin/webui.sh " + args;
+    return "MODDIR=" + moduleDir + " " + moduleDir + "/bin/cvchg webui " + args;
   }
 
   // 串行化所有写配置/节点/删除类操作，避免快速连点导致并发写竞争
@@ -582,6 +582,21 @@
     };
   }
 
+  // pdo_stat = "ok err_off ready_rn ready_imm online_off has_exit hits recovered skipped"
+  function parsePdoStat(d) {
+    var p = String((d && d.PDO_STAT) || "").trim().split(/\s+/);
+    if (p.length < 9) {
+      return { valid: false, ok: false, hits: 0, recovered: 0, skipped: 0 };
+    }
+    return {
+      valid: true,
+      ok: p[0] === "1",
+      hits: num(p[6], 0),
+      recovered: num(p[7], 0),
+      skipped: num(p[8], 0)
+    };
+  }
+
   function updateWarmNodePill(pillId, d, isHt) {
     var el = $(pillId);
     if (!el) return;
@@ -738,6 +753,7 @@
     var isBypass = d.CTL_PHASE === "bypass" || d.PLC_BYPASS === "1";
 
     state.status = d;
+    if ($("modelText") && d.DEVICE_MODEL) $("modelText").textContent = d.DEVICE_MODEL;
     $("verText").textContent = d.MOD_VERSION || "—";
 
     var ph = PHASE_MAP[d.CTL_PHASE] || { text: d.CTL_PHASE || "未知", cls: "offline" };
@@ -771,6 +787,7 @@
       if (d.WARM_HOOK === "1") activeHooks.push("WARM");
       if (d.LADDER_HOOK === "1") activeHooks.push("阶梯");
       if (d.FULL_HOOK === "1") activeHooks.push("满充(" + fullBlocked(d) + ")");
+      if (d.PDO_HOOK === "1") activeHooks.push("PDO");
       if (activeHooks.length === 1 && d.WARM_HOOK === "1") {
         $("hookChip").textContent = "WARM 50°C";
       } else if (activeHooks.length > 0) {
@@ -907,7 +924,7 @@
     }
     if (clearHint) clearHint.hidden = !zwUp;
 
-    // Tab 3 诊断指标（8 格：3 进程 + 电池 + 3 内核钩子 + 掉压保护）
+    // Tab 3 诊断指标（3 进程 + 电池 + 4 内核钩子 + 掉压保护）
     $("pidSvc").textContent = svcUp ? d.SVC_PID : "未运行";
     $("pidZw").textContent = zwUp ? d.ZW_PID : "未运行";
     $("pidCw").textContent = cwUp ? d.CW_PID : "空闲";
@@ -965,6 +982,18 @@
       ladderStateText(d, true),
       hookLoaded ? ("改写 " + (d.PUC_PATCHED || "0") + " · 跳过 " + (d.PUC_SKIPPED || "0")) : ""
     );
+
+    if ($("pdoState")) {
+      var pds = parsePdoStat(d);
+      if (!hookLoaded) {
+        renderKvTwoLine($("pdoState"), "未加载", "");
+      } else if (pds.valid && !pds.ok) {
+        renderKvTwoLine($("pdoState"), "探针未注册", "见 dmesg");
+      } else {
+        var pMain = d.PDO_HOOK === "1" ? "生效中" : (isHt ? "高温暂关" : "待 UFCS 接管");
+        renderKvTwoLine($("pdoState"), pMain, "命中 " + pds.hits + " · 自愈 " + pds.recovered);
+      }
+    }
 
     var dropCnt = num(d.DROP_COUNT, 0);
     var maxRe = num(d.CFG_MAX_REENGAGE, 3);
@@ -1504,9 +1533,9 @@
       var l = lines[i];
       if (!l) continue;
       if (f === "events") {
-        if (/ENGAGE|RE-ENGAGE|CAP |CV_ONLY|CV_UNLATCH|HIGH_TEMP_RELEASE|HIGH_TEMP_HOLD|HIGH_TEMP_BOOT_HOLD|HIGH_TEMP_RESUME|TIMER_RESET|TERMINATE|DONE_FULL_RESUME|WARM_HOOK|FULL_HOOK|LADDER_HOOK|LADDER_MV|BUS_DROP|DROP_RESET|DROP_DECAY|FAILSAFE|HARD_RED|EMERG|PROTO_SWITCH|PROTO_LOST|UFCS_ENABLE|VOOC_ENABLE|PPS_ENABLE|ALL_PROTOCOLS_DISABLED|STOP_AND_CLEAR|start /.test(l)) filtered.push(l);
+        if (/ENGAGE|RE-ENGAGE|CAP |CV_ONLY|CV_UNLATCH|HIGH_TEMP_RELEASE|HIGH_TEMP_HOLD|HIGH_TEMP_BOOT_HOLD|HIGH_TEMP_RESUME|TIMER_RESET|TERMINATE|DONE_FULL_RESUME|WARM_HOOK|FULL_HOOK|LADDER_HOOK|LADDER_MV|PDO_HOOK|PLC_BYPASS|PLC_RESUME|SHELL_INJECT|BYPASS_FORCE_BUCK|BUS_DROP|DROP_RESET|DROP_DECAY|FAILSAFE|HARD_RED|EMERG|PROTO_SWITCH|PROTO_LOST|UFCS_ENABLE|VOOC_ENABLE|PPS_ENABLE|ALL_PROTOCOLS_DISABLED|STOP_AND_CLEAR|CONTROLLER_PANIC|start /.test(l)) filtered.push(l);
       } else if (f === "warn") {
-        if (/FAILSAFE|HARD_RED|EMERG|BUS_DROP|DROP_GATE|drop limit|HIGH_TEMP_RELEASE|HIGH_TEMP_HOLD|HIGH_TEMP_BOOT_HOLD|LADDER_HOOK_DEAD|ALL_PROTOCOLS_DISABLED|STOP_AND_CLEAR|FAIL|ERROR|MISSING|REPLUG|RELEASE_ALL|CLEANUP|PROTO_LOST/.test(l)) filtered.push(l);
+        if (/FAILSAFE|HARD_RED|EMERG|BUS_DROP|DROP_GATE|drop limit|HIGH_TEMP_RELEASE|HIGH_TEMP_HOLD|HIGH_TEMP_BOOT_HOLD|LADDER_HOOK_DEAD|ALL_PROTOCOLS_DISABLED|STOP_AND_CLEAR|CONTROLLER_PANIC|PANIC|FAIL|ERROR|MISSING|REPLUG|RELEASE_ALL|CLEANUP|PROTO_LOST/.test(l)) filtered.push(l);
       } else {
         filtered.push(l);
       }
@@ -2406,7 +2435,7 @@
       submitSwitchToggle("bypassBuckSwitch", "CFG_BYPASS_FORCE_BUCK", ["BYPASS_FORCE_BUCK=" + next], prevVal, next);
     });
 
-    // Tab 2 内核钩子配置开关：写 cvchg.conf，由运行中的 cvchg.sh 热同步，不直接裸写内核节点
+    // Tab 2 内核钩子配置开关：写 cvchg.conf，由运行中的 cvchg 控制器热同步，不直接裸写内核节点
     function enqueueHookToggle(switchId, cfgKey, confKey, extraPairs) {
       if (!state.status || state.status.HOOK_LOADED !== "1") return;
       var prevVal = state.status[cfgKey] === "1" ? "1" : "0";
@@ -2472,7 +2501,7 @@
     // Tab 1 服务与安全运维按钮
     onEl("restartSvcBtn", "click", function () {
       if (state.busy) return;
-      openModal("重启控制服务", "将停止当前控制器并清理全部强控节点与内核钩子后重新拉起 service.sh（已启动系统将立即重连监听）。是否继续？", function () {
+      openModal("重启控制服务", "将停止当前控制器并清理全部强控节点与内核钩子后重新拉起后台守护进程（cvchg service，已启动系统将立即重连监听）。是否继续？", function () {
         enqueueMutation(async function () {
           setBusy(true);
           mutationGen++;
@@ -2598,7 +2627,7 @@
         }
       }
 
-      // 完整跨键预校验（与 common.sh:conf_validate_vars 一致）
+      // 完整跨键预校验（与 src/rust/config.rs Config::validate 一致）
       if (vals.ENGAGE_RESUME_TEMP >= vals.ENGAGE_MAX_TEMP) {
         toast("恢复阈值 RESUME_TEMP 必须小于退回阈值 MAX_TEMP");
         return;
