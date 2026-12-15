@@ -119,6 +119,13 @@ html, body {
   -webkit-font-smoothing: antialiased;
   text-size-adjust: 100%;
 }
+/* 切换主题瞬间关闭过渡，防止按钮/行背景相对卡片慢半拍换色 */
+html.theme-switching,
+html.theme-switching *,
+html.theme-switching *::before,
+html.theme-switching *::after {
+  transition: none !important;
+}
 
 .busybar {
   position: fixed;
@@ -324,16 +331,14 @@ html, body {
 .mx-swipe__track.is-dragging { transition: none; will-change: transform; }
 .tab-panel {
   display: block;
-  contain: layout style paint;
-  backface-visibility: hidden;
   width: calc(100% / var(--mx-tab-count));
   flex: 0 0 auto;
   height: 100%;
   overflow-y: auto;
+  overscroll-behavior-y: contain;
   -webkit-overflow-scrolling: touch;
-  overscroll-behavior-y: auto;
   touch-action: pan-y;
-  padding: 10px 16px calc(96px + var(--bottom-inset));
+  padding: 10px 16px calc(104px + var(--bottom-inset));
 }
 .tab-panel[aria-hidden="true"] { pointer-events: none; }
 
@@ -718,19 +723,19 @@ html, body {
 .save-bar {
   position: fixed;
   left: 50%;
-  bottom: calc(96px + var(--bottom-inset));
+  bottom: calc(82px + var(--bottom-inset));
   width: auto;
-  max-width: calc(100% - 32px);
+  max-width: calc(100% - 28px);
   z-index: 60;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 7px 8px 7px 16px;
+  padding: 6px 6px 6px 16px;
   border-radius: 999px;
-  border: 0;
+  border: 1px solid var(--mx-nav-border);
   background: var(--mx-surface);
-  box-shadow: 0 8px 28px rgba(0,0,0,.16);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, .18);
   white-space: nowrap;
   margin-top: 0;
   transform: translate3d(-50%, 160%, 0);
@@ -745,7 +750,11 @@ html, body {
 }
 .save-bar.dirty { transform: translate3d(-50%, 0, 0); opacity: 1; pointer-events: auto; }
 .save-bar.dirty span { color: var(--mx-primary-text); font-weight: 600; }
-.save-bar-btns { display: flex; gap: 8px; }
+.save-bar-btns { display: flex; gap: 6px; }
+.save-bar .miuix-btn.small {
+  border-radius: 999px;
+  padding: 8px 14px;
+}
 
 /* Diag Tab */
 .kv-grid {
@@ -1249,7 +1258,7 @@ body.modal-open {
 .toast {
   position: fixed;
   left: 50%;
-  bottom: calc(150px + var(--bottom-inset));
+  bottom: calc(82px + var(--bottom-inset));
   transform: translate(-50%, 6px);
   max-width: calc(100% - 32px);
   width: max-content;
@@ -1265,8 +1274,11 @@ body.modal-open {
   word-break: break-word;
   pointer-events: none;
   opacity: 0;
-  transition: opacity .18s ease, transform .18s ease;
+  transition: opacity .18s ease, transform .18s ease, bottom .22s ease;
   z-index: 90;
+}
+.toast.above-save {
+  bottom: calc(140px + var(--bottom-inset));
 }
 .toast.show {
   opacity: 1;

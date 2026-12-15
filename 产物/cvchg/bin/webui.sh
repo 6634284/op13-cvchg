@@ -1,6 +1,6 @@
 #!/system/bin/sh
 # 恒压充电模块 WebUI backend CLI (POSIX/mksh/ash)
-# Outputs ASCII KEY=VALUE lines for KernelSU WebUI (window.ksu.exec).
+# Outputs ASCII KEY=VALUE lines for KernelSU WebUI (window.ksu.spawn / exec).
 
 case "$0" in
     */*) _wdir=${0%/*} ;;
@@ -150,6 +150,7 @@ parse_puc_stat() {
     [ "$_old_f" = "0" ] && set +f
     is_num "$2" && puc_patched=$2
     is_num "$7" && puc_skipped=$7
+    return 0
 }
 
 read_log_phase_flags() {
@@ -170,6 +171,7 @@ $flags
 EOF
     is_num "$term_active" || term_active=0
     is_num "$ht_active" || ht_active=0
+    return 0
 }
 
 ht_hold_status() {
@@ -513,6 +515,7 @@ EOF
     echo "CFG_RAMP_COARSE_BELOW_PCT=$RAMP_COARSE_BELOW_PCT"
     echo "CFG_GAUGE_RATE=$GAUGE_RATE"
     echo "CFG_VOTABLE_DIV=$VOTABLE_DIV"
+    return 0
 }
 
 emit_nodes_body() {
@@ -541,6 +544,7 @@ emit_nodes_body() {
 cmd_nodes() {
     echo 'RESULT=ok'
     emit_nodes_body
+    return 0
 }
 
 count_csv_rows() {
@@ -570,6 +574,7 @@ prune_csv_cache_entry() {
     else
         rm -f "$tmp" 2>/dev/null || true
     fi
+    return 0
 }
 
 emit_csv_list_body() {
@@ -693,10 +698,11 @@ cmd_diag() {
     emit_csv_list_body
     echo '---BEGIN---'
     if [ -f "$LOGFILE" ]; then
-        tail -n 120 "$LOGFILE" 2>/dev/null
+        tail -n 120 "$LOGFILE" 2>/dev/null || true
     else
         echo "(暂无日志)"
     fi
+    return 0
 }
 
 cmd_set_conf() {
@@ -774,6 +780,7 @@ cmd_set_conf() {
 
     webui_lock_release
     printf 'RESULT=ok\nCODE=ok\nREPLUG_REQUIRED=%s\nDEFERRED_HIGH_TEMP=%s\n' "$replug" "$deferred_ht"
+    return 0
 }
 
 cmd_reset_conf() {
@@ -812,6 +819,7 @@ cmd_reset_conf() {
 
     webui_lock_release
     printf 'RESULT=ok\nCODE=ok\nREPLUG_REQUIRED=%s\nDEFERRED_HIGH_TEMP=%s\n' "$replug" "$deferred_ht"
+    return 0
 }
 
 stop_services_only() {
@@ -829,6 +837,7 @@ cmd_stop_and_clear() {
         echo "[$(log_ts)] STOP_AND_CLEAR" >> "$LOGFILE" 2>/dev/null || true
     fi
     printf 'RESULT=ok\nCODE=ok\n'
+    return 0
 }
 
 cmd_clear_forces() {
@@ -841,6 +850,7 @@ cmd_clear_forces() {
     clear_all_forces
     plc_force_buck_clear || true
     printf 'RESULT=ok\nCODE=ok\n'
+    return 0
 }
 
 cmd_restart_service() {
@@ -850,6 +860,7 @@ cmd_restart_service() {
     setsid sh "$MODDIR/service.sh" >/dev/null 2>&1 < /dev/null &
     sleep 1
     printf 'RESULT=ok\nCODE=ok\n'
+    return 0
 }
 
 cmd_set_hook() {
@@ -885,6 +896,7 @@ cmd_set_hook() {
         return 1
     }
     printf 'RESULT=ok\nCODE=ok\n'
+    return 0
 }
 
 cmd_logs() {
@@ -898,10 +910,11 @@ cmd_logs() {
     printf 'LOG_PATH=%s\n' "$LOGFILE"
     printf -- '---BEGIN---\n'
     if [ -f "$LOGFILE" ]; then
-        tail -n "$n" "$LOGFILE" 2>/dev/null
+        tail -n "$n" "$LOGFILE" 2>/dev/null || true
     else
         echo "(暂无日志)"
     fi
+    return 0
 }
 
 safe_csv_path() {
@@ -1039,7 +1052,8 @@ cmd_csv_read() {
                 if (k in keep) print row[k]
             }
         }
-    ' 2>/dev/null
+    ' 2>/dev/null || true
+    return 0
 }
 
 cmd_csv_delete() {
@@ -1078,6 +1092,7 @@ cmd_csv_delete() {
         *.gz) prune_csv_cache_entry "$bn" ;;
     esac
     printf 'RESULT=ok\nCODE=ok\nFILE=%s\n' "$bn"
+    return 0
 }
 
 cmd_export() {
@@ -1088,12 +1103,14 @@ cmd_export() {
         local out="$dstdir/cvchg-$(date +%Y%m%d-%H%M%S).log"
         cp -f "$LOGFILE" "$out" 2>/dev/null || { printf 'RESULT=err\nCODE=copy_failed\nERR=copy_failed\n'; return 1; }
         printf 'RESULT=ok\nPATH=%s\n' "$out"
+        return 0
     elif [ "$kind" = "csv" ]; then
         validate_csv_name "$arg" || { printf 'RESULT=err\nCODE=invalid_filename\nERR=invalid_filename\n'; return 1; }
         src=$(safe_csv_path "$arg") || { printf 'RESULT=err\nCODE=not_found\nERR=not_found\n'; return 1; }
         local out="$dstdir/$arg"
         cp -f "$src" "$out" 2>/dev/null || { printf 'RESULT=err\nCODE=copy_failed\nERR=copy_failed\n'; return 1; }
         printf 'RESULT=ok\nPATH=%s\n' "$out"
+        return 0
     else
         printf 'RESULT=err\nCODE=invalid_arg\nERR=invalid_arg\n'
         return 1

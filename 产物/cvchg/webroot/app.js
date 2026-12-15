@@ -68,6 +68,7 @@
     unknown_cmd: "未知后端命令",
     missing_common_sh: "缺少公共库 lib/common.sh，模块文件可能不完整",
     timeout: "命令执行超时，请稍后重试",
+    spawn_error: "后台命令启动失败",
     all_protocols_disabled: "至少保留一种快充协议，不能同时关闭 UFCS / VOOC / PPS",
     use_set_conf: "请通过配置开关修改内核钩子，禁止直接启用内核节点",
     controller_running: "充电中请先停止接管"
@@ -179,14 +180,22 @@
   var mutationGen = 0;
   var csvLoadGen = 0;
   var mutationQueue = Promise.resolve();
+  var pendingMutationCount = 0;
+  var pendingSwitches = {};
   var modalCallback = null;
   var lastNoticeKey = null;
   var lastCsvListKey = null;
+  var lastNodesKey = "";
+  var nodeRowRefs = [];
 
   function dSvgRect(svg) { try { return svg.getBoundingClientRect(); } catch (e) { return { left: 0, width: 0 }; } }
 
   function hasKsu() {
-    return !!(window.ksu && typeof window.ksu.exec === "function");
+    return !!(window.ksu && (typeof window.ksu.spawn === "function" || typeof window.ksu.exec === "function"));
+  }
+
+  function hasKsuSpawn() {
+    return !!(window.ksu && typeof window.ksu.spawn === "function");
   }
 
   function isSafeDir(dir) {
@@ -214,13 +223,66 @@
     return isSafeDir(dir) ? dir : DEFAULT_MODULE_DIR;
   }
 
+  // 通过 KernelSU WebViewInterface.spawn 真异步执行命令，避免 ksu.exec 同步阻塞 WebView JS 主线程
+  function execViaSpawn(cmd, timeoutMs) {
+    return new Promise(function (resolve) {
+      var name = "__cvchg_sp_" + (++cbSeq) + "_" + Date.now();
+      var done = false;
+      var outLines = [];
+      var errLines = [];
+      var timer = setTimeout(function () { finish(-2, outLines.join("\n"), "timeout"); }, timeoutMs);
+
+      function finish(code, out, err) {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        try { delete window[name]; } catch (e) { window[name] = undefined; }
+        var numCode = (code === null || code === undefined || code === "") ? -1 : Number(code);
+        if (!isFinite(numCode)) numCode = -1;
+        resolve({
+          code: numCode,
+          out: out == null ? "" : String(out),
+          err: err == null ? "" : String(err)
+        });
+      }
+
+      window[name] = {
+        stdout: {
+          emit: function (ev, data) {
+            if (ev === "data" && data != null) outLines.push(String(data));
+          }
+        },
+        stderr: {
+          emit: function (ev, data) {
+            if (ev === "data" && data != null) errLines.push(String(data));
+          }
+        },
+        emit: function (ev, arg) {
+          if (ev === "exit") {
+            finish(arg, outLines.join("\n"), errLines.join("\n"));
+          } else if (ev === "error") {
+            finish(-1, outLines.join("\n"), String(arg || "spawn_error"));
+          }
+        }
+      };
+
+      try {
+        window.ksu.spawn(cmd, "[]", "{}", name);
+      } catch (e) {
+        finish(-1, "", String((e && e.message) || e));
+      }
+    });
+  }
+
   function execAsync(cmd, timeoutMs) {
     timeoutMs = timeoutMs || OP_TIMEOUT_MS;
+    if (!hasKsu()) {
+      return Promise.resolve({ code: -1, out: "", err: "no_ksu" });
+    }
+    if (hasKsuSpawn()) {
+      return execViaSpawn(cmd, timeoutMs);
+    }
     return new Promise(function (resolve) {
-      if (!hasKsu()) {
-        resolve({ code: -1, out: "", err: "no_ksu" });
-        return;
-      }
       var name = "__cvchg_cb_" + (++cbSeq) + "_" + Date.now();
       var done = false;
       var timer = setTimeout(function () { finish(-2, "", "timeout"); }, timeoutMs);
@@ -245,26 +307,36 @@
       };
 
       try {
-        var ret = window.ksu.exec(cmd, name);
-        if (ret && typeof ret.then === "function") {
-          ret.then(function (r) {
+        var ret3 = window.ksu.exec(cmd, "{}", name);
+        if (ret3 && typeof ret3.then === "function") {
+          ret3.then(function (r) {
             if (r && typeof r === "object") finish(r.errno, r.stdout, r.stderr);
             else finish(0, r, "");
           })["catch"](function (e) { finish(-1, "", String(e)); });
         }
-      } catch (e) {
+      } catch (e3) {
         try {
-          var out = window.ksu.exec(cmd);
-          if (out && typeof out.then === "function") {
-            out.then(function (r) {
+          var ret2 = window.ksu.exec(cmd, name);
+          if (ret2 && typeof ret2.then === "function") {
+            ret2.then(function (r) {
               if (r && typeof r === "object") finish(r.errno, r.stdout, r.stderr);
               else finish(0, r, "");
-            })["catch"](function (e2) { finish(-1, "", String(e2)); });
-          } else {
-            finish(0, String(out == null ? "" : out), "");
+            })["catch"](function (e) { finish(-1, "", String(e)); });
           }
         } catch (e2) {
-          finish(-1, "", String((e2 && e2.message) || e2));
+          try {
+            var out = window.ksu.exec(cmd);
+            if (out && typeof out.then === "function") {
+              out.then(function (r) {
+                if (r && typeof r === "object") finish(r.errno, r.stdout, r.stderr);
+                else finish(0, r, "");
+              })["catch"](function (e1) { finish(-1, "", String(e1)); });
+            } else {
+              finish(0, String(out == null ? "" : out), "");
+            }
+          } catch (e1) {
+            finish(-1, "", String((e1 && e1.message) || e1));
+          }
         }
       }
     });
@@ -276,7 +348,11 @@
 
   // 串行化所有写配置/节点/删除类操作，避免快速连点导致并发写竞争
   function enqueueMutation(fn) {
-    var next = mutationQueue.then(fn, fn).then(undefined, function (err) {
+    pendingMutationCount++;
+    var next = mutationQueue.then(fn, fn).then(function () {
+      pendingMutationCount = Math.max(0, pendingMutationCount - 1);
+    }, function (err) {
+      pendingMutationCount = Math.max(0, pendingMutationCount - 1);
       console.error("[mutation]", err);
     });
     mutationQueue = next;
@@ -464,9 +540,7 @@
     }
   }
 
-  function addNotice(kind, text) {
-    var host = $("notices");
-    if (!host) return;
+  function createNoticeEl(kind, text) {
     var box = document.createElement("div");
     box.className = "notice " + kind;
     var ico = document.createElement("div");
@@ -478,7 +552,7 @@
     msg.textContent = text;
     box.appendChild(ico);
     box.appendChild(msg);
-    host.appendChild(box);
+    return box;
   }
 
   // full_stat = "seen blocked kprobe_ok"
@@ -535,14 +609,20 @@
 
   function renderKvTwoLine(el, mainText, subText) {
     if (!el) return;
-    el.textContent = "";
-    el.appendChild(document.createTextNode(mainText || "—"));
-    if (subText) {
+    var mainStr = mainText || "—";
+    var subStr = subText || "";
+    var sig = mainStr + "\0" + subStr;
+    if (el._kvSig === sig) return;
+    el._kvSig = sig;
+    var frag = document.createDocumentFragment();
+    frag.appendChild(document.createTextNode(mainStr));
+    if (subStr) {
       var sub = document.createElement("small");
       sub.className = "kv-sub";
-      sub.textContent = subText;
-      el.appendChild(sub);
+      sub.textContent = subStr;
+      frag.appendChild(sub);
     }
+    el.replaceChildren(frag);
   }
 
   // puc_stat = "calls patched kprobe_ok poisoned src desc_off skipped reason"
@@ -589,33 +669,36 @@
     lastNoticeKey = key;
 
     var host = $("notices");
-    host.textContent = "";
+    if (!host) return;
+    var frag = document.createDocumentFragment();
+    function pushNotice(kind, text) { frag.appendChild(createNoticeEl(kind, text)); }
     if (!hasK) {
-      addNotice("warn", "当前处于浏览器预览或非 KernelSU 环境，无法执行 root 读取与控制操作。");
+      pushNotice("warn", "当前处于浏览器预览或非 KernelSU 环境，无法执行 root 读取与控制操作。");
+      host.replaceChildren(frag);
       return;
     }
     if (d.MOD_DISABLED === "1") {
-      addNotice("warn", "模块在 KernelSU 中处于禁用状态。");
+      pushNotice("warn", "模块在 KernelSU 中处于禁用状态。");
     }
     var fastProtoOn = d.CFG_UFCS_ENABLE === "1" || d.CFG_PPS_ENABLE === "1";
     if (!isHt && fastProtoOn) {
       if (d.HOOK_LOADED !== "1") {
-        addNotice("warn", "内核辅助模块未加载，WARM 50°C 扩展/满充票拦截/阶梯改写均不可用。");
+        pushNotice("warn", "内核辅助模块未加载，WARM 50°C 扩展/满充票拦截/阶梯改写均不可用。");
       } else if (d.CFG_FULL_HOOK_ENABLE !== "1") {
-        addNotice("warn", "满充票拦截未开启（FULL_HOOK_ENABLE=0），PPS/UFCS 可能在 4500mV 附近误判满充而掉回 5V。");
+        pushNotice("warn", "满充票拦截未开启（FULL_HOOK_ENABLE=0），PPS/UFCS 可能在 4500mV 附近误判满充而掉回 5V。");
       }
     }
     if (isHt) {
       var mxT = (num(d.CFG_ENGAGE_MAX_TEMP, 500) / 10).toFixed(1);
       var rsT = (num(d.CFG_ENGAGE_RESUME_TEMP, 480) / 10).toFixed(1);
-      addNotice("warn", "当前已触发高温退回（≥" + mxT + "°C），强控节点已清零且关闭内核钩子，完全交还原厂；降温至 " + rsT + "°C 以下自动恢复。");
+      pushNotice("warn", "当前已触发高温退回（≥" + mxT + "°C），强控节点已清零且关闭内核钩子，完全交还原厂；降温至 " + rsT + "°C 以下自动恢复。");
     }
     if (isBypass) {
-      addNotice("warn", "检测到系统旁路充电（PLC）已开启，强控节点与内核钩子已自动释放交还原厂；关闭旁路供电后自动恢复接管。");
+      pushNotice("warn", "检测到系统旁路充电（PLC）已开启，强控节点与内核钩子已自动释放交还原厂；关闭旁路供电后自动恢复接管。");
     }
     if (d.CTL_PHASE === "failsafe") {
       var recMv = num(d.CFG_FAILSAFE_RECOVER_MV, 4200);
-      addNotice("danger", "已触发 FAILSAFE 过压锁存保护（CHG_DISABLE=1），需单芯电压回落至 " + recMv + "mV 以下或物理拔线恢复。");
+      pushNotice("danger", "已触发 FAILSAFE 过压锁存保护（CHG_DISABLE=1），需单芯电压回落至 " + recMv + "mV 以下或物理拔线恢复。");
     }
     var protoConflict = d.WIRED_ONLINE === "1" && (
       (d.CHARGE_TYPE === "15" && d.CFG_UFCS_ENABLE === "0") ||
@@ -625,21 +708,32 @@
     if (protoConflict) {
       var curProtoName = PROTO_MAP[d.CHARGE_TYPE] || ("type=" + d.CHARGE_TYPE);
       if (isHt) {
-        addNotice("warn", "当前协议与配置不一致，需重新拔插生效（当前 " + curProtoName + "；高温退回原厂期间配置将在降温恢复后生效）。");
+        pushNotice("warn", "当前协议与配置不一致，需重新拔插生效（当前 " + curProtoName + "；高温退回原厂期间配置将在降温恢复后生效）。");
       } else {
-        addNotice("warn", "当前协议与配置不一致，需重新拔插生效（当前仍为 " + curProtoName + "）。");
+        pushNotice("warn", "当前协议与配置不一致，需重新拔插生效（当前仍为 " + curProtoName + "）。");
       }
     }
+    host.replaceChildren(frag);
   }
 
   function renderStatus(d) {
     d.CFG_UFCS_ENABLE = d.CFG_UFCS_ENABLE === "0" ? "0" : "1";
     d.CFG_VOOC_ENABLE = d.CFG_VOOC_ENABLE === "0" ? "0" : "1";
     d.CFG_PPS_ENABLE  = d.CFG_PPS_ENABLE  === "0" ? "0" : "1";
+    d.CFG_TIMER_RESET_ENABLE = d.CFG_TIMER_RESET_ENABLE === "1" ? "1" : "0";
     d.CFG_FULL_HOOK_ENABLE   = d.CFG_FULL_HOOK_ENABLE   === "1" ? "1" : "0";
     d.CFG_LADDER_HOOK_ENABLE = d.CFG_LADDER_HOOK_ENABLE === "0" ? "0" : "1";
     d.CFG_SHELL_TEMP_INJECT  = d.CFG_SHELL_TEMP_INJECT  === "1" ? "1" : "0";
     d.CFG_BYPASS_FORCE_BUCK  = d.CFG_BYPASS_FORCE_BUCK  === "1" ? "1" : "0";
+    // 保护在途乐观开关，防止 2.5s 轮询将刚拨动的开关闪回原色
+    var prevStatus = state.status;
+    if (prevStatus) {
+      for (var pKey in pendingSwitches) {
+        if (pendingSwitches.hasOwnProperty(pKey) && pendingSwitches[pKey] > 0 && prevStatus[pKey] !== undefined) {
+          d[pKey] = prevStatus[pKey];
+        }
+      }
+    }
     var isHt = d.CTL_PHASE === "high_temp" || d.HT_HOLD === "1";
     var isBypass = d.CTL_PHASE === "bypass" || d.PLC_BYPASS === "1";
 
@@ -981,7 +1075,10 @@
 
   function setDirty(on) {
     state.dirty = !!on;
-    $("saveBar").classList.toggle("dirty", !!on);
+    var bar = $("saveBar");
+    if (bar) bar.classList.toggle("dirty", !!on);
+    var toastEl = $("toast");
+    if (toastEl) toastEl.classList.toggle("above-save", !!on);
     $("dirtyText").textContent = on ? "有未保存的参数更改" : "参数已同步";
     $("discardBtn").disabled = !on;
     $("saveConfBtn").disabled = !on;
@@ -1027,6 +1124,8 @@
       var kv = parseKV(res.out);
       if (isCmdOk(res, kv)) {
         syncBaselineFromPairs(pairs);
+        // 收到 RESULT=ok 后立刻收起悬浮保存条，再在后台异步刷新状态
+        if (!opts.keepDirty) setDirty(isFormDirty());
         if (kv.DEFERRED_HIGH_TEMP === "1") {
           toast("配置已保存；当前处于高温退回原厂状态，降温恢复后自动生效");
         } else if (kv.REPLUG_REQUIRED === "1") {
@@ -1034,13 +1133,16 @@
         } else {
           toast("配置已应用并生效");
         }
-        if (!opts.keepDirty) setDirty(isFormDirty());
-        await loadStatus(true);
+        if (!opts.deferStatus && pendingMutationCount <= 1) {
+          loadStatus(true);
+        }
         return true;
       } else {
         toast(formatCmdError(res, kv, "保存失败"));
         if (opts.onRollback) opts.onRollback();
-        if (opts.revertOnFail) await loadStatus(true);
+        if (!opts.deferStatus && opts.revertOnFail && pendingMutationCount <= 1) {
+          loadStatus(true);
+        }
         return false;
       }
     } finally {
@@ -1050,6 +1152,7 @@
 
   function renderNodesFromLines(lines) {
     var host = $("nodesList");
+    if (!host) return;
     var mmiVal = null;
     var favs = [];
     var effMap = {};
@@ -1065,41 +1168,74 @@
         effMap[ep[0]] = ep[1] || "NA";
       }
     }
-    host.textContent = "";
-    function appendNodeRow(name, isForced, metaPrefix, metaBold, metaSuffix) {
-      var row = document.createElement("div");
-      row.className = "node-item" + (isForced ? " forced" : "");
-      var nEl = document.createElement("span");
-      nEl.className = "node-name";
-      nEl.textContent = name;
-      var mEl = document.createElement("span");
-      mEl.className = "node-meta";
-      mEl.appendChild(document.createTextNode(metaPrefix));
-      var bEl = document.createElement("b");
-      bEl.textContent = metaBold;
-      mEl.appendChild(bEl);
-      if (metaSuffix) mEl.appendChild(document.createTextNode(metaSuffix));
-      row.appendChild(nEl);
-      row.appendChild(mEl);
-      host.appendChild(row);
-    }
+
+    var rows = [];
     if (mmiVal !== null) {
-      appendNodeRow("mmi_charging_enable", mmiVal === "0", "当前 ", mmiVal, "");
+      rows.push({ name: "mmi_charging_enable", forced: mmiVal === "0", prefix: "当前 ", bold: mmiVal, suffix: "" });
     }
     for (var j = 0; j < favs.length; j++) {
       var n = favs[j];
       var eff = effMap[n.name] || "NA";
-      appendNodeRow(n.name, n.fa === "1", "force=", n.fa + ":" + n.fv, " · eff=" + eff);
+      rows.push({ name: n.name, forced: n.fa === "1", prefix: "force=", bold: n.fa + ":" + n.fv, suffix: " · eff=" + eff });
     }
+
     var subEl = $("nodesSubtitle");
     if (subEl && favs.length > 0) {
       subEl.textContent = favs.length + " 个核心强控节点实时状态";
     }
-    if (!host.childNodes.length) {
+
+    if (!rows.length) {
+      lastNodesKey = "";
+      nodeRowRefs = [];
       var empty = document.createElement("div");
       empty.className = "empty-tip";
       empty.textContent = "未能读取节点信息";
-      host.appendChild(empty);
+      host.replaceChildren(empty);
+      return;
+    }
+
+    var sigParts = [];
+    for (var s = 0; s < rows.length; s++) {
+      var r = rows[s];
+      sigParts.push(r.name + "|" + (r.forced ? "1" : "0") + "|" + r.prefix + "|" + r.bold + "|" + r.suffix);
+    }
+    var sig = sigParts.join(";;");
+    if (sig === lastNodesKey && nodeRowRefs.length === rows.length) return;
+    lastNodesKey = sig;
+
+    // 首次或行数变更时一次性原子替换；后续刷新就地更新文本，零高度坍缩与零滚动跳顶
+    if (nodeRowRefs.length !== rows.length) {
+      nodeRowRefs = [];
+      var frag = document.createDocumentFragment();
+      for (var k = 0; k < rows.length; k++) {
+        var row = document.createElement("div");
+        row.className = "node-item";
+        var nEl = document.createElement("span");
+        nEl.className = "node-name";
+        var mEl = document.createElement("span");
+        mEl.className = "node-meta";
+        var pNode = document.createTextNode("");
+        var bEl = document.createElement("b");
+        var sNode = document.createTextNode("");
+        mEl.appendChild(pNode);
+        mEl.appendChild(bEl);
+        mEl.appendChild(sNode);
+        row.appendChild(nEl);
+        row.appendChild(mEl);
+        frag.appendChild(row);
+        nodeRowRefs.push({ row: row, nEl: nEl, pNode: pNode, bEl: bEl, sNode: sNode });
+      }
+      host.replaceChildren(frag);
+    }
+
+    for (var m = 0; m < rows.length; m++) {
+      var item = rows[m];
+      var ref = nodeRowRefs[m];
+      ref.row.className = "node-item" + (item.forced ? " forced" : "");
+      ref.nEl.textContent = item.name;
+      ref.pNode.nodeValue = item.prefix;
+      ref.bEl.textContent = item.bold;
+      ref.sNode.nodeValue = item.suffix;
     }
   }
 
@@ -1109,13 +1245,14 @@
     state.csvPoints = [];
     var statsHost = $("csvStats");
     if (statsHost) {
-      statsHost.textContent = "";
+      var frag = document.createDocumentFragment();
       var placeholders = ["点数 —", "峰值功率 —", "峰值温度 —", "Reset —"];
       for (var i = 0; i < placeholders.length; i++) {
         var sp = document.createElement("span");
         sp.textContent = placeholders[i];
-        statsHost.appendChild(sp);
+        frag.appendChild(sp);
       }
+      statsHost.replaceChildren(frag);
     }
     if ($("csvSvg")) {
       var textEl = document.createElementNS("http://www.w3.org/2000/svg", "text");
@@ -1125,8 +1262,7 @@
       textEl.setAttribute("fill", "var(--mx-text-muted)");
       textEl.setAttribute("font-size", "12");
       textEl.textContent = msg || "暂无充电会话记录";
-      $("csvSvg").textContent = "";
-      $("csvSvg").appendChild(textEl);
+      $("csvSvg").replaceChildren(textEl);
     }
   }
 
@@ -1144,15 +1280,16 @@
     }
     lastCsvListKey = key;
 
-    sel.textContent = "";
+    var frag = document.createDocumentFragment();
     for (var j = 0; j < csvLines.length; j++) {
       var parts = csvLines[j].slice(4).split("|");
       var opt = document.createElement("option");
       opt.value = parts[0];
       opt.textContent = parts[0] + " (" + (parts[1] || 0) + " 行)";
-      sel.appendChild(opt);
+      frag.appendChild(opt);
     }
     if (csvLines.length > 0) {
+      sel.replaceChildren(frag);
       if (prevVal) {
         for (var k = 0; k < sel.options.length; k++) {
           if (sel.options[k].value === prevVal) { sel.value = prevVal; break; }
@@ -1164,7 +1301,7 @@
     var emptyOpt = document.createElement("option");
     emptyOpt.value = "";
     emptyOpt.textContent = "暂无充电 CSV 记录";
-    sel.appendChild(emptyOpt);
+    sel.replaceChildren(emptyOpt);
     updateCsvActionButtons(false);
     resetCsvUiEmpty();
     return "";
@@ -1175,7 +1312,7 @@
     for (i = 0; i < csvLines.length; i++) list.push(csvLines[i].slice(4).split("|"));
     var box = $("csvOptions");
     if (box) {
-      box.textContent = "";
+      var frag = document.createDocumentFragment();
       for (i = 0; i < list.length; i++) {
         var nm = list[i][0], rows = list[i][1] || 0;
         var rowWrap = document.createElement("div");
@@ -1218,8 +1355,9 @@
         });
         rowWrap.appendChild(btn);
         rowWrap.appendChild(delBtn);
-        box.appendChild(rowWrap);
+        frag.appendChild(rowWrap);
       }
+      box.replaceChildren(frag);
     }
     var lbl = $("csvSelectValue");
     if (lbl) lbl.textContent = current || "—";
@@ -1453,7 +1591,6 @@
   function renderCsvDetailKpis(kv, points) {
     var grid = $("csvDetailGrid");
     if (!grid) return;
-    grid.textContent = "";
     var proto = PROTO_MAP[kv.PROTO] || (kv.PROTO || "—");
     var durS = num(kv.DURATION_S, 0);
     var startSoc = num(kv.START_SOC, points.length ? points[0].soc : 0);
@@ -1468,14 +1605,16 @@
     var fccVal = fccRaw !== "NA" ? ("~" + fccRaw + " Ah") : "不足以估算";
     var cvSocRaw = kv.CV_ONLY_SOC || "NA";
     var cvText = cvSocRaw !== "NA" ? (cvSocRaw + "% 触发") : "未触发";
-
-    grid.appendChild(createKvCell("充电耗时 · 协议", fmtDuration(durS) + " · " + proto, "有效样本 " + valOr(kv.ROWS, points.length) + " 点"));
-    grid.appendChild(createKvCell("SOC 变化", startSoc + "% → " + endSoc + "%", "净充入 " + (dSoc >= 0 ? "+" : "") + dSoc + "%"));
-    grid.appendChild(createKvCell("估算充入电量", ah + " Ah", wh + " Wh (梯形积分)"));
-    grid.appendChild(createKvCell("峰值功率 / 电流", valOr(kv.PEAK_W, "0.0") + " W · " + valOr(kv.PEAK_MA, "0") + " mA", "最低 " + valOr(kv.MIN_W, "0.0") + " W · " + valOr(kv.MIN_MA, "0") + " mA"));
-    grid.appendChild(createKvCell("温区与电压区间", valOr(kv.MIN_T, "0.0") + "~" + valOr(kv.PEAK_T, "0.0") + " °C", minV + "~" + maxV + "V · VBUS≤" + peakVbus + "V"));
     var badRows = num(kv.BAD_ROWS, 0);
-    grid.appendChild(createKvCell("等效容量与事件", fccVal, "保护 " + valOr(kv.PROTECT_HITS, 0) + " · TR " + valOr(kv.TIMER_DONE, 0) + " · CV " + cvText + (badRows > 0 ? " · 坏行 " + badRows + " 已跳过" : "")));
+
+    var frag = document.createDocumentFragment();
+    frag.appendChild(createKvCell("充电耗时 · 协议", fmtDuration(durS) + " · " + proto, "有效样本 " + valOr(kv.ROWS, points.length) + " 点"));
+    frag.appendChild(createKvCell("SOC 变化", startSoc + "% → " + endSoc + "%", "净充入 " + (dSoc >= 0 ? "+" : "") + dSoc + "%"));
+    frag.appendChild(createKvCell("估算充入电量", ah + " Ah", wh + " Wh (梯形积分)"));
+    frag.appendChild(createKvCell("峰值功率 / 电流", valOr(kv.PEAK_W, "0.0") + " W · " + valOr(kv.PEAK_MA, "0") + " mA", "最低 " + valOr(kv.MIN_W, "0.0") + " W · " + valOr(kv.MIN_MA, "0") + " mA"));
+    frag.appendChild(createKvCell("温区与电压区间", valOr(kv.MIN_T, "0.0") + "~" + valOr(kv.PEAK_T, "0.0") + " °C", minV + "~" + maxV + "V · VBUS≤" + peakVbus + "V"));
+    frag.appendChild(createKvCell("等效容量与事件", fccVal, "保护 " + valOr(kv.PROTECT_HITS, 0) + " · TR " + valOr(kv.TIMER_DONE, 0) + " · CV " + cvText + (badRows > 0 ? " · 坏行 " + badRows + " 已跳过" : "")));
+    grid.replaceChildren(frag);
   }
 
   function niceCeil(v, steps) {
@@ -1523,7 +1662,7 @@
   function buildReadoutDom() {
     var box = $("csvDetailReadout");
     if (!box) return;
-    box.textContent = "";
+    var frag = document.createDocumentFragment();
     var top = document.createElement("div");
     top.className = "readout-top";
     var timeEl = document.createElement("span");
@@ -1547,8 +1686,9 @@
       metrics.appendChild(wrap);
       vals[spec[i][0]] = b;
     }
-    box.appendChild(top);
-    box.appendChild(metrics);
+    frag.appendChild(top);
+    frag.appendChild(metrics);
+    box.replaceChildren(frag);
     csvReadoutEls = { box: box, timeEl: timeEl, noteEl: noteEl, vals: vals };
   }
 
@@ -1864,17 +2004,20 @@
 
     var protoLabel = PROTO_MAP[kv.PROTO] || (kv.PROTO || "—");
     var statsHost = $("csvStats");
-    statsHost.textContent = "";
-    var statItems = [
-      "点数 " + (kv.ROWS || 0),
-      "峰值 " + (kv.PEAK_W || 0) + "W",
-      "峰温 " + (kv.PEAK_T || 0) + "°C",
-      protoLabel + " · TR " + (kv.TIMER_DONE || 0)
-    ];
-    for (var sIdx = 0; sIdx < statItems.length; sIdx++) {
-      var sp = document.createElement("span");
-      sp.textContent = statItems[sIdx];
-      statsHost.appendChild(sp);
+    if (statsHost) {
+      var statsFrag = document.createDocumentFragment();
+      var statItems = [
+        "点数 " + (kv.ROWS || 0),
+        "峰值 " + (kv.PEAK_W || 0) + "W",
+        "峰温 " + (kv.PEAK_T || 0) + "°C",
+        protoLabel + " · TR " + (kv.TIMER_DONE || 0)
+      ];
+      for (var sIdx = 0; sIdx < statItems.length; sIdx++) {
+        var sp = document.createElement("span");
+        sp.textContent = statItems[sIdx];
+        statsFrag.appendChild(sp);
+      }
+      statsHost.replaceChildren(statsFrag);
     }
 
     var rows = String(kv._BODY || "").trim().split(/\r?\n/).filter(Boolean);
@@ -2064,13 +2207,11 @@
     function paint() { raf2 = 0; track.style.transform = "translate3d(" + (baseX + dx) + "px,0,0)"; }
     function sched() { if (!raf2) raf2 = requestAnimationFrame(paint); }
     wrap.addEventListener("touchstart", function (e) {
-      if (e.touches.length !== 1) return;
+      if (e.touches.length !== 1 || document.documentElement.classList.contains("modal-open")) return;
       sx = e.touches[0].clientX; sy = e.touches[0].clientY;
       dx = 0; axis = null; dragging = true;
-      track.classList.add("is-dragging");
       baseX = -(curIdx * (wrap.clientWidth || 0));
       if (raf2) { cancelAnimationFrame(raf2); raf2 = 0; }
-      track.style.transform = "translate3d(" + baseX + "px,0,0)";
     }, { passive: true });
     wrap.addEventListener("touchmove", function (e) {
       if (!dragging || e.touches.length !== 1) return;
@@ -2078,9 +2219,10 @@
       var mx = e.touches[0].clientX - sx, my = e.touches[0].clientY - sy;
       if (axis === null) {
         var amx = Math.abs(mx), amy = Math.abs(my);
-        if (amy > 6 && amy > amx) { axis = "v"; return; }
-        if (amx <= 6 || amx <= amy) return;
+        if (amy > 8 && amy >= amx) { axis = "v"; return; }
+        if (amx <= 10 || amx <= amy * 1.15) return;
         axis = "h";
+        track.classList.add("is-dragging");
       }
       if (e.cancelable) e.preventDefault();
       var d = mx;
@@ -2089,8 +2231,10 @@
     }, { passive: false });
     function end() {
       if (!dragging) return;
+      var wasH = axis === "h";
       dragging = false; axis = null;
       if (raf2) { cancelAnimationFrame(raf2); raf2 = 0; }
+      if (!wasH) return;
       track.classList.remove("is-dragging");
       var w = wrap.clientWidth || 0;
       var th = w ? Math.min(w * 0.22, 96) : 64;
@@ -2131,17 +2275,31 @@
   }
 
   function initTheme() {
-    // 默认跟随系统，三态循环：跟随系统 -> 浅色 -> 深色 -> 跟随系统
-    onEl("themeBtn", "click", function () {
-      var cur = document.documentElement.getAttribute("data-theme") || "auto";
-      var next = cur === "auto" ? "light" : (cur === "light" ? "dark" : "auto");
-      if (next === "auto") {
-        document.documentElement.removeAttribute("data-theme");
-        toast("已跟随系统外观");
-      } else {
-        document.documentElement.setAttribute("data-theme", next);
-        toast(next === "dark" ? "已切换暗色主题" : "已切换亮色主题");
+    var root = document.documentElement;
+    var mq = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+    try {
+      var saved = window.localStorage && window.localStorage.getItem("cvchg_theme");
+      if (saved === "light" || saved === "dark") {
+        root.setAttribute("data-theme", saved);
       }
+    } catch (e) {}
+
+    function isCurrentlyDark() {
+      var attr = root.getAttribute("data-theme");
+      if (attr === "dark") return true;
+      if (attr === "light") return false;
+      return !!(mq && mq.matches);
+    }
+
+    // 点一次直接按当前视觉明暗反转，并临时禁用过渡保证所有按钮与卡片同帧换色
+    onEl("themeBtn", "click", function () {
+      var next = isCurrentlyDark() ? "light" : "dark";
+      root.classList.add("theme-switching");
+      root.setAttribute("data-theme", next);
+      void root.offsetHeight;
+      root.classList.remove("theme-switching");
+      try { window.localStorage && window.localStorage.setItem("cvchg_theme", next); } catch (e) {}
+      toast(next === "dark" ? "已切换暗色主题" : "已切换亮色主题");
     });
   }
 
@@ -2170,39 +2328,57 @@
       toast("已刷新");
     });
 
-    // Tab 2 协议开关（串行化 + 乐观更新 + 失败本地回滚，与表单 dirty 隔离）
-    function handleProtoSwitchClick(cfgKey, switchId) {
+    // Tab 2 开关统一乐观执行：0ms 在队列外立即翻色 + pendingSwitches 防轮询回写 + 队列清空时回读真实状态
+    function submitSwitchToggle(switchId, cfgKey, pairs, prevVal, nextVal, onSuccess) {
+      setSwitch(switchId, nextVal === "1");
+      state.status[cfgKey] = nextVal;
+      pendingSwitches[cfgKey] = (pendingSwitches[cfgKey] || 0) + 1;
+      mutationGen++;
       enqueueMutation(async function () {
-        if (!state.status) return;
-        var curU = state.status.CFG_UFCS_ENABLE === "0" ? "0" : "1";
-        var curV = state.status.CFG_VOOC_ENABLE === "0" ? "0" : "1";
-        var curP = state.status.CFG_PPS_ENABLE === "0" ? "0" : "1";
-        var prevVal = state.status[cfgKey] === "0" ? "0" : "1";
-        var next = prevVal === "1" ? "0" : "1";
-
-        var nextU = cfgKey === "CFG_UFCS_ENABLE" ? next : curU;
-        var nextV = cfgKey === "CFG_VOOC_ENABLE" ? next : curV;
-        var nextP = cfgKey === "CFG_PPS_ENABLE" ? next : curP;
-
-        if (nextU === "0" && nextV === "0" && nextP === "0") {
-          setSwitch(switchId, prevVal === "1");
-          toast("至少保留一种快充协议，不能同时关闭 UFCS / VOOC / PPS");
-          return;
-        }
-
-        setSwitch(switchId, next === "1");
-        state.status[cfgKey] = next;
-        var confKey = cfgKey.replace(/^CFG_/, "");
-        await applyConfPairs([confKey + "=" + next], {
-          quiet: true,
-          revertOnFail: true,
-          keepDirty: true,
-          onRollback: function () {
-            if (state.status) state.status[cfgKey] = prevVal;
-            setSwitch(switchId, prevVal === "1");
+        var ok = false;
+        try {
+          ok = await applyConfPairs(pairs, {
+            quiet: true,
+            deferStatus: true,
+            keepDirty: true,
+            onRollback: function () {
+              if ((pendingSwitches[cfgKey] || 0) <= 1) {
+                if (state.status) state.status[cfgKey] = prevVal;
+                setSwitch(switchId, prevVal === "1");
+              }
+            }
+          });
+          if (ok && onSuccess) onSuccess(nextVal);
+        } finally {
+          pendingSwitches[cfgKey] = Math.max(0, (pendingSwitches[cfgKey] || 1) - 1);
+          if (pendingMutationCount <= 1) {
+            loadStatus(true);
           }
-        });
+        }
       });
+    }
+
+    // Tab 2 协议开关（0ms 乐观更新 + 跨键约束检查 + 串行落盘 + 失败回滚，与表单 dirty 隔离）
+    function handleProtoSwitchClick(cfgKey, switchId) {
+      if (!state.status) return;
+      var curU = state.status.CFG_UFCS_ENABLE === "0" ? "0" : "1";
+      var curV = state.status.CFG_VOOC_ENABLE === "0" ? "0" : "1";
+      var curP = state.status.CFG_PPS_ENABLE === "0" ? "0" : "1";
+      var prevVal = state.status[cfgKey] === "0" ? "0" : "1";
+      var next = prevVal === "1" ? "0" : "1";
+
+      var nextU = cfgKey === "CFG_UFCS_ENABLE" ? next : curU;
+      var nextV = cfgKey === "CFG_VOOC_ENABLE" ? next : curV;
+      var nextP = cfgKey === "CFG_PPS_ENABLE" ? next : curP;
+
+      if (nextU === "0" && nextV === "0" && nextP === "0") {
+        setSwitch(switchId, prevVal === "1");
+        toast("至少保留一种快充协议，不能同时关闭 UFCS / VOOC / PPS");
+        return;
+      }
+
+      var confKey = cfgKey.replace(/^CFG_/, "");
+      submitSwitchToggle(switchId, cfgKey, [confKey + "=" + next], prevVal, next);
     }
 
     onEl("ufcsSwitch", "click", function () { handleProtoSwitchClick("CFG_UFCS_ENABLE", "ufcsSwitch"); });
@@ -2210,82 +2386,34 @@
     onEl("ppsSwitch", "click", function () { handleProtoSwitchClick("CFG_PPS_ENABLE", "ppsSwitch"); });
 
     onEl("timerResetSwitch", "click", function () {
-      enqueueMutation(async function () {
-        if (!state.status) return;
-        var prevVal = state.status.CFG_TIMER_RESET_ENABLE === "1" ? "1" : "0";
-        var next = prevVal === "1" ? "0" : "1";
-        setSwitch("timerResetSwitch", next === "1");
-        state.status.CFG_TIMER_RESET_ENABLE = next;
-        await applyConfPairs(["TIMER_RESET_ENABLE=" + next], {
-          quiet: true,
-          revertOnFail: true,
-          keepDirty: true,
-          onRollback: function () {
-            if (state.status) state.status.CFG_TIMER_RESET_ENABLE = prevVal;
-            setSwitch("timerResetSwitch", prevVal === "1");
-          }
-        });
-      });
+      if (!state.status) return;
+      var prevVal = state.status.CFG_TIMER_RESET_ENABLE === "1" ? "1" : "0";
+      var next = prevVal === "1" ? "0" : "1";
+      submitSwitchToggle("timerResetSwitch", "CFG_TIMER_RESET_ENABLE", ["TIMER_RESET_ENABLE=" + next], prevVal, next);
     });
 
     onEl("shellInjectSwitch", "click", function () {
-      enqueueMutation(async function () {
-        if (!state.status || state.status.SHELL_INJECT_NODE_OK === "0") return;
-        var prevVal = state.status.CFG_SHELL_TEMP_INJECT === "1" ? "1" : "0";
-        var next = prevVal === "1" ? "0" : "1";
-        setSwitch("shellInjectSwitch", next === "1");
-        state.status.CFG_SHELL_TEMP_INJECT = next;
-        await applyConfPairs(["SHELL_TEMP_INJECT=" + next], {
-          quiet: true,
-          revertOnFail: true,
-          keepDirty: true,
-          onRollback: function () {
-            if (state.status) state.status.CFG_SHELL_TEMP_INJECT = prevVal;
-            setSwitch("shellInjectSwitch", prevVal === "1");
-          }
-        });
-      });
+      if (!state.status || state.status.SHELL_INJECT_NODE_OK === "0") return;
+      var prevVal = state.status.CFG_SHELL_TEMP_INJECT === "1" ? "1" : "0";
+      var next = prevVal === "1" ? "0" : "1";
+      submitSwitchToggle("shellInjectSwitch", "CFG_SHELL_TEMP_INJECT", ["SHELL_TEMP_INJECT=" + next], prevVal, next);
     });
 
     onEl("bypassBuckSwitch", "click", function () {
-      enqueueMutation(async function () {
-        if (!state.status || state.status.PLC_FORCE_BUCK_NODE_OK === "0") return;
-        var prevVal = state.status.CFG_BYPASS_FORCE_BUCK === "1" ? "1" : "0";
-        var next = prevVal === "1" ? "0" : "1";
-        setSwitch("bypassBuckSwitch", next === "1");
-        state.status.CFG_BYPASS_FORCE_BUCK = next;
-        await applyConfPairs(["BYPASS_FORCE_BUCK=" + next], {
-          quiet: true,
-          revertOnFail: true,
-          keepDirty: true,
-          onRollback: function () {
-            if (state.status) state.status.CFG_BYPASS_FORCE_BUCK = prevVal;
-            setSwitch("bypassBuckSwitch", prevVal === "1");
-          }
-        });
-      });
+      if (!state.status || state.status.PLC_FORCE_BUCK_NODE_OK === "0") return;
+      var prevVal = state.status.CFG_BYPASS_FORCE_BUCK === "1" ? "1" : "0";
+      var next = prevVal === "1" ? "0" : "1";
+      submitSwitchToggle("bypassBuckSwitch", "CFG_BYPASS_FORCE_BUCK", ["BYPASS_FORCE_BUCK=" + next], prevVal, next);
     });
 
     // Tab 2 内核钩子配置开关：写 cvchg.conf，由运行中的 cvchg.sh 热同步，不直接裸写内核节点
     function enqueueHookToggle(switchId, cfgKey, confKey, extraPairs) {
-      return enqueueMutation(async function () {
-        if (!state.status || state.status.HOOK_LOADED !== "1") return;
-        var prevVal = state.status[cfgKey] === "1" ? "1" : "0";
-        var nextVal = prevVal === "1" ? "0" : "1";
-        var pairs = [confKey + "=" + nextVal];
-        if (extraPairs && extraPairs.length) pairs = pairs.concat(extraPairs);
-        setSwitch(switchId, nextVal === "1");
-        state.status[cfgKey] = nextVal;
-        await applyConfPairs(pairs, {
-          quiet: true,
-          revertOnFail: true,
-          keepDirty: true,
-          onRollback: function () {
-            if (state.status) state.status[cfgKey] = prevVal;
-            setSwitch(switchId, prevVal === "1");
-          }
-        });
-      });
+      if (!state.status || state.status.HOOK_LOADED !== "1") return;
+      var prevVal = state.status[cfgKey] === "1" ? "1" : "0";
+      var nextVal = prevVal === "1" ? "0" : "1";
+      var pairs = [confKey + "=" + nextVal];
+      if (extraPairs && extraPairs.length) pairs = pairs.concat(extraPairs);
+      submitSwitchToggle(switchId, cfgKey, pairs, prevVal, nextVal);
     }
     onEl("ladderSwitch", "click", function () {
       if (!state.status || state.status.HOOK_LOADED !== "1") return;
@@ -2296,28 +2424,22 @@
           "关闭阶梯末档改写",
           "当前 PPS_SETPOINT 为 " + curPpsSp + "mV（>4490mV）。关闭阶梯钩子将同步把 PPS_SETPOINT 降至 4480mV 以避开三方 PPS 4500mV 掉压门限，是否继续？",
           function () {
-            enqueueMutation(async function () {
-              if (!state.status || state.status.HOOK_LOADED !== "1") return;
-              var prevVal = state.status.CFG_LADDER_HOOK_ENABLE === "1" ? "1" : "0";
-              if (prevVal === "0") return;
-              setSwitch("ladderSwitch", false);
-              state.status.CFG_LADDER_HOOK_ENABLE = "0";
-              var ok = await applyConfPairs(["LADDER_HOOK_ENABLE=0", "PPS_SETPOINT=4480"], {
-                quiet: true,
-                revertOnFail: true,
-                keepDirty: true,
-                onRollback: function () {
-                  if (state.status) state.status.CFG_LADDER_HOOK_ENABLE = prevVal;
-                  setSwitch("ladderSwitch", prevVal === "1");
-                }
-              });
-              if (ok) {
+            if (!state.status || state.status.HOOK_LOADED !== "1") return;
+            var prevVal = state.status.CFG_LADDER_HOOK_ENABLE === "1" ? "1" : "0";
+            if (prevVal === "0") return;
+            submitSwitchToggle(
+              "ladderSwitch",
+              "CFG_LADDER_HOOK_ENABLE",
+              ["LADDER_HOOK_ENABLE=0", "PPS_SETPOINT=4480"],
+              prevVal,
+              "0",
+              function () {
                 if (state.formBaseline) state.formBaseline.PPS_SETPOINT = 4480;
                 if (state.status) state.status.CFG_PPS_SETPOINT = "4480";
                 if ($("inPpsSetpoint")) $("inPpsSetpoint").value = "4480";
                 setDirty(isFormDirty());
               }
-            });
+            );
           }
         );
         return;
