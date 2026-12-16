@@ -30,7 +30,7 @@
         </div>
         <div class="title-wrap">
           <h1>恒压充电模块</h1>
-          <p class="subtitle"><span id="modelText">PJZ110</span> <span class="dot">·</span> <span id="verText">—</span></p>
+          <p class="subtitle"><span id="modelText">—</span> <span class="dot">·</span> <span id="verText">—</span></p>
         </div>
       </div>
       <div class="topbar-actions">
@@ -65,7 +65,7 @@
       <section class="miuix-card hero-card">
         <div class="hero-top">
           <div class="hero-metric">
-            <span class="hero-kicker" id="heroKicker">2S 实时包功率</span>
+            <span class="hero-kicker" id="heroKicker">实时包功率</span>
             <div class="hero-num-line">
               <span class="hero-num" id="heroPower">0.0</span>
               <span class="hero-unit">W</span>
@@ -352,7 +352,7 @@
               <b>阶梯末档改写 (ladder_hook)</b>
               <small class="node-pill" id="ladderNodePill">—</small>
             </div>
-            <span>将 PPS/UFCS 阶梯末档抬高至 目标电压 + LADDER_MV_MARGIN（上限 FAILSAFE-5；默认 PPS 4565mV / UFCS 4570mV），避免 4500mV 提前退出掉 5V</span>
+            <span>将 PPS/UFCS 阶梯末档抬高至 目标电压 + LADDER_MV_MARGIN（上限 FAILSAFE-5；如一加 13 默认 PPS 4565mV / UFCS 4570mV），避免原厂阶梯末档提前退出掉 5V</span>
           </div>
           <button class="miuix-switch" id="ladderSwitch" type="button" role="switch" aria-checked="false"><span></span></button>
         </div>
@@ -510,7 +510,7 @@
         <div class="card-head">
           <div>
             <h2>高压与过压保护阈值</h2>
-            <p>默认锁定安全基线（含 PPS 4550mV 与 Failsafe 4575mV），解锁后可修改</p>
+            <p>默认锁定机型安全基线（按设备 Profile 自动标定），解锁后可修改</p>
           </div>
           <button class="miuix-switch" id="unlockHvSwitch" type="button" role="switch" aria-checked="false" aria-label="解锁高压参数"><span></span></button>
         </div>
@@ -566,7 +566,7 @@
         <div class="card-head">
           <div>
             <h2>进程与内核钩子</h2>
-            <p>Rust 守护进程与 kprobe 拦截计数</p>
+            <p id="diagDeviceSub">Rust 守护进程与 kprobe 拦截计数</p>
           </div>
         </div>
         <div class="kv-grid">
@@ -733,6 +733,6 @@
   </div>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="app.js?v=50"></script>
+  <script src="app.js?v=51"></script>
 </body>
 </html>

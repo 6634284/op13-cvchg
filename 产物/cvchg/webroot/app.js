@@ -755,6 +755,13 @@
     state.status = d;
     if ($("modelText") && d.DEVICE_MODEL) $("modelText").textContent = d.DEVICE_MODEL;
     $("verText").textContent = d.MOD_VERSION || "—";
+    if ($("diagDeviceSub")) {
+      var parts = [];
+      if (d.KMI_KEY && d.KMI_KEY !== "unknown") parts.push(d.KMI_KEY);
+      if (d.PROFILE_MATCH) parts.push(d.PROFILE_MATCH);
+      if (d.CELL_SERIES === "1" || d.CELL_SERIES === "2") parts.push(d.CELL_SERIES + "S");
+      $("diagDeviceSub").textContent = parts.length ? parts.join(" · ") : "Rust 守护进程与 kprobe 拦截计数";
+    }
 
     var ph = PHASE_MAP[d.CTL_PHASE] || { text: d.CTL_PHASE || "未知", cls: "offline" };
     var pill = $("phasePill");
@@ -1662,7 +1669,7 @@
     return Math.ceil(v / m) * m;
   }
 
-  // 多量纲策略：左轴为 2S 包功率(W)；其余指标归一化显示（电流 0~峰值档、温度 20℃ 档、SOC 0~100%、单芯电压 2.8~5.0V）
+  // 多量纲策略：左轴为整包功率(W，按 1S/2S 拓扑计算)；其余指标归一化显示（电流 0~峰值档、温度 20℃ 档、SOC 0~100%、单芯电压 2.8~5.0V）
   function buildScrubOverlay(svg) {
     var g = document.createElementNS("http://www.w3.org/2000/svg", "g");
     g.setAttribute("id", "csvScrubGroup");
@@ -2461,7 +2468,7 @@
       if (curOn && curPpsSp > 4490) {
         openModal(
           "关闭阶梯末档改写",
-          "当前 PPS_SETPOINT 为 " + curPpsSp + "mV（>4490mV）。关闭阶梯钩子将同步把 PPS_SETPOINT 降至 4480mV 以避开三方 PPS 4500mV 掉压门限，是否继续？",
+          "当前 PPS_SETPOINT 为 " + curPpsSp + "mV（>4490mV）。关闭阶梯钩子将同步把 PPS_SETPOINT 降至 4480mV 以避开三方 PPS 末档掉压门限，是否继续？",
           function () {
             if (!state.status || state.status.HOOK_LOADED !== "1") return;
             var prevVal = state.status.CFG_LADDER_HOOK_ENABLE === "1" ? "1" : "0";

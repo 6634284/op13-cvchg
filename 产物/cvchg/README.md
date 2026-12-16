@@ -1,8 +1,8 @@
 # 恒压充电控制模块 `cvchg`（KernelSU / Magisk）
 
-- **当前版本**：`v1.24.5`（`versionCode=90`）
-- **适用环境**：一加 13（`PJZ110` / KernelSU & Magisk）
-- **工作原理**：用户态 `/proc/oplus-votable` 恒压与闭环温控控制器 + 轻量辅助模块 `cvchg.ko`，不刷分区、不改 `dtbo`、不修改原厂驱动镜像。
+- **当前版本**：`v2.1.0`（`versionCode=110`）
+- **适用环境**：欧加系（一加 / OPPO / 真我）搭载 `oplus_chg_v2` + `/proc/oplus-votable` 的设备（ColorOS / OxygenOS / realme UI，KernelSU & Magisk），以一加 13（`PJZ110`）为参考基线，内置 38 款 DTBO 标定 Profile 与 5 世代 GKI KMI 内核模块自动路由。
+- **工作原理**：零依赖 Rust 静态统一主控（`bin/cvchg`）+ 轻量运行期可逆内核模块（`bin/ko/<kmi>.ko`），不刷分区、不改 `dtbo`、不修改原厂驱动镜像。
 
 ---
 
@@ -40,29 +40,27 @@
 
 ```text
 cvchg/
-├── module.prop         # 模块元信息（v1.24.5 / versionCode=90）
-├── customize.sh        # 安装权限设置；覆盖升级保留 cvchg.conf 与 logs/
-├── service.sh          # 开机自启守护（进程表+锁双防双开、日志轮转、charger_wait -> cvchg.sh）
-├── post-fs-data.sh     # 启动早期清理残留实例、强控节点、锁与瞬态状态文件
-├── uninstall.sh        # 停服、清钩子、还原壳温、rmmod cvchg、释放全部节点
-├── cvchg.conf          # 主配置文件（45 项）
+├── module.prop         # 模块元信息（v2.1.0 / versionCode=110）
+├── customize.sh        # 安装权限设置；覆盖升级保留配置与日志，全新安装按设备 Profile 自动标定 cvchg.conf
+├── service.sh          # 薄包装 -> exec bin/cvchg service（开机自启守护、多 KMI 路由、cgroup 逃逸）
+├── post-fs-data.sh     # 薄包装 -> exec bin/cvchg post-fs-data（启动早期清理残留实例、强控节点与锁）
+├── uninstall.sh        # 薄包装 -> exec bin/cvchg uninstall（停服、清钩子、还原壳温、rmmod、释放节点）
+├── cvchg.conf          # 主配置文件（46 项，含可选 CELL_SERIES）
 ├── README.md           # 本文档
-├── lib/common.sh       # 公共库（9+3 votable、.conf.lock、壳温注入、旁路强制 Buck、功率封顶、45 项校验/原子写）
 ├── bin/
-│   ├── charger_wait    # Netlink uevent 零轮询阻塞监听插电
-│   ├── cvchg.ko        # 内核辅助模块（vote + puc_strategy_get_data + warm_hook + pdo_hook kprobe）
-│   ├── cvchg.sh        # 主充电控制器（UFCS / PPS）
-│   └── webui.sh        # WebUI 后端 CLI
+│   ├── cvchg           # 纯静态 AArch64 Rust 统一二进制（内置 service/run/wait/recon/init-conf/webui）
+│   ├── ko/<kmi>.ko     # 多世代 GKI KMI 内核辅助模块（6.1/6.6/6.12-5/6.12-6/6.18 自动路由）
+│   └── webui.sh        # 命令行兼容薄包装 -> exec bin/cvchg webui
 └── webroot/            # MIUIX WebUI（index.html / style.css / app.js）
 ```
 
 ---
 
-## 配置说明（`cvchg.conf`，共 45 项）
+## 配置说明（`cvchg.conf`，共 46 项）
 
-通过 WebUI 保存采用**增量写入**（只写入实际变更的键），一般 1–2 秒内由运行中的 `cvchg.sh` 热重载生效；三协议开关需物理重新拔插生效。
+通过 WebUI 保存采用**增量写入**（只写入实际变更的键），一般 1–2 秒内由运行中的 `cvchg run` 热重载生效；三协议开关需物理重新拔插生效。
 
-> 2S 串联电池说明：以下所有电压均为**单芯 mV**，整包功率 = `2 × 单芯电压 × 电池电流`。温度单位统一为 `0.1°C`（WebUI 界面按 `°C` 显示与输入）。
+> 1S / 2S 串联电池说明：以下所有电压均为**单芯 mV**，整包功率 = `CELL_SERIES × 单芯电压 × 电池电流`（默认 `CELL_SERIES=0` 按内置 Profile 与设备树 `oplus,batt_num` 自动识别）；温度单位统一为 `0.1°C`（WebUI 界面按 `°C` 显示与输入）。下表默认值为一加 13（`PJZ110`）参考基线，其它机型首次安装自动按各自安全压限标定。
 
 | 分组 | 键名 | 默认值 | 校验范围与约束 |
 |---|---|---:|---|
@@ -92,7 +90,7 @@ cvchg/
 | 过压红线 | `FAILSAFE_RECOVER_MV` | `4200` | `3800..<= WARN_ZONE`（mV，低于此值解锁） |
 | CV_ONLY | `SOC_CV_ONLY` | `85` | `0..100`（`%`） |
 | CV_ONLY | `VBAT_CV_ONLY` | `4560` | `4000..4600`（mV） |
-| 内核钩子 | `FULL_HOOK_ENABLE` | `0` | `0` / `1`（接管期启用满充票拦截） |
+| 内核钩子 | `FULL_HOOK_ENABLE` | `1` | `0` / `1`（接管期启用满充票拦截） |
 | 内核钩子 | `FULL_HOOK_MAX_TEMP` | `500` | `300..500`（`0.1°C`，钩子温度安全阀） |
 | 内核钩子 | `LADDER_HOOK_ENABLE` | `1` | `0` / `1`（接管期改写阶梯末档电压） |
 | 内核钩子 | `LADDER_MV_MARGIN` | `15` | `0..40`（mV，末档 = `min(eff_setpoint + margin, FAILSAFE-5)`，钳在 `4400..4590`） |
@@ -109,12 +107,13 @@ cvchg/
 | 满充终止 | `TERM_COUNT` | `3` | `1..10`（连续达标拍数） |
 | 底层参数 | `GAUGE_RATE` | `1000` | `100..1000`（ms，电量计更新周期投票） |
 | 底层参数 | `VOTABLE_DIV` | `1` | `1..10`（电流投票除数） |
+| 设备拓扑 | `CELL_SERIES` | `0` | `0`（自动识别）/ `1`（1S）/ `2`（2S） |
 
 ---
 
 ## 安装、日志与 WebUI 操作
 
-1. **安装 / 覆盖升级**：在 KernelSU 或 Magisk 管理器中刷入 `cvchg-v1.24.5.zip` 并重启。覆盖升级自动保留已有 `cvchg.conf` 与 `logs/`（自动清理旧瞬态锁与状态文件）。
+1. **安装 / 覆盖升级**：在 KernelSU 或 Magisk 管理器中刷入 `cvchg-universal-v2.1.0.zip`（或本地包 `cvchg-v2.1.0.zip`）并重启。覆盖升级自动保留已有 `cvchg.conf` 与 `logs/`；全新安装自动执行 `bin/cvchg init-conf` 按当前机型写入安全标定配置。新机型可通过 `su -c "/data/adb/modules/cvchg/bin/cvchg recon"` 一键采集脱敏侦察信息。
 2. **日志与历史记录**：
    - 运行日志：`/data/adb/modules/cvchg/logs/cvchg.log`（超过 512KB 自动轮转，固定保留 3 份：`cvchg.log`、`.1`、`.2`）。
    - 会话记录：`logs/cvchg-run-<epoch>.csv`（历史会话自动压缩为 `.csv.gz` 并**永久保留**，不会自动删除；可在 WebUI 总览卡片、会话列表或详情弹窗中手动删除，正在写入的当前会话受保护禁止误删）。
@@ -126,6 +125,8 @@ cvchg/
 
 ## 近期版本演进
 
+- **`v2.1.0`（`versionCode=110`）**：① 全面迈向欧加系多机型通用架构：新增 `device.rs`（38 款 DTBO 实测标定 Profile 覆盖 Linux 6.1–6.18、设备树 `oplus,batt_num` 1S/2S 自动识别、原厂 FV 安全护栏、纯 Rust ELF64 `cvchg recon` 与安装期 `init-conf` 自动标定）；② `cvchg.c` 跨代加固达成 32/32 款 6.1/6.6/6.12/6.18 机型四钩子 100% 离线指令指纹命中（`warm_hook` 兼容 6.1 Clang 17 穿插 `adrp`，`pdo_hook` 兼容 6.12/6.18 `cmp #1 + b.eq` 与 `tbnz #0`）；③ `service.rs` 新增多 KMI 路由（`bin/ko/<kmi>.ko` + 跨大版本防呆）与 Android 17 WebUI 重启服务 cgroup 逃逸（划掉管理器不再 `SIGKILL`）；④ 上线 GitHub Actions 5 世代 KMI 云端自动编译合包流水线。
+- **`v2.0.0`（`versionCode=100`）**：零依赖纯 `std` Rust 单二进制重构（`bin/cvchg` 替代旧 Shell + `charger_wait.c` 架构，旧源码归档至 `src/legacy-shell/`），WebUI 落地 `ksu.spawn` 真异步、0ms 乐观开关、无坍缩原地刷新与同帧主题瞬切，`webui status` 延迟压降至 ~10–19 ms、常驻双进程 RSS 仅 ~1.6 MB。
 - **`v1.24.5`（`versionCode=90`）**：① 修复 `clear_all_forces()` 与 `set_disable_node()` 盲写 `0 > force_active` 触发内核 `votable_force_active_write` 40+ 次冗余回调风暴的缺陷（改为先读后写脏检查幂等，干净节点零写入、零回调）；② `cvchg.sh` 启动期预检 `plc_bypass_active`，插电时已开启旁路直接进入 `plc_hold=1` 不再闪烁 `WARM_HOOK`/`SHELL_INJECT`；③ 新增可选配置 `BYPASS_FORCE_BUCK`（默认 `0`）及 WebUI「系统旁路供电增强」开关卡片，跨 C15–C17 提前同步 `/proc/oplus-votable/PLC_FORCE_BUCK`（仅在系统旁路入口 `oplus_plc_protocol_enable` 读取、不影响正常快充），解决第三方 UFCS/PPS 在 ≤95% 电量下被原厂拉入 CP 策略继续慢充不归零的问题。
 - **`v1.24.4`（`versionCode=89`）**：修复 UFCS / PPS 接管期强锁 `UFCS_CURR` / `PPS_CURR`（`force_active=1`）覆盖内核 `PLC_VOTER` 导致 ColorOS 系统自带/游戏助手旁路充电失效的问题——① `lib/common.sh` 新增零 fork `/sys/class/oplus_chg/common/plc` 读取与 `WIRED_CHARGING_DISABLE/PLC_VOTER` 回退检测，并优化 `mmi_restore()` 仅在非 `1` 时写入以减少冗余内核 `MmiChgInfo` 上报；② `cvchg.sh` 在 `FAILSAFE` / 高温保护之后、钩子同步与 `ENGAGE` / `TIMER_RESET` / `BUS_DROP` 之前新增 `plc_hold` 旁路让渡状态机（检测到 `status=3/4` 立即释放全部强控节点/钩子/壳温注入交还原厂，兼容 180s Watchdog `status=5 -> 3` 续期防抖，退出旁路后平滑恢复接管）；③ WebUI（`webui.sh` / `app.js`）补齐 `bypass` 状态徽标、钩子让渡提示与横幅通知。
 - **`v1.24.3`（`versionCode=88`）**：新增跨 C15–C17 零硬编码 `pdo_hook`（UFCS ADSP `ufcs_power_ready` 超时竞态自愈）与用户态 50 mA 量化去重；修复多 `service.sh` 并发实例互相清票导致掉 5V；新增可选 `shell_back` 壳温注入开关与 WebUI 控制卡片。

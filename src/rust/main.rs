@@ -13,8 +13,9 @@ mod webui;
 
 use std::process::ExitCode;
 
+use crate::config::conf_write_default;
 use crate::control::run_controller;
-use crate::device::run_recon;
+use crate::device::{resolve_device, run_recon};
 use crate::netlink::wait_for_charger;
 use crate::service::{run_post_fs_data, run_service, run_service_daemon, run_uninstall};
 use crate::sys::{SysEnv, MODULE_VERSION};
@@ -31,6 +32,7 @@ fn usage_text() -> String {
            cvchg post-fs-data     Early boot stale state cleanup\n  \
            cvchg uninstall        Stop service, restore nodes/hooks, rmmod\n  \
            cvchg recon            Read-only hardware, topology, FV & GKI CRC reconnaissance\n  \
+           cvchg init-conf        Generate device-calibrated default cvchg.conf\n  \
            cvchg webui <cmd> ...  WebUI backend CLI (status/nodes/diag/set_conf/...)\n  \
            cvchg --version        Print version\n  \
            cvchg --help           Show this help\n",
@@ -56,6 +58,19 @@ fn main() -> ExitCode {
         "recon" => {
             print!("{}", run_recon(&env));
             0
+        }
+        "init-conf" => {
+            let dev = resolve_device(&env, 0);
+            if conf_write_default(&env, false) {
+                println!(
+                    "init-conf ok: model={} series={}S profile={}",
+                    dev.model, dev.cell_series, dev.profile_label
+                );
+                0
+            } else {
+                eprintln!("init-conf failed: cannot write {}", env.conf_path.display());
+                1
+            }
         }
         "webui" => {
             let (code, output) = dispatch_webui(&env, &args[2..]);
