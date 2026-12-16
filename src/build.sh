@@ -267,7 +267,7 @@ if [ "$DO_BUILD_KO" = "1" ]; then
             EXTRA_SYMVERS="$(cd "$(dirname "$EXTRA_SYMVERS")" && pwd)/$(basename "$EXTRA_SYMVERS")"
         fi
         [ -f "$EXTRA_SYMVERS" ] || { echo "找不到 EXTRA_SYMVERS: $EXTRA_SYMVERS" >&2; exit 2; }
-    elif [ -f "$HERE/$MODNAME.symvers" ]; then
+    elif [ -z "$KO_OUT_NAME" ] && [ -f "$HERE/$MODNAME.symvers" ] && ! grep -q $'\talt_cb_patch_nops\t' "$KT/Module.symvers"; then
         EXTRA_SYMVERS="$HERE/$MODNAME.symvers"
     else
         EXTRA_SYMVERS=""

@@ -102,10 +102,13 @@ jobs:
             exit_off: "0x5f8"
             experimental: false
 
-          # Tier 3 (Experimental) — Android 14 GKI 6.1 (OnePlus 12 / Ace 3 Pro / Find X7 Ultra)
+          # Tier 3 (Experimental) — Android 14 GKI 6.1 (OnePlus 12 / Ace 3 Pro / Ace 5 / Find X7 Ultra / GT5 Pro / GT6)
+          # Uses upstream AOSP android14-6.1-lts (avoids OnePlusOSS sm8650 external oplus_resctrl Kconfig include)
+          # paired with real-hardware 11-symbol CRCs in abi/6.1-android14-11-4k.symvers.
           - kmi: "6.1-android14-11-4k"
-            repo: "https://github.com/OnePlusOSS/android_kernel_common_oneplus_sm8650.git"
-            branch: "oneplus/sm8650_v_15.0.0_oneplus12"
+            repo: "https://github.com/aosp-mirror/kernel_common.git"
+            branch: "android14-6.1-lts"
+            override_symvers: "abi/6.1-android14-11-4k.symvers"
             cfi_cfg: "CONFIG_CFI_CLANG"
             cfi_norm: "false"
             ext_modver: "false"
@@ -115,10 +118,11 @@ jobs:
             exit_off: ""
             experimental: true
 
-          # Tier 4 (Experimental) — Android 17 GKI 6.18 (next-gen Oplus devices)
+          # Tier 4 (Experimental) — Android 17 GKI 6.18 (Oplus Art / PYB110)
           - kmi: "6.18-android17-5-4k"
             repo: "https://github.com/aosp-mirror/kernel_common.git"
             branch: "android17-6.18"
+            override_symvers: "abi/6.18-android17-5-4k.symvers"
             cfi_cfg: "CONFIG_CFI"
             cfi_norm: "true"
             ext_modver: "true"
@@ -212,7 +216,11 @@ jobs:
             HOSTCFLAGS="-Wno-error=incompatible-pointer-types-discards-qualifiers" \
             -j"$(nproc)" modules_prepare
 
-          python3 tools/gen_symvers.py "$KT" "$KT/Module.symvers"
+          if [ -n "${{ matrix.override_symvers }}" ] && [ -f "${{ matrix.override_symvers }}" ]; then
+            python3 tools/gen_symvers.py "$KT" "$KT/Module.symvers" --override "${{ matrix.override_symvers }}"
+          else
+            python3 tools/gen_symvers.py "$KT" "$KT/Module.symvers"
+          fi
 
           KO_OUT_NAME="${{ matrix.kmi }}" \
           EXPECTED_TM_SIZE="${{ matrix.tm_size }}" \
