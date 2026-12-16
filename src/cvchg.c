@@ -1222,6 +1222,171 @@ static bool warm_scan_monitor_work(unsigned long fn, int *nh_out, int *def_out)
 	return true;
 }
 
+/* ColorOS 17.0.2.30x+ 驱动把温区状态机从 monitor_work 拆入 set_current_temp_normal_range(chip)：
+ *  1) 函数体内恰有 1 处 ldr wR,[xBase,#nh] -> (0..2非分支非覆写指令) -> sub wR,wR,#10 -> str wR,[xBase,#nh]；
+ *  2) 反向追踪 str wR,[xBase,#nh] 到源 ldr wR,[xBase,#def]，要求 nh - def ∈ [0x18, 0x80] 且出现 >= 2 次。 */
+static bool warm_scan_normal_range(unsigned long fn, int *nh_out, int *def_out)
+{
+	int n_insns = warm_fn_insns(fn, 1024);
+	u32 base_mask = warm_scan_base_mask(fn, n_insns);
+	int sub_offs[WARM_MAX_CANDS];
+	int n_sub = 0;
+	int def_offs[WARM_MAX_CANDS], def_cnts[WARM_MAX_CANDS];
+	int n_def = 0;
+	int nh_off = -1, nh_uniq = 0;
+	int best_def = -1, best_cnt = 0;
+	int i, j, k;
+
+	if (n_insns < 32)
+		return false;
+
+	for (i = 0; i + 2 < n_insns; i++) {
+		u32 w0 = cv_rd32(fn + (unsigned long)i * 4);
+		u32 rt, br;
+		int off, d1, d2, op_idx = -1;
+
+		if (!a64_is_ldr_w(w0))
+			continue;
+		br = a64_rn(w0);
+		if (!(base_mask & (1u << br)))
+			continue;
+		rt = a64_rd(w0);
+		off = (int)(a64_imm12(w0) * 4);
+
+		for (d1 = 1; d1 <= 3 && i + d1 < n_insns; d1++) {
+			u32 w1 = cv_rd32(fn + (unsigned long)(i + d1) * 4);
+
+			if (a64_is_branch(w1))
+				break;
+			if (a64_is_sub_wi(w1) && a64_rd(w1) == rt &&
+			    a64_rn(w1) == rt && a64_imm12(w1) == 10u) {
+				op_idx = i + d1;
+				break;
+			}
+			if (!a64_is_str_w(w1) && (a64_rd(w1) == rt || a64_rd(w1) == br))
+				break;
+		}
+		if (op_idx < 0)
+			continue;
+
+		for (d2 = 1; d2 <= 3 && op_idx + d2 < n_insns; d2++) {
+			u32 w2 = cv_rd32(fn + (unsigned long)(op_idx + d2) * 4);
+
+			if (a64_is_branch(w2))
+				break;
+			if (a64_is_str_w(w2) && a64_rn(w2) == br &&
+			    a64_rd(w2) == rt && (int)(a64_imm12(w2) * 4) == off) {
+				if (n_sub < WARM_MAX_CANDS)
+					sub_offs[n_sub++] = off;
+				break;
+			}
+			if (!a64_is_str_w(w2) && (a64_rd(w2) == rt || a64_rd(w2) == br))
+				break;
+		}
+	}
+
+	for (i = 0; i < n_sub; i++) {
+		bool dup = false;
+
+		for (j = 0; j < i; j++)
+			if (sub_offs[j] == sub_offs[i])
+				dup = true;
+		if (dup)
+			continue;
+		nh_off = sub_offs[i];
+		nh_uniq++;
+	}
+	if (nh_uniq != 1 || nh_off < 0x100)
+		return false;
+
+	for (i = 0; i < n_insns; i++) {
+		u32 w = cv_rd32(fn + (unsigned long)i * 4);
+		u32 treg, br;
+		int low_k;
+
+		if (!a64_is_str_w(w))
+			continue;
+		br = a64_rn(w);
+		if (!(base_mask & (1u << br)) || (int)(a64_imm12(w) * 4) != nh_off)
+			continue;
+		treg = a64_rd(w);
+		low_k = i > 15 ? i - 15 : 0;
+		for (k = i - 1; k >= low_k; k--) {
+			u32 wk = cv_rd32(fn + (unsigned long)k * 4);
+
+			if (a64_is_ldr_w(wk) && a64_rd(wk) == treg) {
+				if (a64_rn(wk) == br) {
+					int doff = (int)(a64_imm12(wk) * 4);
+					int diff = nh_off - doff;
+
+					if (diff >= 0x18 && diff <= 0x80) {
+						bool found = false;
+
+						for (j = 0; j < n_def; j++) {
+							if (def_offs[j] == doff) {
+								def_cnts[j]++;
+								found = true;
+								break;
+							}
+						}
+						if (!found && n_def < WARM_MAX_CANDS) {
+							def_offs[n_def] = doff;
+							def_cnts[n_def] = 1;
+							n_def++;
+						}
+					}
+				}
+				break;
+			}
+			if (((wk & 0x7F800000u) == 0x11000000u ||
+			     (wk & 0x7F800000u) == 0x51000000u ||
+			     (wk & 0x7F800000u) == 0x52800000u) && a64_rd(wk) == treg)
+				break;
+			if ((wk & 0xFFE0FFE0u) == 0x2A0003E0u && a64_rd(wk) == treg)
+				break;
+		}
+	}
+
+	for (j = 0; j < n_def; j++) {
+		if (def_cnts[j] > best_cnt) {
+			best_cnt = def_cnts[j];
+			best_def = def_offs[j];
+		}
+	}
+	if (best_cnt < 2 || best_def < 0)
+		return false;
+
+	*nh_out = nh_off;
+	*def_out = best_def;
+	return true;
+}
+
+/* 扫描 monitor_work 序言前 24 条指令，查找唯一 sub xRd, x0, #imm（container_of 偏移） */
+static bool warm_scan_work_off(unsigned long fn, int *work_off)
+{
+	int found = -1, cnt = 0, i;
+
+	for (i = 0; i < 24; i++) {
+		u32 w = cv_rd32(fn + (unsigned long)i * 4);
+
+		if (i > 0 && a64_is_pac_entry(w))
+			break;
+		if ((w & 0xFFC003E0u) == 0xD1000000u) {
+			u32 rd = w & 0x1Fu;
+			int imm = (int)((w >> 10) & 0xFFFu);
+
+			if (rd != 31u && imm >= 0x80) {
+				found = imm;
+				cnt++;
+			}
+		}
+	}
+	if (cnt != 1 || found < 0x80)
+		return false;
+	*work_off = found;
+	return true;
+}
+
 /* 从 gauge_update_work / charge_allow_check 中找 ldr wR,[xBase,#off]; sub wR,wR,#10 最大偏移 */
 static bool warm_scan_sub10(unsigned long fn, int *nh_out)
 {
@@ -1263,13 +1428,19 @@ static int warm_apply_slot_locked(struct warm_slot *s, unsigned long def_a,
 	s32 v_lo, v_nh, v_hi, v_def;
 
 	if (!s->captured) {
+		/* ColorOS 17.0.2.30x+ 在 normal_low_temp 与 normal_high_temp 间新增了 2 个可选子温区
+		 * （normal_mid / normal_high_pre），DT 未配置时内核填 -EINVAL (-22)，顺次向前回退读取。 */
 		v_lo  = (s32)puc_rd_u32((const void *)(nh_a - 4));
+		if (v_lo == -22)
+			v_lo = (s32)puc_rd_u32((const void *)(nh_a - 8));
+		if (v_lo == -22)
+			v_lo = (s32)puc_rd_u32((const void *)(nh_a - 12));
 		v_nh  = (s32)puc_rd_u32((const void *)nh_a);
 		v_hi  = (s32)puc_rd_u32((const void *)(nh_a + 4));
 		v_def = (s32)puc_rd_u32((const void *)def_a);
 
 		/* 四重连续字段指纹校验（fail-closed）：
-		 *  - normal_low_temp   ∈ [250, 420] (实机 350)
+		 *  - normal_low_temp   ∈ [250, 420] (实机 350，兼容跳过 -22 未启用子温区)
 		 *  - normal_high_temp  ∈ [400, 480] (实机 440, 允许 ±10 滞回)
 		 *  - batt_over_high    ∈ [480, 560] 且严格 > WARM_TARGET_TEMP (实机 510 > 500)
 		 *  - default_nh_temp   ∈ [410, 470] (实机 440)
@@ -1557,8 +1728,8 @@ static unsigned long warm_sym_addr_mod(const char *mod_sym, const char *plain_sy
 
 static void __init warm_init_hooks(void)
 {
-	unsigned long fn_mon, fn_aux;
-	int delta;
+	unsigned long fn_mon, fn_norm, fn_aux;
+	int delta, chip_nh = 0, chip_def = 0, woff = 0;
 
 	/* ---- UFCS ---- */
 	fn_mon = warm_sym_addr_mod("oplus_chg_v2:oplus_ufcs_monitor_work",
@@ -1585,7 +1756,48 @@ static void __init warm_init_hooks(void)
 			}
 		}
 	} else {
-		pr_warn("cvchg: warm ufcs 跨版本指纹未匹配，跳过 UFCS WARM 钩子\n");
+		/* ColorOS 17.0.2.30x+ 回退路径：温区逻辑拆入 oplus_ufcs_set_current_temp_normal_range(chip) */
+		fn_norm = warm_sym_addr_mod("oplus_chg_v2:oplus_ufcs_set_current_temp_normal_range",
+					    "oplus_ufcs_set_current_temp_normal_range");
+		if (fn_norm && warm_scan_normal_range(fn_norm, &chip_nh, &chip_def)) {
+			delta = chip_nh - chip_def;
+			if (fn_mon && warm_scan_work_off(fn_mon, &woff) &&
+			    chip_nh > woff && chip_def > woff) {
+				g_ufcs_mon_nh  = chip_nh - woff;
+				g_ufcs_mon_def = chip_def - woff;
+				if (cv_register_kprobe_mod(&warm_ufcs_mon_kp,
+							   "oplus_chg_v2:oplus_ufcs_monitor_work",
+							   "oplus_ufcs_monitor_work") == 0) {
+					warm_ufcs_mon_ok = true;
+					pr_info("cvchg: warm ufcs_mon(30x) @ %px (nh=%#x def=%#x woff=%#x delta=%#x)\n",
+						warm_ufcs_mon_kp.addr, g_ufcs_mon_nh, g_ufcs_mon_def, woff, delta);
+				}
+			} else {
+				g_ufcs_mon_nh  = chip_nh;
+				g_ufcs_mon_def = chip_def;
+				if (cv_register_kprobe_mod(&warm_ufcs_mon_kp,
+							   "oplus_chg_v2:oplus_ufcs_set_current_temp_normal_range",
+							   "oplus_ufcs_set_current_temp_normal_range") == 0) {
+					warm_ufcs_mon_ok = true;
+					pr_info("cvchg: warm ufcs_norm(30x) @ %px (nh=%#x def=%#x delta=%#x)\n",
+						warm_ufcs_mon_kp.addr, g_ufcs_mon_nh, g_ufcs_mon_def, delta);
+				}
+			}
+			fn_aux = warm_sym_addr_mod("oplus_chg_v2:oplus_ufcs_gauge_update_work",
+						   "oplus_ufcs_gauge_update_work");
+			if (fn_aux && warm_scan_sub10(fn_aux, &g_ufcs_gw_nh) && g_ufcs_gw_nh > delta) {
+				g_ufcs_gw_def = g_ufcs_gw_nh - delta;
+				if (cv_register_kprobe_mod(&warm_ufcs_gw_kp,
+							   "oplus_chg_v2:oplus_ufcs_gauge_update_work",
+							   "oplus_ufcs_gauge_update_work") == 0) {
+					warm_ufcs_gw_ok = true;
+					pr_info("cvchg: warm ufcs_gw(30x) @ %px (nh=%#x def=%#x)\n",
+						warm_ufcs_gw_kp.addr, g_ufcs_gw_nh, g_ufcs_gw_def);
+				}
+			}
+		} else {
+			pr_warn("cvchg: warm ufcs 跨版本指纹未匹配，跳过 UFCS WARM 钩子\n");
+		}
 	}
 
 	/* ---- PPS ---- */
@@ -1613,7 +1825,32 @@ static void __init warm_init_hooks(void)
 			}
 		}
 	} else {
-		pr_warn("cvchg: warm pps 跨版本指纹未匹配，跳过 PPS WARM 钩子\n");
+		/* ColorOS 17.0.2.30x+ 回退路径：normal_range 与 charge_allow_check 均直接以 x0 = chip 传参 */
+		fn_norm = warm_sym_addr_mod("oplus_chg_v2:oplus_pps_set_current_temp_normal_range",
+					    "oplus_pps_set_current_temp_normal_range");
+		if (fn_norm && warm_scan_normal_range(fn_norm, &chip_nh, &chip_def)) {
+			delta = chip_nh - chip_def;
+			g_pps_mon_nh  = chip_nh;
+			g_pps_mon_def = chip_def;
+			if (cv_register_kprobe_mod(&warm_pps_mon_kp,
+						   "oplus_chg_v2:oplus_pps_set_current_temp_normal_range",
+						   "oplus_pps_set_current_temp_normal_range") == 0) {
+				warm_pps_mon_ok = true;
+				pr_info("cvchg: warm pps_norm(30x) @ %px (nh=%#x def=%#x delta=%#x)\n",
+					warm_pps_mon_kp.addr, g_pps_mon_nh, g_pps_mon_def, delta);
+			}
+			g_pps_ac_nh  = chip_nh;
+			g_pps_ac_def = chip_def;
+			if (cv_register_kprobe_mod(&warm_pps_ac_kp,
+						   "oplus_chg_v2:oplus_pps_charge_allow_check",
+						   "oplus_pps_charge_allow_check") == 0) {
+				warm_pps_ac_ok = true;
+				pr_info("cvchg: warm pps_ac(30x) @ %px (nh=%#x def=%#x)\n",
+					warm_pps_ac_kp.addr, g_pps_ac_nh, g_pps_ac_def);
+			}
+		} else {
+			pr_warn("cvchg: warm pps 跨版本指纹未匹配，跳过 PPS WARM 钩子\n");
+		}
 	}
 }
 

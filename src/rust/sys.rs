@@ -13,7 +13,7 @@ use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const MODULE_VERSION: &str = "v2.1.0";
+pub const MODULE_VERSION: &str = "v2.1.1";
 pub const UFCS_CAP_MAX: i64 = 13700;
 
 /// Active module control votables (9 nodes).

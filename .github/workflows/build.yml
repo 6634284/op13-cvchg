@@ -27,7 +27,7 @@ permissions:
 jobs:
   build-rust:
     name: Rust Static Controller (aarch64-musl)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -57,7 +57,7 @@ jobs:
 
   build-ko:
     name: KMI ${{ matrix.kmi }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     continue-on-error: ${{ matrix.experimental }}
     strategy:
       fail-fast: false
@@ -113,23 +113,24 @@ jobs:
             cfi_norm: "false"
             ext_modver: "false"
             kunit: "y"
-            tm_size: "0"
+            tm_size: "0x440"
             init_off: ""
             exit_off: ""
             experimental: true
 
-          # Tier 4 (Experimental) — Android 17 GKI 6.18 (Oplus Art / PYB110)
+          # Tier 4 — Android 17 GKI 6.18 (Oplus Art / PYB110 6.18.21-android17-5)
+          # Pinned to exact official Google AOSP GKI commit (aosp-mirror on GitHub is stale at 6.18.0-rc6 / 0x540).
           - kmi: "6.18-android17-5-4k"
-            repo: "https://github.com/aosp-mirror/kernel_common.git"
-            branch: "android17-6.18"
+            repo: "https://android.googlesource.com/kernel/common"
+            branch: "5489049a844229f181e7a839b9e707e23a78ef19"
             override_symvers: "abi/6.18-android17-5-4k.symvers"
             cfi_cfg: "CONFIG_CFI"
             cfi_norm: "true"
             ext_modver: "true"
             kunit: "m"
-            tm_size: "0"
-            init_off: ""
-            exit_off: ""
+            tm_size: "0x680"
+            init_off: "0x178"
+            exit_off: "0x600"
             experimental: true
 
     steps:
@@ -165,7 +166,11 @@ jobs:
           clang --version | head -n 2
           KT="/tmp/kt_${{ matrix.kmi }}"
           rm -rf "$KT"
-          git clone --depth=1 --branch "${{ matrix.branch }}" "${{ matrix.repo }}" "$KT"
+          mkdir -p "$KT"
+          git -C "$KT" init -q
+          git -C "$KT" remote add origin "${{ matrix.repo }}"
+          git -C "$KT" fetch --depth=1 origin "${{ matrix.branch }}"
+          git -C "$KT" checkout -q FETCH_HEAD
 
           make -C "$KT" ARCH=arm64 LLVM=1 gki_defconfig
           "$KT/scripts/config" --file "$KT/.config" \
@@ -255,7 +260,7 @@ jobs:
     name: Assemble & Verify Universal Package
     needs: [build-rust, build-ko]
     if: always() && needs.build-rust.result == 'success' && needs.build-ko.result == 'success'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

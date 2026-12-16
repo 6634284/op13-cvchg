@@ -1,6 +1,6 @@
 # 恒压充电控制模块 `cvchg`（KernelSU / Magisk）
 
-- **当前版本**：`v2.1.0`（`versionCode=110`）
+- **当前版本**：`v2.1.1`（`versionCode=111`）
 - **适用环境**：欧加系（一加 / OPPO / 真我）搭载 `oplus_chg_v2` + `/proc/oplus-votable` 的设备（ColorOS / OxygenOS / realme UI，KernelSU & Magisk），以一加 13（`PJZ110`）为参考基线，内置 38 款 DTBO 标定 Profile 与 5 世代 GKI KMI 内核模块自动路由。
 - **工作原理**：零依赖 Rust 静态统一主控（`bin/cvchg`）+ 轻量运行期可逆内核模块（`bin/ko/<kmi>.ko`），不刷分区、不改 `dtbo`、不修改原厂驱动镜像。
 
@@ -40,7 +40,7 @@
 
 ```text
 cvchg/
-├── module.prop         # 模块元信息（v2.1.0 / versionCode=110）
+├── module.prop         # 模块元信息（v2.1.1 / versionCode=111）
 ├── customize.sh        # 安装权限设置；覆盖升级保留配置与日志，全新安装按设备 Profile 自动标定 cvchg.conf
 ├── service.sh          # 薄包装 -> exec bin/cvchg service（开机自启守护、多 KMI 路由、cgroup 逃逸）
 ├── post-fs-data.sh     # 薄包装 -> exec bin/cvchg post-fs-data（启动早期清理残留实例、强控节点与锁）
@@ -125,6 +125,7 @@ cvchg/
 
 ## 近期版本演进
 
+- **`v2.1.1`（`versionCode=111`）**：① 修复 ColorOS `17.0.2.30x` 新版 `oplus_chg_v2.ko` 将温区状态机重构至 `oplus_{ufcs,pps}_set_current_temp_normal_range` 并在 `nh-4` 插入 `-EINVAL (-22)` 可选子温区导致一加 13T 等 `.300`/`.301` 机型 `warm_hook` 探针未注册的问题（15/15 `.30x` + 32/32 旧版全部 4/4 命中）；② 修复 `6.18-android17-5-4k.ko`（`PYB110`）因 GitHub 镜像停更在 `6.18.0-rc6` 导致 `this_module=0x540` 与实机 `0x680` 不符被拒载的问题（改用 Google 官方精确提交 `5489049a8442` 并锁死 `0x680 / init@0x178 / exit@0x600` 门禁）；③ CI Runner 固定为 `ubuntu-24.04` 消除微软源 403 偶发抖动。
 - **`v2.1.0`（`versionCode=110`）**：① 全面迈向欧加系多机型通用架构：新增 `device.rs`（38 款 DTBO 实测标定 Profile 覆盖 Linux 6.1–6.18、设备树 `oplus,batt_num` 1S/2S 自动识别、原厂 FV 安全护栏、纯 Rust ELF64 `cvchg recon` 与安装期 `init-conf` 自动标定）；② `cvchg.c` 跨代加固达成 32/32 款 6.1/6.6/6.12/6.18 机型四钩子 100% 离线指令指纹命中（`warm_hook` 兼容 6.1 Clang 17 穿插 `adrp`，`pdo_hook` 兼容 6.12/6.18 `cmp #1 + b.eq` 与 `tbnz #0`）；③ `service.rs` 新增多 KMI 路由（`bin/ko/<kmi>.ko` + 跨大版本防呆）与 Android 17 WebUI 重启服务 cgroup 逃逸（划掉管理器不再 `SIGKILL`）；④ 上线 GitHub Actions 5 世代 KMI 云端自动编译合包流水线。
 - **`v2.0.0`（`versionCode=100`）**：零依赖纯 `std` Rust 单二进制重构（`bin/cvchg` 替代旧 Shell + `charger_wait.c` 架构，旧源码归档至 `src/legacy-shell/`），WebUI 落地 `ksu.spawn` 真异步、0ms 乐观开关、无坍缩原地刷新与同帧主题瞬切，`webui status` 延迟压降至 ~10–19 ms、常驻双进程 RSS 仅 ~1.6 MB。
 - **`v1.24.5`（`versionCode=90`）**：① 修复 `clear_all_forces()` 与 `set_disable_node()` 盲写 `0 > force_active` 触发内核 `votable_force_active_write` 40+ 次冗余回调风暴的缺陷（改为先读后写脏检查幂等，干净节点零写入、零回调）；② `cvchg.sh` 启动期预检 `plc_bypass_active`，插电时已开启旁路直接进入 `plc_hold=1` 不再闪烁 `WARM_HOOK`/`SHELL_INJECT`；③ 新增可选配置 `BYPASS_FORCE_BUCK`（默认 `0`）及 WebUI「系统旁路供电增强」开关卡片，跨 C15–C17 提前同步 `/proc/oplus-votable/PLC_FORCE_BUCK`（仅在系统旁路入口 `oplus_plc_protocol_enable` 读取、不影响正常快充），解决第三方 UFCS/PPS 在 ≤95% 电量下被原厂拉入 CP 策略继续慢充不归零的问题。

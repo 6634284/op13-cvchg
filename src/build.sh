@@ -212,7 +212,7 @@ infer_tm_size_for_kmi() {
         6.1-*.ko) echo "0x440" ;;
         6.6-*.ko) echo "0x600" ;;
         6.12-*.ko) echo "0x640" ;;
-        6.18-*.ko) echo "0x540" ;;
+        6.18-*.ko) echo "0x680" ;;
         *) echo "0" ;;
     esac
 }
