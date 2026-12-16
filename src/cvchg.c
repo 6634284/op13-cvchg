@@ -938,8 +938,8 @@ MODULE_PARM_DESC(puc_stat, "read: calls patched kprobe_ok poisoned ladder_src de
  *      - PPS ：oplus_pps_charge_allow_check（7/7 存在，重入前执行）中 ldr+sub #10 最大偏移；
  *      用同一 delta 推出 def_off，与 monitor_work 共享同一个协议槽位（指向同一堆地址）。
  * ==========================================================================*/
-#define WARM_TARGET_TEMP      500	/* 50.0℃（0.1℃ 单位，严格低于原厂 HIGH 51.0℃）*/
-#define WARM_SCAN_MAX_INSNS   4608	/* 0x4800B，覆盖 C15~C17 monitor_work */
+#define WARM_TARGET_TEMP      500	/* 50.0℃上限（当原厂 OVER_HIGH == 500 如天玑 9500 时自适应限幅为 495 = 49.5℃）*/
+#define WARM_SCAN_MAX_INSNS   6144	/* 0x6000B，覆盖高通/天玑 C14~C17 超长 monitor_work（实测最高 4961 条）*/
 #define WARM_SUB10_MAX_INSNS  256	/* 0x400B，覆盖 gauge_update / allow_check */
 #define WARM_MAX_CANDS        16
 
@@ -956,6 +956,7 @@ struct warm_slot {
 	s32 orig_def;
 	s32 orig_nh;
 	s32 over_high;
+	s32 target_temp;
 	bool captured;
 	bool active;
 };
@@ -1012,7 +1013,9 @@ static inline bool a64_is_add_wi(u32 w)  { return (w & 0xFFC00000u) == 0x1100000
 static inline bool a64_is_sub_wi(u32 w)  { return (w & 0xFFC00000u) == 0x51000000u; }
 static inline u32  a64_rd(u32 w)         { return w & 0x1Fu; }
 static inline u32  a64_rn(u32 w)         { return (w >> 5) & 0x1Fu; }
+static inline u32  a64_rm(u32 w)         { return (w >> 16) & 0x1Fu; }
 static inline u32  a64_imm12(u32 w)      { return (w >> 10) & 0xFFFu; }
+static inline bool a64_is_ret(u32 w)     { return (w & 0xFFFFFC1Fu) == 0xD65F0000u || w == 0xD65F0FFFu; }
 
 static inline bool a64_is_branch(u32 w)
 {
@@ -1361,6 +1364,156 @@ static bool warm_scan_normal_range(unsigned long fn, int *nh_out, int *def_out)
 	return true;
 }
 
+/* 第三级回退：针对未来固件将 reset_temp_range 完全外联、不再内联入 set_current_temp_normal_range 的场景。
+ *  1) 扫描 oplus_{ufcs,pps}_init_normal_high_temp_range(chip=x0, temp=w1) 中紧跟 cmn #-22 / cmp w1 的
+ *     连续 ldr wR,[x0,#o]（2..4 项），最大偏移即 nh_off；
+ *  2) 追踪叶函数 oplus_{ufcs,pps}_reset_temp_range(chip=x0)（至首个 ret），定位精确拷贝到 nh_off 的源 def_off。 */
+static bool warm_scan_init_and_reset(unsigned long fn_init, unsigned long fn_rst,
+				     int *nh_out, int *def_out)
+{
+	u32 base_init = warm_scan_base_mask(fn_init, 48);
+	u32 base_rst  = warm_scan_base_mask(fn_rst, 48);
+	int offs[8], n_offs = 0;
+	int reg_w[32], reg_x[32], reg_addr[32];
+	int nh_off = -1, def_off = -1;
+	int i, j, d;
+
+	if (!fn_init || !fn_rst)
+		return false;
+
+	for (i = 0; i < 48; i++) {
+		u32 w = cv_rd32(fn_init + (unsigned long)i * 4);
+		u32 rt;
+		int o;
+		bool cmp_ok = false, dup = false;
+
+		if (i > 0 && a64_is_pac_entry(w))
+			break;
+		if (a64_is_str_w(w))
+			break;
+		if ((w & 0xFFC00000u) == 0x91000000u && (base_init & (1u << a64_rn(w))))
+			break;
+		if (!a64_is_ldr_w(w) || !(base_init & (1u << a64_rn(w))))
+			continue;
+		rt = a64_rd(w);
+		o = (int)(a64_imm12(w) * 4);
+		if (o < 0x100)
+			continue;
+		for (d = 1; d <= 4 && i + d < 48; d++) {
+			u32 wd = cv_rd32(fn_init + (unsigned long)(i + d) * 4);
+
+			if (a64_is_ret(wd))
+				break;
+			if ((wd & 0xFFFFFC1Fu) == 0x3100581Fu && a64_rn(wd) == rt) {
+				cmp_ok = true;
+				break;
+			}
+			if ((wd & 0xFFE0FC1Fu) == 0x6B00001Fu &&
+			    ((a64_rn(wd) == rt && a64_rm(wd) == 1u) ||
+			     (a64_rn(wd) == 1u && a64_rm(wd) == rt))) {
+				cmp_ok = true;
+				break;
+			}
+		}
+		if (!cmp_ok)
+			continue;
+		for (j = 0; j < n_offs; j++)
+			if (offs[j] == o)
+				dup = true;
+		if (!dup && n_offs < 8)
+			offs[n_offs++] = o;
+	}
+	if (n_offs < 2 || n_offs > 4)
+		return false;
+	for (i = 0; i < n_offs; i++) {
+		for (j = i + 1; j < n_offs; j++) {
+			if (offs[j] < offs[i]) {
+				int tmp = offs[i];
+
+				offs[i] = offs[j];
+				offs[j] = tmp;
+			}
+		}
+	}
+	nh_off = offs[n_offs - 1];
+	if (nh_off - offs[n_offs - 2] != 4)
+		return false;
+
+	for (i = 0; i < 32; i++) {
+		reg_w[i] = -1;
+		reg_x[i] = -1;
+		reg_addr[i] = -1;
+	}
+	for (i = 0; i < 48; i++) {
+		u32 w = cv_rd32(fn_rst + (unsigned long)i * 4);
+		u32 rn = a64_rn(w), rd = a64_rd(w);
+
+		if (i > 0 && a64_is_pac_entry(w))
+			break;
+		if (a64_is_ret(w))
+			break;
+		if ((w & 0xFFC00000u) == 0x91000000u && (base_rst & (1u << rn))) {
+			reg_addr[rd] = (int)a64_imm12(w);
+			reg_w[rd] = -1;
+			reg_x[rd] = -1;
+		} else if (a64_is_ldr_w(w)) {
+			if (base_rst & (1u << rn))
+				reg_w[rd] = (int)(a64_imm12(w) * 4);
+			else if (reg_addr[rn] >= 0 && a64_imm12(w) == 0u)
+				reg_w[rd] = reg_addr[rn];
+			else
+				reg_w[rd] = -1;
+			reg_x[rd] = -1;
+			reg_addr[rd] = -1;
+		} else if ((w & 0xFFC00000u) == 0xF9400000u) {
+			if (base_rst & (1u << rn))
+				reg_x[rd] = (int)(a64_imm12(w) * 8);
+			else if (reg_addr[rn] >= 0 && a64_imm12(w) == 0u)
+				reg_x[rd] = reg_addr[rn];
+			else
+				reg_x[rd] = -1;
+			reg_w[rd] = -1;
+			reg_addr[rd] = -1;
+		} else if ((w & 0xFFE00C00u) == 0xF8400000u) {
+			int simm9 = (int)((w >> 12) & 0x1FFu);
+
+			if (simm9 & 0x100)
+				simm9 -= 0x200;
+			reg_x[rd] = (reg_addr[rn] >= 0) ? (reg_addr[rn] + simm9) : -1;
+			reg_w[rd] = -1;
+			reg_addr[rd] = -1;
+		} else if (a64_is_str_w(w)) {
+			int dst = (base_rst & (1u << rn)) ? (int)(a64_imm12(w) * 4) :
+				  ((reg_addr[rn] >= 0 && a64_imm12(w) == 0u) ? reg_addr[rn] : -1);
+
+			if (dst == nh_off && reg_w[rd] >= 0) {
+				def_off = reg_w[rd];
+				break;
+			}
+		} else if ((w & 0xFFC00000u) == 0xF9000000u) {
+			int dst = (base_rst & (1u << rn)) ? (int)(a64_imm12(w) * 8) :
+				  ((reg_addr[rn] >= 0 && a64_imm12(w) == 0u) ? reg_addr[rn] : -1);
+
+			if (dst >= 0 && reg_x[rd] >= 0) {
+				if (dst == nh_off) {
+					def_off = reg_x[rd];
+					break;
+				}
+				if (dst + 4 == nh_off) {
+					def_off = reg_x[rd] + 4;
+					break;
+				}
+			}
+		}
+	}
+	if (def_off < 0 || (nh_off - def_off) < 0x18 || (nh_off - def_off) > 0x80)
+		return false;
+
+	*nh_out = nh_off;
+	*def_out = def_off;
+	return true;
+}
+
 /* 扫描 monitor_work 序言前 24 条指令，查找唯一 sub xRd, x0, #imm（container_of 偏移） */
 static bool warm_scan_work_off(unsigned long fn, int *work_off)
 {
@@ -1421,11 +1574,12 @@ static bool warm_scan_sub10(unsigned long fn, int *nh_out)
 	return true;
 }
 
-/* 写前对单个协议槽位做四重连续内存值域校验并写 500（需已持 warm_lock） */
+/* 写前对单个协议槽位做四重连续内存值域校验并写目标温度（需已持 warm_lock） */
 static int warm_apply_slot_locked(struct warm_slot *s, unsigned long def_a,
-				  unsigned long nh_a, s32 *out_lo, s32 *out_hi, s32 *out_def)
+				  unsigned long nh_a, s32 *out_lo, s32 *out_hi,
+				  s32 *out_def, s32 *out_tgt)
 {
-	s32 v_lo, v_nh, v_hi, v_def;
+	s32 v_lo, v_nh, v_hi, v_def, tgt;
 
 	if (!s->captured) {
 		/* ColorOS 17.0.2.30x+ 在 normal_low_temp 与 normal_high_temp 间新增了 2 个可选子温区
@@ -1438,47 +1592,53 @@ static int warm_apply_slot_locked(struct warm_slot *s, unsigned long def_a,
 		v_nh  = (s32)puc_rd_u32((const void *)nh_a);
 		v_hi  = (s32)puc_rd_u32((const void *)(nh_a + 4));
 		v_def = (s32)puc_rd_u32((const void *)def_a);
+		/* 保留原厂 OVER_HIGH 过温强杀红线：510/530 机型写 500(50.0℃)；
+		 * 天玑 9500（Find X9 系列 / Ace 6 至尊版）原厂 OVER_HIGH=500，自动限幅写 495(49.5℃)。 */
+		tgt = (v_hi > WARM_TARGET_TEMP) ? WARM_TARGET_TEMP : (v_hi - 5);
 
 		/* 四重连续字段指纹校验（fail-closed）：
 		 *  - normal_low_temp   ∈ [250, 420] (实机 350，兼容跳过 -22 未启用子温区)
 		 *  - normal_high_temp  ∈ [400, 480] (实机 440, 允许 ±10 滞回)
-		 *  - batt_over_high    ∈ [480, 560] 且严格 > WARM_TARGET_TEMP (实机 510 > 500)
+		 *  - batt_over_high    ∈ [480, 560] (实机 500/510/530)
 		 *  - default_nh_temp   ∈ [410, 470] (实机 440)
-		 *  - 严格单调：v_lo < v_def < v_hi */
+		 *  - 严格单调：v_lo < v_def < tgt < v_hi */
 		if (v_lo < 250 || v_lo > 420 ||
 		    v_nh < 400 || v_nh > 480 ||
-		    v_hi < 480 || v_hi > 560 || v_hi <= WARM_TARGET_TEMP ||
+		    v_hi < 480 || v_hi > 560 ||
 		    v_def < 410 || v_def > 470 ||
-		    !(v_lo < v_def && v_def < v_hi)) {
+		    !(v_lo < v_def && v_def < tgt && tgt < v_hi)) {
 			return -1;
 		}
-		s->def_addr  = def_a;
-		s->nh_addr   = nh_a;
-		s->orig_def  = v_def;
-		s->orig_nh   = v_nh;
-		s->over_high = v_hi;
-		s->captured  = true;
-		*out_lo = v_lo;
-		*out_hi = v_hi;
+		s->def_addr    = def_a;
+		s->nh_addr     = nh_a;
+		s->orig_def    = v_def;
+		s->orig_nh     = v_nh;
+		s->over_high   = v_hi;
+		s->target_temp = tgt;
+		s->captured    = true;
+		*out_lo  = v_lo;
+		*out_hi  = v_hi;
 		*out_def = v_def;
+		*out_tgt = tgt;
 	} else {
 		/* 地址一致性校验（防异常指针漂移） */
 		if (s->def_addr != def_a || s->nh_addr != nh_a)
 			return -2;
-		*out_lo = (s32)puc_rd_u32((const void *)(s->nh_addr - 4));
-		*out_hi = s->over_high;
+		*out_lo  = (s32)puc_rd_u32((const void *)(s->nh_addr - 4));
+		*out_hi  = s->over_high;
 		*out_def = s->orig_def;
+		*out_tgt = s->target_temp;
 	}
 
 	if (!s->active) {
-		WRITE_ONCE(*(s32 *)s->def_addr, WARM_TARGET_TEMP);
-		WRITE_ONCE(*(s32 *)s->nh_addr, WARM_TARGET_TEMP);
+		WRITE_ONCE(*(s32 *)s->def_addr, s->target_temp);
+		WRITE_ONCE(*(s32 *)s->nh_addr, s->target_temp);
 		s->active = true;
 		return 1;
 	}
-	/* 若内核在温区边界做了微调且仍开启 warm_hook，确保 default 保持 500 */
-	if ((s32)puc_rd_u32((const void *)s->def_addr) != WARM_TARGET_TEMP)
-		WRITE_ONCE(*(s32 *)s->def_addr, WARM_TARGET_TEMP);
+	/* 若内核在温区边界做了微调且仍开启 warm_hook，确保 default 保持目标值 */
+	if ((s32)puc_rd_u32((const void *)s->def_addr) != s->target_temp)
+		WRITE_ONCE(*(s32 *)s->def_addr, s->target_temp);
 	return 0;
 }
 
@@ -1489,15 +1649,16 @@ static void warm_restore_all_locked(int *restored, int *skipped)
 
 	for (i = 0; i < WARM_SLOT_NUM; i++) {
 		struct warm_slot *s = &warm_slots[i];
-		s32 cur_def, cur_nh;
+		s32 cur_def, cur_nh, tgt;
 
 		if (!s->captured || !s->active)
 			continue;
 		cur_def = (s32)puc_rd_u32((const void *)s->def_addr);
 		cur_nh  = (s32)puc_rd_u32((const void *)s->nh_addr);
+		tgt     = s->target_temp;
 		/* 仅当内存仍在预期改写值范围内（nh 允许 ±20 滞回）时回写，防误写释放内存 */
-		if (cur_def == WARM_TARGET_TEMP &&
-		    cur_nh >= WARM_TARGET_TEMP - 20 && cur_nh <= WARM_TARGET_TEMP + 20) {
+		if (cur_def == tgt &&
+		    cur_nh >= tgt - 20 && cur_nh <= tgt + 20) {
 			WRITE_ONCE(*(s32 *)s->def_addr, s->orig_def);
 			WRITE_ONCE(*(s32 *)s->nh_addr, s->orig_def);
 			done++;
@@ -1533,7 +1694,7 @@ static void warm_handle(int slot_idx, unsigned long base, int nh_off, int def_of
 {
 	struct warm_slot *s = &warm_slots[slot_idx];
 	unsigned long def_a, nh_a, flags;
-	s32 v_lo = 0, v_hi = 0, v_def = 0;
+	s32 v_lo = 0, v_hi = 0, v_def = 0, v_tgt = WARM_TARGET_TEMP;
 	int rc = 0;
 
 	if (!READ_ONCE(warm_hook) || !kaddr_valid(base) || (base & 7))
@@ -1554,13 +1715,13 @@ static void warm_handle(int slot_idx, unsigned long base, int nh_off, int def_of
 
 	warm_lock(&flags);
 	if (READ_ONCE(warm_hook))
-		rc = warm_apply_slot_locked(s, def_a, nh_a, &v_lo, &v_hi, &v_def);
+		rc = warm_apply_slot_locked(s, def_a, nh_a, &v_lo, &v_hi, &v_def, &v_tgt);
 	warm_unlock(flags);
 
 	if (rc > 0) {
 		atomic_inc(&warm_patched);
 		pr_info("cvchg: warm %s patched %d -> %d (lo=%d hi=%d def=%px nh=%px)\n",
-			s->tag, v_def, WARM_TARGET_TEMP, v_lo, v_hi,
+			s->tag, v_def, v_tgt, v_lo, v_hi,
 			(void *)def_a, (void *)nh_a);
 	} else if (rc < 0) {
 		atomic_inc(&warm_skipped);
@@ -1629,8 +1790,8 @@ static int warm_hook_set(const char *val, const struct kernel_param *kp)
 				s32 cur_def = (s32)puc_rd_u32((const void *)s->def_addr);
 
 				if (cur_def == s->orig_def) {
-					WRITE_ONCE(*(s32 *)s->def_addr, WARM_TARGET_TEMP);
-					WRITE_ONCE(*(s32 *)s->nh_addr, WARM_TARGET_TEMP);
+					WRITE_ONCE(*(s32 *)s->def_addr, s->target_temp);
+					WRITE_ONCE(*(s32 *)s->nh_addr, s->target_temp);
 					s->active = true;
 					reapplied++;
 				}
@@ -1756,10 +1917,22 @@ static void __init warm_init_hooks(void)
 			}
 		}
 	} else {
-		/* ColorOS 17.0.2.30x+ 回退路径：温区逻辑拆入 oplus_ufcs_set_current_temp_normal_range(chip) */
+		/* ColorOS 17.0.2.30x+ 回退路径：先扫 set_current_temp_normal_range，再兜底 init+reset */
+		unsigned long fn_init, fn_rst;
+		bool ok30 = false;
+
 		fn_norm = warm_sym_addr_mod("oplus_chg_v2:oplus_ufcs_set_current_temp_normal_range",
 					    "oplus_ufcs_set_current_temp_normal_range");
 		if (fn_norm && warm_scan_normal_range(fn_norm, &chip_nh, &chip_def)) {
+			ok30 = true;
+		} else {
+			fn_init = warm_sym_addr_mod("oplus_chg_v2:oplus_ufcs_init_normal_high_temp_range",
+						    "oplus_ufcs_init_normal_high_temp_range");
+			fn_rst  = warm_sym_addr_mod("oplus_chg_v2:oplus_ufcs_reset_temp_range",
+						    "oplus_ufcs_reset_temp_range");
+			ok30 = warm_scan_init_and_reset(fn_init, fn_rst, &chip_nh, &chip_def);
+		}
+		if (ok30) {
 			delta = chip_nh - chip_def;
 			if (fn_mon && warm_scan_work_off(fn_mon, &woff) &&
 			    chip_nh > woff && chip_def > woff) {
@@ -1826,9 +1999,21 @@ static void __init warm_init_hooks(void)
 		}
 	} else {
 		/* ColorOS 17.0.2.30x+ 回退路径：normal_range 与 charge_allow_check 均直接以 x0 = chip 传参 */
+		unsigned long fn_init, fn_rst;
+		bool ok30 = false;
+
 		fn_norm = warm_sym_addr_mod("oplus_chg_v2:oplus_pps_set_current_temp_normal_range",
 					    "oplus_pps_set_current_temp_normal_range");
 		if (fn_norm && warm_scan_normal_range(fn_norm, &chip_nh, &chip_def)) {
+			ok30 = true;
+		} else {
+			fn_init = warm_sym_addr_mod("oplus_chg_v2:oplus_pps_init_normal_high_temp_range",
+						    "oplus_pps_init_normal_high_temp_range");
+			fn_rst  = warm_sym_addr_mod("oplus_chg_v2:oplus_pps_reset_temp_range",
+						    "oplus_pps_reset_temp_range");
+			ok30 = warm_scan_init_and_reset(fn_init, fn_rst, &chip_nh, &chip_def);
+		}
+		if (ok30) {
 			delta = chip_nh - chip_def;
 			g_pps_mon_nh  = chip_nh;
 			g_pps_mon_def = chip_def;

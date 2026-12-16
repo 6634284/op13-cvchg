@@ -1,7 +1,7 @@
 # 恒压充电控制模块 `cvchg`（KernelSU / Magisk）
 
-- **当前版本**：`v2.1.1`（`versionCode=111`）
-- **适用环境**：欧加系（一加 / OPPO / 真我）搭载 `oplus_chg_v2` + `/proc/oplus-votable` 的设备（ColorOS / OxygenOS / realme UI，KernelSU & Magisk），以一加 13（`PJZ110`）为参考基线，内置 38 款 DTBO 标定 Profile 与 5 世代 GKI KMI 内核模块自动路由。
+- **当前版本**：`v2.2.0`（`versionCode=120`）
+- **适用环境**：欧加系（一加 / OPPO / 真我）搭载 `oplus_chg_v2` + `/proc/oplus-votable` 的高通与联发科（天玑 9300–9600）设备（ColorOS / OxygenOS / realme UI，KernelSU & Magisk），以一加 13（`PJZ110`）为参考基线，内置 59 款 DTBO 标定 Profile（覆盖 32 款高通 + 22 款天玑硬件机型）与 5 世代 GKI KMI 内核模块自动路由。
 - **工作原理**：零依赖 Rust 静态统一主控（`bin/cvchg`）+ 轻量运行期可逆内核模块（`bin/ko/<kmi>.ko`），不刷分区、不改 `dtbo`、不修改原厂驱动镜像。
 
 ---
@@ -40,7 +40,7 @@
 
 ```text
 cvchg/
-├── module.prop         # 模块元信息（v2.1.1 / versionCode=111）
+├── module.prop         # 模块元信息（v2.2.0 / versionCode=120）
 ├── customize.sh        # 安装权限设置；覆盖升级保留配置与日志，全新安装按设备 Profile 自动标定 cvchg.conf
 ├── service.sh          # 薄包装 -> exec bin/cvchg service（开机自启守护、多 KMI 路由、cgroup 逃逸）
 ├── post-fs-data.sh     # 薄包装 -> exec bin/cvchg post-fs-data（启动早期清理残留实例、强控节点与锁）
@@ -113,7 +113,7 @@ cvchg/
 
 ## 安装、日志与 WebUI 操作
 
-1. **安装 / 覆盖升级**：在 KernelSU 或 Magisk 管理器中刷入 `cvchg-universal-v2.1.0.zip`（或本地包 `cvchg-v2.1.0.zip`）并重启。覆盖升级自动保留已有 `cvchg.conf` 与 `logs/`；全新安装自动执行 `bin/cvchg init-conf` 按当前机型写入安全标定配置。新机型可通过 `su -c "/data/adb/modules/cvchg/bin/cvchg recon"` 一键采集脱敏侦察信息。
+1. **安装 / 覆盖升级**：在 KernelSU 或 Magisk 管理器中刷入 `cvchg-universal-v2.2.0.zip`（或本地包 `cvchg-v2.2.0.zip`）并重启。覆盖升级自动保留已有 `cvchg.conf` 与 `logs/`；全新安装自动执行 `bin/cvchg init-conf` 按当前机型写入安全标定配置。新机型可在 Root 终端（`#`）直接执行 `/data/adb/modules/cvchg/bin/cvchg recon`（不加双引号）一键采集脱敏侦察信息。
 2. **日志与历史记录**：
    - 运行日志：`/data/adb/modules/cvchg/logs/cvchg.log`（超过 512KB 自动轮转，固定保留 3 份：`cvchg.log`、`.1`、`.2`）。
    - 会话记录：`logs/cvchg-run-<epoch>.csv`（历史会话自动压缩为 `.csv.gz` 并**永久保留**，不会自动删除；可在 WebUI 总览卡片、会话列表或详情弹窗中手动删除，正在写入的当前会话受保护禁止误删）。
@@ -125,6 +125,7 @@ cvchg/
 
 ## 近期版本演进
 
+- **`v2.2.0`（`versionCode=120`）**：① 完成 22 款欧加真联发科天玑 9300–9600 机型（52 组 `boot.img` + `dtbo.img` + `vendor_dlkm.img` 跨 ColorOS 14–17 / Linux 6.1–6.18）全量离线 DTBO 标定与 `oplus_chg_v2.ko` 验核：实证 52/52 均直接复用现有 5 世代云端 GKI `.ko`（`this_module` 与 11/11 符号 CRC 100% 逐比特一致），新增/转正全部 22 款天玑精标 Profile（含 `PHZ110` Find X7 2S `4470 mV` 护栏、`PLC110` Ace 5 至尊版 2S `3000 mA` PPS、`PMB110` Ace 6 至尊版 2S 120W、`RMX6688` GT7 转正、`PMX110` Find X10 Pro Max `6.18` 等，总计 59 款 Profile）；② 修复天玑 9500 家族（Find X9 / X9 Pro / X9s Pro / Ace 6 至尊版）原厂 `OVER_HIGH = 500`（50.0°C）触发 `warm_hook` 强校验 `v_hi <= 500` 拒写的运行期 Bug（自适应限幅写 `495 = 49.5°C`，严格保留原厂 `50.0°C` 过温保护，510/530 机型仍维持 `500` 零变更）；③ `WARM_SCAN_MAX_INSNS` 提至 `6144` 并补齐 `init_normal_high_temp_range + reset_temp_range` 第三级回退，达成 **99/99 组高通+天玑固件三钩子（高通四钩子）100% 命中**。
 - **`v2.1.1`（`versionCode=111`）**：① 修复 ColorOS `17.0.2.30x` 新版 `oplus_chg_v2.ko` 将温区状态机重构至 `oplus_{ufcs,pps}_set_current_temp_normal_range` 并在 `nh-4` 插入 `-EINVAL (-22)` 可选子温区导致一加 13T 等 `.300`/`.301` 机型 `warm_hook` 探针未注册的问题（15/15 `.30x` + 32/32 旧版全部 4/4 命中）；② 修复 `6.18-android17-5-4k.ko`（`PYB110`）因 GitHub 镜像停更在 `6.18.0-rc6` 导致 `this_module=0x540` 与实机 `0x680` 不符被拒载的问题（改用 Google 官方精确提交 `5489049a8442` 并锁死 `0x680 / init@0x178 / exit@0x600` 门禁）；③ CI Runner 固定为 `ubuntu-24.04` 消除微软源 403 偶发抖动。
 - **`v2.1.0`（`versionCode=110`）**：① 全面迈向欧加系多机型通用架构：新增 `device.rs`（38 款 DTBO 实测标定 Profile 覆盖 Linux 6.1–6.18、设备树 `oplus,batt_num` 1S/2S 自动识别、原厂 FV 安全护栏、纯 Rust ELF64 `cvchg recon` 与安装期 `init-conf` 自动标定）；② `cvchg.c` 跨代加固达成 32/32 款 6.1/6.6/6.12/6.18 机型四钩子 100% 离线指令指纹命中（`warm_hook` 兼容 6.1 Clang 17 穿插 `adrp`，`pdo_hook` 兼容 6.12/6.18 `cmp #1 + b.eq` 与 `tbnz #0`）；③ `service.rs` 新增多 KMI 路由（`bin/ko/<kmi>.ko` + 跨大版本防呆）与 Android 17 WebUI 重启服务 cgroup 逃逸（划掉管理器不再 `SIGKILL`）；④ 上线 GitHub Actions 5 世代 KMI 云端自动编译合包流水线。
 - **`v2.0.0`（`versionCode=100`）**：零依赖纯 `std` Rust 单二进制重构（`bin/cvchg` 替代旧 Shell + `charger_wait.c` 架构，旧源码归档至 `src/legacy-shell/`），WebUI 落地 `ksu.spawn` 真异步、0ms 乐观开关、无坍缩原地刷新与同帧主题瞬切，`webui status` 延迟压降至 ~10–19 ms、常驻双进程 RSS 仅 ~1.6 MB。

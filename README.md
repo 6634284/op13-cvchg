@@ -1,6 +1,6 @@
 # 欧加系（一加 / OPPO / 真我）多协议恒压充电控制模块 `cvchg`
 
-适用设备：以一加 13（`PJZ110`）为参考基线，扩展支持搭载 `oplus_chg_v2` + `/proc/oplus-votable` 的欧加系机型（ColorOS / OxygenOS / realme UI，KernelSU & Magisk），当前版本 `v2.1.1`（`versionCode=111`，Rust 统一多机型 + 云端多 KMI 自动编译架构）。
+适用设备：以一加 13（`PJZ110`）为参考基线，扩展支持搭载 `oplus_chg_v2` + `/proc/oplus-votable` 的欧加系高通与联发科（天玑 9300–9600）机型（ColorOS / OxygenOS / realme UI，KernelSU & Magisk），当前版本 `v2.2.0`（`versionCode=120`，内置 59 款 DTBO 标定 Profile + 云端 5 世代 KMI 自动编译架构）。
 
 不刷分区、不改 `dtbo`、不修改原厂 `oplus_chg_v2.ko` 镜像文件：通过 **用户态 `/proc/oplus-votable` 恒压与闭环温控控制器 + 运行期可逆内核辅助模块 `cvchg.ko`**，在运行期接管 **UFCS（`15`）与 PPS（`8`）**；**SVOOC（`14`）与 PD（`6`）旁路交还原厂**。停用、卸载、开启系统旁路充电（PLC）或触发 `>= 50.0°C` 高温退回时无残留交还原厂（电芯过压红线 `FAILSAFE=4575 mV` 锁存除外）。
 
@@ -25,7 +25,7 @@
 │   └── build.sh                唯一编译、测试与打包入口（支持单机与多 KMI）
 ├── 产物/
 │   ├── cvchg/                  KernelSU / Magisk 模块根目录
-│   │   ├── module.prop         模块元信息（v2.1.1 / versionCode=111）
+│   │   ├── module.prop         模块元信息（v2.2.0 / versionCode=120）
 │   │   ├── customize.sh        安装权限设置；覆盖升级保留 cvchg.conf 与 logs/
 │   │   ├── service.sh          薄包装 -> exec bin/cvchg service
 │   │   ├── post-fs-data.sh     薄包装 -> exec bin/cvchg post-fs-data

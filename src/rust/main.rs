@@ -859,7 +859,7 @@ mod tests {
         assert_eq!(d_dt2s.cell_series, 2);
         assert_eq!(d_dt2s.cell_series_source, "dt");
 
-        // Verify DTBO-calibrated profiles (e.g. OP12 4470mV / Ace 5 Pro 3000mA PPS / OP15T 1S 4550mV / Pad 4 Pro 1S 4485mV)
+        // Verify DTBO-calibrated profiles (Qualcomm + MediaTek Dimensity 9300–9600)
         let p_op12 = lookup_profile("PJD110").unwrap();
         assert_eq!((p_op12.cell_series, p_op12.setpoint_mv, p_op12.pps_cap_max_ma), (2, 4470, 3000));
         let p_15t = lookup_profile("PLZ110").unwrap();
@@ -869,9 +869,34 @@ mod tests {
         let p_pyb = lookup_profile("PYB110").unwrap();
         assert_eq!((p_pyb.cell_series, p_pyb.setpoint_mv), (2, 4560));
 
+        // MediaTek Dimensity 9300 / 9400 / 9500 / 9600 spot checks
+        let p_fx7 = lookup_profile("PHZ110").unwrap();
+        assert_eq!((p_fx7.soc_vendor, p_fx7.cell_series, p_fx7.setpoint_mv, p_fx7.pps_cap_max_ma), (SocVendor::Mtk, 2, 4470, 3000));
+        let p_ace5u = lookup_profile("PLC110").unwrap();
+        assert_eq!((p_ace5u.soc_vendor, p_ace5u.cell_series, p_ace5u.setpoint_mv, p_ace5u.pps_cap_max_ma), (SocVendor::Mtk, 2, 4560, 3000));
+        let p_gt7 = lookup_profile("RMX6688").unwrap();
+        assert_eq!((p_gt7.soc_vendor, p_gt7.cell_series, p_gt7.setpoint_mv, p_gt7.calibrated), (SocVendor::Mtk, 1, 4550, true));
+        let p_fx9p = lookup_profile("PLG110").unwrap();
+        assert_eq!((p_fx9p.soc_vendor, p_fx9p.cell_series, p_fx9p.setpoint_mv), (SocVendor::Mtk, 1, 4550));
+        let p_ace6u = lookup_profile("PMB110").unwrap();
+        assert_eq!((p_ace6u.soc_vendor, p_ace6u.cell_series, p_ace6u.setpoint_mv, p_ace6u.pps_no_ladder_clamp_mv), (SocVendor::Mtk, 2, 4560, 4550));
+        let p_fx10pm = lookup_profile("PMX110").unwrap();
+        assert_eq!((p_fx10pm.soc_vendor, p_fx10pm.cell_series, p_fx10pm.setpoint_mv, p_fx10pm.pps_no_ladder_clamp_mv), (SocVendor::Mtk, 1, 4550, 4530));
+
+        // Global invariants across all 59 BUILTIN_PROFILES (no duplicate models, valid voltage hierarchy)
+        let mut seen_models = std::collections::HashSet::new();
+        for p in crate::device::BUILTIN_PROFILES {
+            assert!(seen_models.insert(p.model), "duplicate model in BUILTIN_PROFILES: {}", p.model);
+            assert!(p.cell_series == 1 || p.cell_series == 2);
+            assert!(p.setpoint_mv <= p.volt_max_mv && p.volt_max_mv < p.hard_red_mv && p.hard_red_mv < p.failsafe_mv);
+            assert!(p.pps_no_ladder_clamp_mv <= p.pps_setpoint_mv && p.pps_setpoint_mv <= p.setpoint_mv);
+            assert!(p.pps_cap_max_ma == 3000 || p.pps_cap_max_ma == 5000);
+            assert!(p.calibrated, "all built-in profiles must be DTBO-calibrated: {}", p.model);
+        }
+
         // 3. Unknown 1S Si/C device with DT oplus,batt_num=1 and 4480 mV factory FV
         let _ = fs::remove_file(env.batt_num_cache_file());
-        fs::write(env.device_model_cache_file(), "PLG110\n").unwrap();
+        fs::write(env.device_model_cache_file(), "UNKNOWN1S\n").unwrap();
         fs::write(dt_chg.join("oplus,batt_num"), [0u8, 0, 0, 1]).unwrap();
         fs::write(
             &env.content_file,
