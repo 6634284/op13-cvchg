@@ -13,7 +13,7 @@ use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const MODULE_VERSION: &str = "v2.0.0";
+pub const MODULE_VERSION: &str = "v2.1.0";
 pub const UFCS_CAP_MAX: i64 = 13700;
 
 /// Active module control votables (9 nodes).
@@ -54,6 +54,9 @@ pub struct SysEnv {
     pub thermal_root: PathBuf,
     pub proc_modules: PathBuf,
     pub export_dir: PathBuf,
+    pub ps_batt_dir: PathBuf,
+    pub dt_root: PathBuf,
+    pub osrelease_file: PathBuf,
     pub dry_run: bool,
 }
 
@@ -116,9 +119,28 @@ impl SysEnv {
             .unwrap_or_else(|| mod_dir.join("logs"));
 
         let vot_dir = env_path("VOT", "/proc/oplus-votable");
-        let batt_dir = env_path("BATTDIR", "/sys/devices/virtual/oplus_chg/battery");
-        let adp_file = env_path("ADP", "/sys/devices/virtual/oplus_chg/common/adapter_power");
-        let cpa_file = env_path("CPA", "/sys/class/oplus_chg/common/cpa_power");
+        let batt_dir = env_path_candidates(
+            "BATTDIR",
+            &[
+                "/sys/devices/virtual/oplus_chg/battery",
+                "/sys/class/oplus_chg/battery",
+                "/sys/devices/platform/oplus_chg/battery",
+            ],
+        );
+        let adp_file = env_path_candidates(
+            "ADP",
+            &[
+                "/sys/devices/virtual/oplus_chg/common/adapter_power",
+                "/sys/class/oplus_chg/common/adapter_power",
+            ],
+        );
+        let cpa_file = env_path_candidates(
+            "CPA",
+            &[
+                "/sys/class/oplus_chg/common/cpa_power",
+                "/sys/devices/virtual/oplus_chg/common/cpa_power",
+            ],
+        );
         let mmi_file = std::env::var("MMI")
             .ok()
             .filter(|s| !s.trim().is_empty())
@@ -135,11 +157,29 @@ impl SysEnv {
             .map(PathBuf::from)
             .unwrap_or_else(|| batt_dir.join("battery_log_content"));
         let cvchg_param_dir = env_path("CVCHG_PARAM_DIR", "/sys/module/cvchg/parameters");
-        let usb_online_file = env_path("USB_ONLINE_FILE", "/sys/class/power_supply/usb/online");
-        let plc_file = env_path("PLC_FILE", "/sys/class/oplus_chg/common/plc");
+        let usb_online_file = env_path_candidates(
+            "USB_ONLINE_FILE",
+            &[
+                "/sys/class/power_supply/usb/online",
+                "/sys/class/oplus_chg/usb/online",
+            ],
+        );
+        let plc_file = env_path_candidates(
+            "PLC_FILE",
+            &[
+                "/sys/class/oplus_chg/common/plc",
+                "/sys/devices/virtual/oplus_chg/common/plc",
+            ],
+        );
         let thermal_root = env_path("THERMAL_ROOT", "/sys/class/thermal");
         let proc_modules = env_path("PROC_MODULES", "/proc/modules");
         let export_dir = env_path("EXPORT_DIR", "/sdcard/Download/cvchg");
+        let ps_batt_dir = env_path("PS_BATT_DIR", "/sys/class/power_supply/battery");
+        let dt_root = env_path_candidates(
+            "DT_ROOT",
+            &["/sys/firmware/devicetree/base", "/proc/device-tree"],
+        );
+        let osrelease_file = env_path("OSRELEASE_FILE", "/proc/sys/kernel/osrelease");
         let dry_run = std::env::var("DRY_RUN").ok().as_deref() == Some("1");
 
         Self {
@@ -159,6 +199,9 @@ impl SysEnv {
             thermal_root,
             proc_modules,
             export_dir,
+            ps_batt_dir,
+            dt_root,
+            osrelease_file,
             dry_run,
         }
     }
@@ -242,9 +285,33 @@ impl SysEnv {
         self.mod_dir.join("logs/.device_model")
     }
 
+    pub fn soc_vendor_cache_file(&self) -> PathBuf {
+        self.mod_dir.join("logs/.soc_vendor")
+    }
+
+    pub fn batt_num_cache_file(&self) -> PathBuf {
+        self.mod_dir.join("logs/.batt_num")
+    }
+
     pub fn ko_guard_file(&self) -> PathBuf {
         self.log_dir.join(".ko_insmod_pending")
     }
+}
+
+fn env_path_candidates(key: &str, candidates: &[&str]) -> PathBuf {
+    if let Ok(v) = std::env::var(key) {
+        let t = v.trim();
+        if !t.is_empty() {
+            return PathBuf::from(t);
+        }
+    }
+    for &cand in candidates {
+        let p = Path::new(cand);
+        if p.exists() {
+            return p.to_path_buf();
+        }
+    }
+    PathBuf::from(candidates.first().copied().unwrap_or(""))
 }
 
 fn env_path(key: &str, default: &str) -> PathBuf {

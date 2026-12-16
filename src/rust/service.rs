@@ -10,7 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, UNIX_EPOCH};
 
-use crate::config::Config;
+use crate::config::{conf_write_default, Config};
+use crate::device::{check_platform_support, resolve_device, select_ko_for_kernel, KoSelection};
 use crate::netlink::wait_for_charger;
 use crate::sys::{
     classify_module_argv, clear_all_forces, clear_kernel_hooks, cvchg_loaded, find_cmd,
@@ -323,8 +324,56 @@ pub fn run_service_daemon(env: SysEnv) -> i32 {
     }
 }
 
+/// Returns true if `/proc/self/cgroup` shows the process is trapped inside an Android app
+/// or non-root cgroup (e.g. `0::/uid_10321/pid_18900`), where closing the Manager/WebUI app
+/// triggers `Process.killProcessGroup()` (SIGKILL) or cgroup freezer.
+pub fn cgroup_needs_detach(proc_cgroup: &str) -> bool {
+    for line in proc_cgroup.lines() {
+        let mut parts = line.splitn(3, ':');
+        let _id = parts.next();
+        let _subsys = parts.next();
+        if let Some(path) = parts.next() {
+            let p = path.trim();
+            if !p.is_empty() && p != "/" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Escape Android app cgroups (cgroup v2 + v1 freezer/cpu/cpuset/blkio) and reset oom_score_adj
+/// so a daemon restarted from WebUI (`ksu.spawn`) survives when the Manager app is swiped away.
+fn detach_android_cgroups() -> Option<String> {
+    let before = fs::read_to_string("/proc/self/cgroup").ok()?;
+    if !cgroup_needs_detach(&before) {
+        return None;
+    }
+    let pid_line = format!("{}\n", std::process::id());
+    let mut moved = Vec::new();
+    for path in &[
+        "/sys/fs/cgroup/cgroup.procs",
+        "/dev/freezer/cgroup.procs",
+        "/dev/cpuctl/cgroup.procs",
+        "/dev/cpuset/cgroup.procs",
+        "/dev/blkio/cgroup.procs",
+        "/acct/cgroup.procs",
+    ] {
+        if Path::new(path).exists() && fs::write(path, &pid_line).is_ok() {
+            moved.push(*path);
+        }
+    }
+    let _ = fs::write("/proc/self/oom_score_adj", "0\n");
+    if moved.is_empty() {
+        None
+    } else {
+        Some(moved.join(","))
+    }
+}
+
 pub fn run_service(env: SysEnv) -> i32 {
     init_service_process(true);
+    let detached_cgroups = detach_android_cgroups();
     let _ = fs::create_dir_all(&env.log_dir);
     let log_path = env.log_file();
     let panic_log = log_path.clone();
@@ -341,14 +390,26 @@ pub fn run_service(env: SysEnv) -> i32 {
     };
 
     rotate_log(&log_path);
+    let dev = resolve_device(&env, 0);
     append_log(
         &log_path,
         &format!(
-            "service start (Rust / OnePlus 13 PJZ110) pid={} MODDIR={}",
+            "service start (Rust / {} {}S soc={} kmi={} profile={}) pid={} MODDIR={}",
+            dev.model,
+            dev.cell_series,
+            dev.soc_vendor.as_str(),
+            dev.kmi_key,
+            dev.profile_label,
             std::process::id(),
             env.mod_dir.display()
         ),
     );
+    if let Some(cg) = detached_cgroups {
+        append_log(
+            &log_path,
+            &format!("detached from app cgroup -> root ({})", cg),
+        );
+    }
 
     // Wait for Android boot completion
     let getprop_cmd = find_cmd("getprop");
@@ -407,57 +468,146 @@ pub fn run_service(env: SysEnv) -> i32 {
         return 0;
     }
 
-    // Load kernel helper module cvchg.ko with one-shot crash-loop guard:
-    // if a previous boot panicked inside insmod for this exact (size:mtime:osrelease),
-    // skip insmod and degrade safely to userspace-only mode.
-    let ko_path = env.mod_dir.join("bin/cvchg.ko");
+    // Fail-closed platform support gate: never take over non-Oplus charging stacks.
+    if let Err(reason) = check_platform_support(&env) {
+        append_log(
+            &log_path,
+            &format!(
+                "UNSUPPORTED_PLATFORM ({}); exiting cleanly without modifying charging nodes",
+                reason
+            ),
+        );
+        return 0;
+    }
+
+    // Auto-generate device-calibrated cvchg.conf on first boot if missing.
+    if !env.conf_path.is_file() {
+        let ok = conf_write_default(&env, false);
+        append_log(
+            &log_path,
+            &format!(
+                "generated initial cvchg.conf (model={} series={}S fv={:?} ok={})",
+                dev.model, dev.cell_series, dev.factory_fv_mv, ok
+            ),
+        );
+    }
+
+    // Load kernel helper module with multi-KMI routing + one-shot crash-loop guard:
+    // 1. Prefer `bin/ko/<kmi>.ko` matching running kernel's GKI KMI;
+    // 2. Fallback to legacy `bin/cvchg.ko` only if major.minor matches;
+    // 3. If a previous boot panicked inside insmod for this exact (size:mtime:osrelease),
+    //    skip insmod and degrade safely to userspace-only mode.
     let ko_guard = env.ko_guard_file();
     if cvchg_loaded(&env) {
         let _ = fs::remove_file(&ko_guard);
         append_log(&log_path, "cvchg.ko already loaded");
-    } else if ko_path.is_file() {
-        let osrel = read_trimmed(Path::new("/proc/sys/kernel/osrelease")).unwrap_or_default();
-        let ko_sig = ko_guard_signature(&ko_path, &osrel);
-
-        if should_skip_insmod(&ko_guard, &ko_sig) {
-            append_log(
-                &log_path,
-                &format!(
-                    "skipping insmod cvchg.ko: previous boot did not return from insmod ({}); running in userspace-only mode (delete {} or update module/kernel to retry)",
-                    ko_sig,
-                    ko_guard.display()
-                ),
-            );
-        } else {
-            if let Ok(mut f) = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&ko_guard)
-            {
-                let _ = writeln!(f, "{}", ko_sig);
-                let _ = f.sync_all();
-            }
-            let rc = Command::new(find_cmd("insmod"))
-                .arg(&ko_path)
-                .output()
-                .map(|o| {
-                    let err = String::from_utf8_lossy(&o.stderr);
-                    if !err.trim().is_empty() {
-                        append_log(&log_path, &format!("insmod stderr: {}", err.trim()));
-                    }
-                    o.status.code().unwrap_or(-1)
-                })
-                .unwrap_or(-1);
-            let _ = fs::remove_file(&ko_guard);
-            append_log(&log_path, &format!("insmod cvchg.ko rc={}", rc));
-        }
     } else {
-        let _ = fs::remove_file(&ko_guard);
-        append_log(
-            &log_path,
-            "cvchg.ko not present (userspace-only mode active)",
-        );
+        let osrel = read_trimmed(&env.osrelease_file).unwrap_or_default();
+        match select_ko_for_kernel(&env.mod_dir, &osrel) {
+            KoSelection::MatchedKmi { path, kmi } => {
+                let ko_sig = ko_guard_signature(&path, &osrel);
+                if should_skip_insmod(&ko_guard, &ko_sig) {
+                    append_log(
+                        &log_path,
+                        &format!(
+                            "skipping insmod {} (kmi={}): previous boot did not return from insmod ({}); running in userspace-only mode",
+                            path.display(),
+                            kmi,
+                            ko_sig
+                        ),
+                    );
+                } else {
+                    if let Ok(mut f) = OpenOptions::new()
+                        .create(true)
+                        .write(true)
+                        .truncate(true)
+                        .open(&ko_guard)
+                    {
+                        let _ = writeln!(f, "{}", ko_sig);
+                        let _ = f.sync_all();
+                    }
+                    let rc = Command::new(find_cmd("insmod"))
+                        .arg(&path)
+                        .output()
+                        .map(|o| {
+                            let err = String::from_utf8_lossy(&o.stderr);
+                            if !err.trim().is_empty() {
+                                append_log(&log_path, &format!("insmod stderr: {}", err.trim()));
+                            }
+                            o.status.code().unwrap_or(-1)
+                        })
+                        .unwrap_or(-1);
+                    let _ = fs::remove_file(&ko_guard);
+                    append_log(
+                        &log_path,
+                        &format!("insmod {} (kmi={}) rc={}", path.display(), kmi, rc),
+                    );
+                }
+            }
+            KoSelection::LegacyFallback { path } => {
+                let ko_sig = ko_guard_signature(&path, &osrel);
+                if should_skip_insmod(&ko_guard, &ko_sig) {
+                    append_log(
+                        &log_path,
+                        &format!(
+                            "skipping insmod cvchg.ko: previous boot did not return from insmod ({}); running in userspace-only mode (delete {} or update module/kernel to retry)",
+                            ko_sig,
+                            ko_guard.display()
+                        ),
+                    );
+                } else {
+                    if let Ok(mut f) = OpenOptions::new()
+                        .create(true)
+                        .write(true)
+                        .truncate(true)
+                        .open(&ko_guard)
+                    {
+                        let _ = writeln!(f, "{}", ko_sig);
+                        let _ = f.sync_all();
+                    }
+                    let rc = Command::new(find_cmd("insmod"))
+                        .arg(&path)
+                        .output()
+                        .map(|o| {
+                            let err = String::from_utf8_lossy(&o.stderr);
+                            if !err.trim().is_empty() {
+                                append_log(&log_path, &format!("insmod stderr: {}", err.trim()));
+                            }
+                            o.status.code().unwrap_or(-1)
+                        })
+                        .unwrap_or(-1);
+                    let _ = fs::remove_file(&ko_guard);
+                    append_log(&log_path, &format!("insmod cvchg.ko rc={}", rc));
+                }
+            }
+            KoSelection::MajorMismatch {
+                path,
+                ko_ver,
+                kernel_ver,
+            } => {
+                let _ = fs::remove_file(&ko_guard);
+                append_log(
+                    &log_path,
+                    &format!(
+                        "skipping {} due to kernel major.minor mismatch (ko={} vs kernel={}); running in userspace-only mode",
+                        path.display(),
+                        ko_ver,
+                        kernel_ver
+                    ),
+                );
+            }
+            KoSelection::NoneAvailable { kmi } => {
+                let _ = fs::remove_file(&ko_guard);
+                append_log(
+                    &log_path,
+                    &format!(
+                        "no matching cvchg ko for kmi={} (osrel={}); userspace-only mode active",
+                        kmi.as_deref().unwrap_or("unknown"),
+                        osrel
+                    ),
+                );
+            }
+        }
     }
 
     service_clear_hooks(&env);
@@ -737,6 +887,8 @@ fn cleanup_transient_files(env: &SysEnv, include_ko_guard: bool) {
     let _ = fs::remove_file(logs.join(".wait.pid"));
     let _ = fs::remove_file(logs.join(".shell_back_tz"));
     let _ = fs::remove_file(logs.join(".device_model"));
+    let _ = fs::remove_file(logs.join(".soc_vendor"));
+    let _ = fs::remove_file(logs.join(".batt_num"));
     if include_ko_guard {
         let _ = fs::remove_file(env.ko_guard_file());
     }

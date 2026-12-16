@@ -1014,6 +1014,15 @@ static inline u32  a64_rd(u32 w)         { return w & 0x1Fu; }
 static inline u32  a64_rn(u32 w)         { return (w >> 5) & 0x1Fu; }
 static inline u32  a64_imm12(u32 w)      { return (w >> 10) & 0xFFFu; }
 
+static inline bool a64_is_branch(u32 w)
+{
+	u32 b = (w >> 24) & 0xFFu;
+
+	return (b >= 0x14u && b <= 0x17u) || (b >= 0x94u && b <= 0x97u) ||
+	       b == 0x54u || b == 0x34u || b == 0x35u || b == 0x36u || b == 0x37u ||
+	       b == 0xB4u || b == 0xB5u || b == 0xB6u || b == 0xB7u || b == 0xD6u;
+}
+
 static inline bool a64_is_pac_entry(u32 w)
 {
 	return w == 0xD503233Fu || w == 0xD503237Fu;
@@ -1068,30 +1077,62 @@ static bool warm_scan_monitor_work(unsigned long fn, int *nh_out, int *def_out)
 	if (n_insns < 32)
 		return false;
 
+	/* 允许 ldr -> add/sub #10 -> str 之间穿插 0..2 条非分支、不覆写 rt/br 的指令
+	 * （兼容 Linux 6.1 Clang 17 在 ldr 与 add/sub 间调度 adrp，同时保持 6.6/6.12/6.18 零误报） */
 	for (i = 0; i + 2 < n_insns; i++) {
 		u32 w0 = cv_rd32(fn + (unsigned long)i * 4);
-		u32 w1, w2, rt, br;
-		int off;
+		u32 rt, br;
+		int off, d1, d2, op_idx = -1, op_kind = 0;
 
 		if (!a64_is_ldr_w(w0))
 			continue;
 		br = a64_rn(w0);
 		if (!(base_mask & (1u << br)))
 			continue;
-		w2 = cv_rd32(fn + (unsigned long)(i + 2) * 4);
-		if (!a64_is_str_w(w2))
-			continue;
 		rt = a64_rd(w0);
 		off = (int)(a64_imm12(w0) * 4);
-		if (a64_rn(w2) != br || a64_rd(w2) != rt || (int)(a64_imm12(w2) * 4) != off)
+
+		for (d1 = 1; d1 <= 3 && i + d1 < n_insns; d1++) {
+			u32 w1 = cv_rd32(fn + (unsigned long)(i + d1) * 4);
+
+			if (a64_is_branch(w1))
+				break;
+			if (a64_is_add_wi(w1) && a64_rd(w1) == rt &&
+			    a64_rn(w1) == rt && a64_imm12(w1) == 10u) {
+				op_idx = i + d1;
+				op_kind = 1;
+				break;
+			}
+			if (a64_is_sub_wi(w1) && a64_rd(w1) == rt &&
+			    a64_rn(w1) == rt && a64_imm12(w1) == 10u) {
+				op_idx = i + d1;
+				op_kind = -1;
+				break;
+			}
+			if (!a64_is_str_w(w1) && (a64_rd(w1) == rt || a64_rd(w1) == br))
+				break;
+		}
+		if (op_idx < 0)
 			continue;
-		w1 = cv_rd32(fn + (unsigned long)(i + 1) * 4);
-		if (a64_is_add_wi(w1) && a64_rd(w1) == rt && a64_rn(w1) == rt && a64_imm12(w1) == 10u) {
-			if (n_add < WARM_MAX_CANDS)
-				add_offs[n_add++] = off;
-		} else if (a64_is_sub_wi(w1) && a64_rd(w1) == rt && a64_rn(w1) == rt && a64_imm12(w1) == 10u) {
-			if (n_sub < WARM_MAX_CANDS)
-				sub_offs[n_sub++] = off;
+
+		for (d2 = 1; d2 <= 3 && op_idx + d2 < n_insns; d2++) {
+			u32 w2 = cv_rd32(fn + (unsigned long)(op_idx + d2) * 4);
+
+			if (a64_is_branch(w2))
+				break;
+			if (a64_is_str_w(w2) && a64_rn(w2) == br &&
+			    a64_rd(w2) == rt && (int)(a64_imm12(w2) * 4) == off) {
+				if (op_kind > 0) {
+					if (n_add < WARM_MAX_CANDS)
+						add_offs[n_add++] = off;
+				} else {
+					if (n_sub < WARM_MAX_CANDS)
+						sub_offs[n_sub++] = off;
+				}
+				break;
+			}
+			if (!a64_is_str_w(w2) && (a64_rd(w2) == rt || a64_rd(w2) == br))
+				break;
 		}
 	}
 
@@ -1620,6 +1661,9 @@ static inline bool a64_is_ldrb_uimm(u32 w)     { return (w & 0xFFC00000u) == 0x3
 static inline bool a64_is_strb_wzr_uimm(u32 w) { return (w & 0xFFC0001Fu) == 0x3900001Fu; }
 static inline bool a64_is_cbz_w(u32 w)         { return (w & 0xFF000000u) == 0x34000000u; }
 static inline bool a64_is_cbnz_w(u32 w)        { return (w & 0xFF000000u) == 0x35000000u; }
+static inline bool a64_is_tbnz_bit0(u32 w)     { return (w & 0xFFF80000u) == 0x37000000u; }
+static inline bool a64_is_cmp_w_1(u32 w)       { return (w & 0xFFFFFC1Fu) == 0x7100041Fu; }
+static inline bool a64_is_beq(u32 w)           { return (w & 0xFF00001Fu) == 0x54000000u; }
 
 static bool pdo_scan_adsp_ufcs_pdo_set(unsigned long fn)
 {
@@ -1657,47 +1701,93 @@ static bool pdo_scan_adsp_ufcs_pdo_set(unsigned long fn)
 
 	for (i = 4; i < n_insns; i++) {
 		u32 w = cv_rd32(fn + (unsigned long)i * 4);
-		u32 w_cbz, w_ldr, w_rcbnz, w_rldrb;
+		u32 w_cbz, w_ldr;
+		int cand_orn, cand_ooff;
+		bool matched = false;
+		bool cand_has_exit = false;
+		int cand_exit_imm = -1;
 
 		if (w != A64_MOV_W0_20)
 			continue;
-		w_cbz   = cv_rd32(fn + (unsigned long)(i - 1) * 4);
-		w_ldr   = cv_rd32(fn + (unsigned long)(i - 2) * 4);
-		w_rcbnz = cv_rd32(fn + (unsigned long)(i - 3) * 4);
-		w_rldrb = cv_rd32(fn + (unsigned long)(i - 4) * 4);
+		w_cbz = cv_rd32(fn + (unsigned long)(i - 1) * 4);
+		w_ldr = cv_rd32(fn + (unsigned long)(i - 2) * 4);
 
 		if (!a64_is_cbz_w(w_cbz) || !a64_is_ldr_w(w_ldr) ||
 		    a64_rd(w_cbz) != a64_rd(w_ldr))
 			continue;
-		if (!a64_is_cbnz_w(w_rcbnz) || !a64_is_ldrb_uimm(w_rldrb) ||
-		    a64_rd(w_rcbnz) != a64_rd(w_rldrb))
-			continue;
-		if ((int)a64_rn(w_rldrb) != ready_rn || (int)a64_imm12(w_rldrb) != ready_imm)
-			continue;
-
-		online_rn = (int)a64_rn(w_ldr);
-		online_off = (int)(a64_imm12(w_ldr) * 4);
-		if (online_rn < 19 || online_rn > 28 || online_off < 0x100)
+		cand_orn = (int)a64_rn(w_ldr);
+		cand_ooff = (int)(a64_imm12(w_ldr) * 4);
+		if (cand_orn < 19 || cand_orn > 28 || cand_ooff < 0x100)
 			continue;
 
-		has_exit = false;
-		exit_imm = -1;
-		if (i >= 6) {
-			u32 w_ecbnz = cv_rd32(fn + (unsigned long)(i - 5) * 4);
-			u32 w_eldrb = cv_rd32(fn + (unsigned long)(i - 6) * 4);
+		/* 形态 A（Linux 6.1 / 6.6）：-4 ldrb [xReadyRn,#ready_imm]; -3 cbnz wR */
+		{
+			u32 w_rcbnz = cv_rd32(fn + (unsigned long)(i - 3) * 4);
+			u32 w_rldrb = cv_rd32(fn + (unsigned long)(i - 4) * 4);
 
-			if (a64_is_cbnz_w(w_ecbnz) && a64_is_ldrb_uimm(w_eldrb) &&
-			    a64_rd(w_ecbnz) == a64_rd(w_eldrb) &&
-			    (int)a64_rn(w_eldrb) == ready_rn) {
-				int ex = (int)a64_imm12(w_eldrb);
+			if (a64_is_cbnz_w(w_rcbnz) && a64_is_ldrb_uimm(w_rldrb) &&
+			    a64_rd(w_rcbnz) == a64_rd(w_rldrb) &&
+			    (int)a64_rn(w_rldrb) == ready_rn &&
+			    (int)a64_imm12(w_rldrb) == ready_imm) {
+				matched = true;
+				if (i >= 6) {
+					u32 w_ecbnz = cv_rd32(fn + (unsigned long)(i - 5) * 4);
+					u32 w_eldrb = cv_rd32(fn + (unsigned long)(i - 6) * 4);
 
-				if (ex > ready_imm && ex - ready_imm <= 16) {
-					has_exit = true;
-					exit_imm = ex;
+					if ((a64_is_cbnz_w(w_ecbnz) || a64_is_tbnz_bit0(w_ecbnz)) &&
+					    a64_is_ldrb_uimm(w_eldrb) &&
+					    a64_rd(w_ecbnz) == a64_rd(w_eldrb) &&
+					    (int)a64_rn(w_eldrb) == ready_rn) {
+						int ex = (int)a64_imm12(w_eldrb);
+
+						if (ex > ready_imm && ex - ready_imm <= 16) {
+							cand_has_exit = true;
+							cand_exit_imm = ex;
+						}
+					}
 				}
 			}
 		}
-		loop_pos = i * 4;
+
+		/* 形态 B（Linux 6.12 / 6.18）：-5 ldrb [xReadyRn,#ready_imm]; -4 cmp wR,#1; -3 b.eq */
+		if (!matched && i >= 5) {
+			u32 w_beq   = cv_rd32(fn + (unsigned long)(i - 3) * 4);
+			u32 w_cmp   = cv_rd32(fn + (unsigned long)(i - 4) * 4);
+			u32 w_rldrb = cv_rd32(fn + (unsigned long)(i - 5) * 4);
+
+			if (a64_is_beq(w_beq) && a64_is_cmp_w_1(w_cmp) &&
+			    a64_is_ldrb_uimm(w_rldrb) &&
+			    a64_rn(w_cmp) == a64_rd(w_rldrb) &&
+			    (int)a64_rn(w_rldrb) == ready_rn &&
+			    (int)a64_imm12(w_rldrb) == ready_imm) {
+				matched = true;
+				if (i >= 7) {
+					u32 w_ebr   = cv_rd32(fn + (unsigned long)(i - 6) * 4);
+					u32 w_eldrb = cv_rd32(fn + (unsigned long)(i - 7) * 4);
+
+					if ((a64_is_tbnz_bit0(w_ebr) || a64_is_cbnz_w(w_ebr)) &&
+					    a64_is_ldrb_uimm(w_eldrb) &&
+					    a64_rd(w_ebr) == a64_rd(w_eldrb) &&
+					    (int)a64_rn(w_eldrb) == ready_rn) {
+						int ex = (int)a64_imm12(w_eldrb);
+
+						if (ex > ready_imm && ex - ready_imm <= 16) {
+							cand_has_exit = true;
+							cand_exit_imm = ex;
+						}
+					}
+				}
+			}
+		}
+
+		if (!matched)
+			continue;
+
+		online_rn  = cand_orn;
+		online_off = cand_ooff;
+		has_exit   = cand_has_exit;
+		exit_imm   = cand_exit_imm;
+		loop_pos   = i * 4;
 		loop_cnt++;
 	}
 

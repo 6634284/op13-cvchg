@@ -1,0 +1,1002 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Multi-device hardware abstraction: SoC vendor, 1S/2S topology, factory FV guardrail,
+// GKI KMI routing, calibrated device profile registry & read-only `cvchg recon` diagnostic tool.
+
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use crate::sys::{
+    cvchg_loaded, find_cmd, find_shell_back_tz, get_device_model, parse_i64_strict,
+    read_battery_log, read_full, read_trimmed, write_atomic, SysEnv, VOT_NODES,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SocVendor {
+    Qcom,
+    Mtk,
+    Unknown,
+}
+
+impl SocVendor {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SocVendor::Qcom => "qcom",
+            SocVendor::Mtk => "mtk",
+            SocVendor::Unknown => "unknown",
+        }
+    }
+
+    pub fn from_str_loose(s: &str) -> Self {
+        let low = s.trim().to_ascii_lowercase();
+        if low.is_empty() {
+            return SocVendor::Unknown;
+        }
+        if low == "mtk"
+            || low.starts_with("mt6")
+            || low.starts_with("mt8")
+            || low.contains("mediatek")
+            || low.contains("dimensity")
+        {
+            return SocVendor::Mtk;
+        }
+        if low == "qcom"
+            || low.starts_with("sm")
+            || low.starts_with("sdm")
+            || low.starts_with("qcs")
+            || low.contains("qualcomm")
+            || matches!(
+                low.as_str(),
+                "lahaina"
+                    | "taro"
+                    | "waipio"
+                    | "kalama"
+                    | "pineapple"
+                    | "sun"
+                    | "canoe"
+                    | "volcano"
+                    | "cliffs"
+                    | "crow"
+                    | "niobe"
+                    | "tuna"
+                    | "kera"
+            )
+        {
+            return SocVendor::Qcom;
+        }
+        SocVendor::Unknown
+    }
+}
+
+/// Real-hardware calibrated device profile.
+/// Only devices verified on physical hardware belong here; all other Oplus-stack devices
+/// automatically fall back to runtime sysfs/battery_log topology + factory FV calibration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceProfile {
+    pub model: &'static str,
+    pub display_name: &'static str,
+    pub soc_vendor: SocVendor,
+    pub cell_series: u8,
+    pub fv_default_mv: i64,
+    pub setpoint_mv: i64,
+    pub pps_setpoint_mv: i64,
+    pub pps_no_ladder_clamp_mv: i64,
+    pub volt_max_mv: i64,
+    pub hard_red_mv: i64,
+    pub failsafe_mv: i64,
+    pub cap_max_ma: i64,
+    pub pps_cap_max_ma: i64,
+    pub current_scale_num: i64,
+    pub current_scale_den: i64,
+    pub calibrated: bool,
+}
+
+/// Helper macro to keep DTBO-calibrated profile definitions compact and readable.
+macro_rules! dev_profile {
+    (
+        $model:expr, $name:expr, $soc:expr, $series:expr,
+        fv: $fv:expr, sp: $sp:expr, pps_sp: $pps_sp:expr, pps_clamp: $pps_clamp:expr,
+        vmax: $vmax:expr, hred: $hred:expr, fs: $fs:expr, pps_cap: $pps_cap:expr,
+        cal: $cal:expr
+    ) => {
+        DeviceProfile {
+            model: $model,
+            display_name: $name,
+            soc_vendor: $soc,
+            cell_series: $series,
+            fv_default_mv: $fv,
+            setpoint_mv: $sp,
+            pps_setpoint_mv: $pps_sp,
+            pps_no_ladder_clamp_mv: $pps_clamp,
+            volt_max_mv: $vmax,
+            hard_red_mv: $hred,
+            failsafe_mv: $fs,
+            cap_max_ma: 13700,
+            pps_cap_max_ma: $pps_cap,
+            current_scale_num: 1,
+            current_scale_den: 1,
+            calibrated: $cal,
+        }
+    };
+}
+
+/// Hardware-calibrated Oplus device profiles backed by DTBO (`oplus,batt_num`, `ufcs_full_*`,
+/// `pps_full_*`, `pps_charge_third_strategy`) and `oplus_chg_v2.ko` 4-hook verification.
+/// All Qualcomm Oplus models use 11V-bus IBUS scaling (`current_scale = 1/1`) on both 1S and 2S.
+pub const BUILTIN_PROFILES: &[DeviceProfile] = &[
+    // ---- Android 15 / Linux 6.6 (SM8750 Sun & MT6991) ----
+    dev_profile!("PJZ110",  "OnePlus 13",              SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, pps_cap: 5000, cal: true),
+    dev_profile!("CPH2653", "OnePlus 13 (Global)",     SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, pps_cap: 5000, cal: true),
+    dev_profile!("CPH2655", "OnePlus 13 (NA)",         SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, pps_cap: 5000, cal: true),
+    dev_profile!("PKR110",  "OnePlus Ace 5 Pro",       SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, pps_cap: 3000, cal: true),
+    dev_profile!("PLQ110",  "OnePlus Ace 6",           SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, pps_cap: 5000, cal: true),
+    dev_profile!("PKX110",  "OnePlus 13T",             SocVendor::Qcom, 1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4480, vmax: 4555, hred: 4560, fs: 4565, pps_cap: 5000, cal: true),
+    dev_profile!("PKJ110",  "OPPO Find X8 Ultra",      SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, pps_cap: 5000, cal: true),
+    dev_profile!("PKU110",  "OPPO Find X8 Ultra Sat",  SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, pps_cap: 5000, cal: true),
+    dev_profile!("PKH110",  "OPPO Find N5",            SocVendor::Qcom, 2, fv: 4520, sp: 4520, pps_sp: 4510, pps_clamp: 4500, vmax: 4525, hred: 4530, fs: 4540, pps_cap: 5000, cal: true),
+    dev_profile!("PKH120",  "OPPO Find N5 Sat",        SocVendor::Qcom, 2, fv: 4520, sp: 4520, pps_sp: 4510, pps_clamp: 4500, vmax: 4525, hred: 4530, fs: 4540, pps_cap: 5000, cal: true),
+    dev_profile!("OPD2409", "OPPO Pad 4 Pro",          SocVendor::Qcom, 1, fv: 4485, sp: 4485, pps_sp: 4475, pps_clamp: 4450, vmax: 4490, hred: 4495, fs: 4505, pps_cap: 5000, cal: true),
+    dev_profile!("OPD2413", "OnePlus Pad 2 Pro",       SocVendor::Qcom, 1, fv: 4485, sp: 4485, pps_sp: 4475, pps_clamp: 4450, vmax: 4490, hred: 4495, fs: 4505, pps_cap: 5000, cal: true),
+    dev_profile!("RMX5010", "realme GT7 Pro",          SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, pps_cap: 5000, cal: true),
+    dev_profile!("RMX5090", "realme GT7 Pro Racing",   SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, pps_cap: 5000, cal: true),
+    dev_profile!("RMX6699", "realme GT8",              SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, pps_cap: 5000, cal: true),
+    dev_profile!("RMX6688", "realme GT7 (MTK)",        SocVendor::Mtk,  1, fv: 4500, sp: 4500, pps_sp: 4480, pps_clamp: 4460, vmax: 4505, hred: 4510, fs: 4520, pps_cap: 5000, cal: false),
+
+    // ---- Android 16/17 / Linux 6.12 (SM8850 Canoe) ----
+    dev_profile!("PLK110",  "OnePlus 15",              SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, pps_cap: 5000, cal: true),
+    dev_profile!("CPH2745", "OnePlus 15 (Global)",     SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, pps_cap: 5000, cal: true),
+    dev_profile!("CPH2747", "OnePlus 15 (NA)",         SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, pps_cap: 5000, cal: true),
+    dev_profile!("PLZ110",  "OnePlus 15T",             SocVendor::Qcom, 1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4530, vmax: 4555, hred: 4560, fs: 4565, pps_cap: 5000, cal: true),
+    dev_profile!("PLP110",  "OPPO Find N6",            SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4500, vmax: 4565, hred: 4570, fs: 4575, pps_cap: 5000, cal: true),
+    dev_profile!("PLP120",  "OPPO Find N6 Sat",        SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4500, vmax: 4565, hred: 4570, fs: 4575, pps_cap: 5000, cal: true),
+    dev_profile!("PMA110",  "OPPO Canoe 1S (PMA110)",  SocVendor::Qcom, 1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4530, vmax: 4555, hred: 4560, fs: 4565, pps_cap: 5000, cal: true),
+    dev_profile!("PMA120",  "OPPO Canoe 1S (PMA120)",  SocVendor::Qcom, 1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4530, vmax: 4555, hred: 4560, fs: 4565, pps_cap: 5000, cal: true),
+    dev_profile!("PMS110",  "Oplus Canoe 9000 (PMS)",  SocVendor::Qcom, 1, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4550, vmax: 4565, hred: 4570, fs: 4575, pps_cap: 5000, cal: true),
+    dev_profile!("PYF110",  "Oplus Canoe 9000 (PYF)",  SocVendor::Qcom, 1, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4550, vmax: 4565, hred: 4570, fs: 4575, pps_cap: 5000, cal: true),
+    dev_profile!("OPD2511", "OPPO Pad 5 Pro",          SocVendor::Qcom, 1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4480, vmax: 4555, hred: 4560, fs: 4565, pps_cap: 5000, cal: true),
+    dev_profile!("OPD2513", "OnePlus Pad 3 Pro",       SocVendor::Qcom, 1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4480, vmax: 4555, hred: 4560, fs: 4565, pps_cap: 5000, cal: true),
+    dev_profile!("RMX5200", "realme GT8 Pro",          SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, pps_cap: 5000, cal: true),
+
+    // ---- Android 17 / Linux 6.18 (Art) ----
+    dev_profile!("PYB110",  "Oplus Art 2S (PYB110)",   SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4550, vmax: 4565, hred: 4570, fs: 4575, pps_cap: 5000, cal: true),
+
+    // ---- Android 14 / Linux 6.1 (SM8650 Pineapple) ----
+    dev_profile!("PJD110",  "OnePlus 12",              SocVendor::Qcom, 2, fv: 4470, sp: 4470, pps_sp: 4460, pps_clamp: 4450, vmax: 4475, hred: 4480, fs: 4490, pps_cap: 3000, cal: true),
+    dev_profile!("PHY110",  "OPPO Find X7 Ultra",      SocVendor::Qcom, 2, fv: 4470, sp: 4470, pps_sp: 4460, pps_clamp: 4450, vmax: 4475, hred: 4480, fs: 4490, pps_cap: 3000, cal: true),
+    dev_profile!("PJX110",  "OnePlus Ace 3 Pro",       SocVendor::Qcom, 2, fv: 4540, sp: 4540, pps_sp: 4530, pps_clamp: 4450, vmax: 4545, hred: 4550, fs: 4560, pps_cap: 3000, cal: true),
+    dev_profile!("PKG110",  "OnePlus Ace 5",           SocVendor::Qcom, 1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4480, vmax: 4555, hred: 4560, fs: 4565, pps_cap: 5000, cal: true),
+    dev_profile!("RMX3800", "realme GT6",              SocVendor::Qcom, 2, fv: 4540, sp: 4540, pps_sp: 4530, pps_clamp: 4450, vmax: 4545, hred: 4550, fs: 4560, pps_cap: 5000, cal: true),
+    dev_profile!("RMX3888", "realme GT5 Pro",          SocVendor::Qcom, 2, fv: 4470, sp: 4470, pps_sp: 4460, pps_clamp: 4450, vmax: 4475, hred: 4480, fs: 4490, pps_cap: 5000, cal: true),
+    dev_profile!("OPD2401", "OnePlus Pad Pro",         SocVendor::Qcom, 1, fv: 4500, sp: 4500, pps_sp: 4490, pps_clamp: 4450, vmax: 4505, hred: 4510, fs: 4520, pps_cap: 3000, cal: true),
+    dev_profile!("OPD2404", "OPPO Pad 3 Pro",          SocVendor::Qcom, 1, fv: 4500, sp: 4500, pps_sp: 4490, pps_clamp: 4450, vmax: 4505, hred: 4510, fs: 4520, pps_cap: 3000, cal: true),
+];
+
+pub fn lookup_profile(model: &str) -> Option<&'static DeviceProfile> {
+    let m = model.trim();
+    if m.is_empty() {
+        return None;
+    }
+    let up = m.to_ascii_uppercase();
+    BUILTIN_PROFILES
+        .iter()
+        .find(|p| up == p.model || up.starts_with(p.model))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedDevice {
+    pub model: String,
+    pub soc_vendor: SocVendor,
+    pub cell_series: u8,
+    pub cell_series_source: &'static str,
+    pub kmi_key: String,
+    pub profile_label: String,
+    pub profile: Option<&'static DeviceProfile>,
+    pub factory_fv_mv: Option<i64>,
+    pub pps_no_ladder_clamp_mv: i64,
+    pub current_scale_num: i64,
+    pub current_scale_den: i64,
+}
+
+/// Normalize a voltage sysfs reading that may be in uV (>20000) or mV (<=20000) into mV.
+pub fn normalize_mv(raw: i64) -> Option<i64> {
+    if raw <= 0 {
+        return None;
+    }
+    let mv = if raw > 20_000 { raw / 1000 } else { raw };
+    if (2500..=15_000).contains(&mv) {
+        Some(mv)
+    } else {
+        None
+    }
+}
+
+fn parse_fdt_u32_be(path: &Path) -> Option<u32> {
+    let bytes = fs::read(path).ok()?;
+    if bytes.len() >= 4 {
+        Some(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    } else {
+        None
+    }
+}
+
+fn find_dt_prop_bounded(dir: &Path, target_name: &str, max_depth: usize) -> Option<PathBuf> {
+    let direct = dir.join(target_name);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    if max_depth == 0 {
+        return None;
+    }
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        // Skip symlinks to prevent loops in sysfs/devicetree
+        let ft = match entry.file_type() {
+            Ok(t) => t,
+            Err(_) => continue,
+        };
+        if ft.is_dir() {
+            if let Some(found) = find_dt_prop_bounded(&p, target_name, max_depth - 1) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+/// Probe authoritative 1S/2S cell series count from Device Tree `oplus,batt_num` (big-endian u32),
+/// cached in `logs/.batt_num` so hot WebUI polls do 0 directory walks.
+pub fn probe_cell_series_from_dt(env: &SysEnv) -> Option<(u8, PathBuf)> {
+    let fast_candidates = [
+        "soc/qcom,pmic_glink/qcom,battery_charger/oplus,batt_num",
+        "soc/oplus_chg/oplus,batt_num",
+        "oplus_chg/oplus,batt_num",
+    ];
+    for rel in &fast_candidates {
+        let cand = env.dt_root.join(rel);
+        if let Some(v) = parse_fdt_u32_be(&cand) {
+            if v == 1 || v == 2 {
+                return Some((v as u8, cand));
+            }
+        }
+    }
+    if env.dt_root.is_dir() {
+        if let Some(found) = find_dt_prop_bounded(&env.dt_root, "oplus,batt_num", 4) {
+            if let Some(v) = parse_fdt_u32_be(&found) {
+                if v == 1 || v == 2 {
+                    return Some((v as u8, found));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn cached_dt_cell_series(env: &SysEnv) -> Option<u8> {
+    let cache = env.batt_num_cache_file();
+    if let Some(s) = read_trimmed(&cache) {
+        if s == "1" {
+            return Some(1);
+        }
+        if s == "2" {
+            return Some(2);
+        }
+    }
+    if let Some((series, _)) = probe_cell_series_from_dt(env) {
+        let _ = write_atomic(&cache, &format!("{}\n", series), 0o644, false);
+        return Some(series);
+    }
+    None
+}
+
+/// Infer 2S topology from `power_supply/battery/voltage_max_design` ONLY when explicitly >= 6000mV.
+/// Note: on Oplus `oplus_chg_v2` devices, `power_supply/battery/voltage_max` mirrors instantaneous
+/// single-cell `vbat_max` (~4.4-4.5V even on 2S packs), so it MUST NOT be used to infer 1S.
+pub fn probe_cell_series_from_ps(ps_batt_dir: &Path) -> Option<(u8, i64)> {
+    if let Some(s) = read_trimmed(&ps_batt_dir.join("voltage_max_design")) {
+        if let Some(raw) = parse_i64_strict(&s) {
+            if let Some(mv) = normalize_mv(raw) {
+                if mv >= 6000 {
+                    return Some((2, mv));
+                } else if (3500..=5500).contains(&mv) {
+                    return Some((1, mv));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Read factory single-cell CV voltage (mV) from battery_log `fv_mv` or `constant_charge_voltage_max`.
+/// Intentionally skips `voltage_max` because Oplus uses it for live single-cell `vbat_max`.
+pub fn probe_factory_fv_mv(env: &SysEnv) -> Option<i64> {
+    if let Some(blog) = read_battery_log(env) {
+        if (4200..=4700).contains(&blog.fv_mv) {
+            return Some(blog.fv_mv);
+        }
+    }
+    for name in &["constant_charge_voltage_max", "voltage_max_design"] {
+        if let Some(s) = read_trimmed(&env.ps_batt_dir.join(name)) {
+            if let Some(raw) = parse_i64_strict(&s) {
+                if let Some(mv) = normalize_mv(raw) {
+                    let cell_mv = if mv >= 6000 { mv / 2 } else { mv };
+                    if (4200..=4700).contains(&cell_mv) {
+                        return Some(cell_mv);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn read_prop(key: &str) -> String {
+    Command::new(find_cmd("getprop"))
+        .arg(key)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default()
+}
+
+/// Detect SoC vendor (cached in logs/.soc_vendor so hot WebUI polls do 0 forks).
+pub fn detect_soc_vendor(env: &SysEnv, profile: Option<&DeviceProfile>) -> SocVendor {
+    if let Ok(v) = std::env::var("CVCHG_SOC_VENDOR") {
+        let parsed = SocVendor::from_str_loose(&v);
+        if parsed != SocVendor::Unknown {
+            return parsed;
+        }
+    }
+    if let Some(p) = profile {
+        return p.soc_vendor;
+    }
+    let cache_file = env.soc_vendor_cache_file();
+    if let Some(cached) = read_trimmed(&cache_file) {
+        let parsed = SocVendor::from_str_loose(&cached);
+        if parsed != SocVendor::Unknown {
+            return parsed;
+        }
+    }
+    for prop in &[
+        "ro.board.platform",
+        "ro.hardware",
+        "ro.soc.manufacturer",
+        "ro.soc.model",
+    ] {
+        let val = read_prop(prop);
+        let parsed = SocVendor::from_str_loose(&val);
+        if parsed != SocVendor::Unknown {
+            let _ = write_atomic(&cache_file, &format!("{}\n", parsed.as_str()), 0o644, false);
+            return parsed;
+        }
+    }
+    if let Some(fam) = read_trimmed(Path::new("/sys/devices/soc0/family")) {
+        let parsed = SocVendor::from_str_loose(&fam);
+        if parsed != SocVendor::Unknown {
+            let _ = write_atomic(&cache_file, &format!("{}\n", parsed.as_str()), 0o644, false);
+            return parsed;
+        }
+    }
+    SocVendor::Unknown
+}
+
+/// Parse a canonical GKI KMI key from `/proc/sys/kernel/osrelease` (`uname -r`).
+///
+/// Examples:
+/// - `6.6.118-android15-8-gb1422e39c313-abogki552867473-4k` -> `Some("6.6-android15-8-4k")`
+/// - `6.12.69-android16-6-o-gd49c9d7602d2-4k`               -> `Some("6.12-android16-6-4k")`
+/// - `6.12.38-android16-5-g...-4k`                          -> `Some("6.12-android16-5-4k")`
+/// - `6.1.141-android14-11-o-g...`                          -> `Some("6.1-android14-11-4k")`
+/// - `6.18.21-android17-5-gf957accaf563-ab15926176-4k`      -> `Some("6.18-android17-5-4k")`
+/// - `6.12.69-android16-6-g...-16k`                         -> `Some("6.12-android16-6-16k")`
+pub fn parse_kmi_key(osrelease: &str) -> Option<String> {
+    let rel = osrelease.trim();
+    if rel.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = rel.split('-').collect();
+    if parts.is_empty() {
+        return None;
+    }
+    let ver_parts: Vec<&str> = parts[0].split('.').collect();
+    if ver_parts.len() < 2 {
+        return None;
+    }
+    let major: u32 = ver_parts[0].parse().ok()?;
+    let minor: u32 = ver_parts[1].parse().ok()?;
+
+    let page_suffix = if rel.ends_with("-16k") || rel.contains("-16k-") {
+        "16k"
+    } else {
+        "4k"
+    };
+
+    // Find android<N>-<KMI_GEN> tokens
+    for i in 1..parts.len() {
+        let tok = parts[i];
+        if let Some(rest) = tok.strip_prefix("android") {
+            if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                if let Some(gen_tok) = parts.get(i + 1) {
+                    if !gen_tok.is_empty() && gen_tok.bytes().all(|b| b.is_ascii_digit()) {
+                        return Some(format!(
+                            "{}.{}-{}-{}-{}",
+                            major, minor, tok, gen_tok, page_suffix
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Extract major.minor (e.g. (6, 6) or (6, 12)) from a kernel release string or vermagic string.
+pub fn parse_kernel_major_minor(s: &str) -> Option<(u32, u32)> {
+    let first = s.trim().split([' ', '-']).next()?;
+    let mut it = first.split('.');
+    let maj: u32 = it.next()?.parse().ok()?;
+    let min: u32 = it.next()?.parse().ok()?;
+    Some((maj, min))
+}
+
+/// Read the `vermagic=...` entry from a `.ko` file's `.modinfo` section (pure Rust ELF64, zero unsafe).
+pub fn read_ko_vermagic(ko_path: &Path) -> Option<String> {
+    let data = fs::read(ko_path).ok()?;
+    let sec = find_elf64_section(&data, ".modinfo")?;
+    for entry in sec.split(|&b| b == 0) {
+        if let Some(rest) = entry.strip_prefix(b"vermagic=") {
+            return Some(String::from_utf8_lossy(rest).into_owned());
+        }
+    }
+    None
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KoSelection {
+    MatchedKmi {
+        path: PathBuf,
+        kmi: String,
+    },
+    LegacyFallback {
+        path: PathBuf,
+    },
+    MajorMismatch {
+        path: PathBuf,
+        ko_ver: String,
+        kernel_ver: String,
+    },
+    NoneAvailable {
+        kmi: Option<String>,
+    },
+}
+
+/// Select the safest `.ko` to load for `osrelease`:
+/// 1. Prefer `bin/ko/<kmi>.ko` when the kernel's GKI KMI matches exactly;
+/// 2. Fall back to legacy `bin/cvchg.ko` ONLY if its major.minor matches the running kernel
+///    (prevents cross-major insmod such as 6.6 `.ko` on a 6.12 phone).
+pub fn select_ko_for_kernel(mod_dir: &Path, osrelease: &str) -> KoSelection {
+    let kmi = parse_kmi_key(osrelease);
+    if let Some(ref k) = kmi {
+        let cand = mod_dir.join("bin/ko").join(format!("{}.ko", k));
+        if cand.is_file() {
+            return KoSelection::MatchedKmi {
+                path: cand,
+                kmi: k.clone(),
+            };
+        }
+    }
+
+    let legacy = mod_dir.join("bin/cvchg.ko");
+    if legacy.is_file() {
+        if let (Some(ko_vm), Some(kern_mm)) = (
+            read_ko_vermagic(&legacy),
+            parse_kernel_major_minor(osrelease),
+        ) {
+            if let Some(ko_mm) = parse_kernel_major_minor(&ko_vm) {
+                if ko_mm != kern_mm {
+                    return KoSelection::MajorMismatch {
+                        path: legacy,
+                        ko_ver: format!("{}.{}", ko_mm.0, ko_mm.1),
+                        kernel_ver: format!("{}.{}", kern_mm.0, kern_mm.1),
+                    };
+                }
+            }
+        }
+        return KoSelection::LegacyFallback { path: legacy };
+    }
+
+    KoSelection::NoneAvailable { kmi }
+}
+
+/// Resolve active device characteristics, respecting optional `cell_series_override` (1 or 2; 0 = auto).
+pub fn resolve_device(env: &SysEnv, cell_series_override: u8) -> ResolvedDevice {
+    let model = get_device_model(env);
+    let profile = lookup_profile(&model);
+    let soc_vendor = detect_soc_vendor(env, profile);
+    let osrel = read_trimmed(&env.osrelease_file).unwrap_or_default();
+    let kmi_key = parse_kmi_key(&osrel).unwrap_or_else(|| "unknown".to_string());
+    let factory_fv_mv = probe_factory_fv_mv(env);
+
+    let (cell_series, cell_series_source) = if cell_series_override == 1 || cell_series_override == 2
+    {
+        (cell_series_override, "conf")
+    } else if let Some(p) = profile {
+        (p.cell_series, "profile")
+    } else if let Some(s) = cached_dt_cell_series(env) {
+        (s, "dt")
+    } else if let Some((s, _)) = probe_cell_series_from_ps(&env.ps_batt_dir) {
+        (s, "sysfs")
+    } else {
+        (2, "default")
+    };
+
+    let profile_label = match profile {
+        Some(p) if p.calibrated => format!("{} (calibrated)", p.model),
+        Some(p) => format!("{} (conservative)", p.model),
+        None => "auto".to_string(),
+    };
+
+    let pps_no_ladder_clamp_mv = if let Some(p) = profile {
+        p.pps_no_ladder_clamp_mv
+    } else if let Some(fv) = factory_fv_mv {
+        (fv - 20).clamp(4350, 4480)
+    } else {
+        4480
+    };
+
+    let (current_scale_num, current_scale_den) = match profile {
+        Some(p) if p.current_scale_num > 0 && p.current_scale_den > 0 => {
+            (p.current_scale_num, p.current_scale_den)
+        }
+        _ => (1, 1),
+    };
+
+    ResolvedDevice {
+        model,
+        soc_vendor,
+        cell_series,
+        cell_series_source,
+        kmi_key,
+        profile_label,
+        profile,
+        factory_fv_mv,
+        pps_no_ladder_clamp_mv,
+        current_scale_num,
+        current_scale_den,
+    }
+}
+
+/// Fail-closed platform check: verify core Oplus votables exist before daemon takes over.
+pub fn check_platform_support(env: &SysEnv) -> Result<(), String> {
+    if !env.vot_dir.is_dir() {
+        return Err(format!(
+            "oplus votable dir missing: {}",
+            env.vot_dir.display()
+        ));
+    }
+    let has_proto =
+        env.vot_dir.join("UFCS_CURR").is_dir() || env.vot_dir.join("PPS_CURR").is_dir();
+    let has_fv = env.vot_dir.join("FV_MAX").is_dir();
+    let has_cool = env.vot_dir.join("COOL_DOWN").is_dir();
+    if !has_proto || !has_fv || !has_cool {
+        return Err(format!(
+            "incomplete oplus votables under {} (proto={} fv={} cool={})",
+            env.vot_dir.display(),
+            has_proto,
+            has_fv,
+            has_cool
+        ));
+    }
+    Ok(())
+}
+
+// ============================================================================
+// Pure-Rust ELF64 Inspector (zero unsafe, zero external crates) for `cvchg recon`
+// ============================================================================
+
+fn read_u16_le(data: &[u8], off: usize) -> Option<u16> {
+    let b: [u8; 2] = data.get(off..off + 2)?.try_into().ok()?;
+    Some(u16::from_le_bytes(b))
+}
+
+fn read_u32_le(data: &[u8], off: usize) -> Option<u32> {
+    let b: [u8; 4] = data.get(off..off + 4)?.try_into().ok()?;
+    Some(u32::from_le_bytes(b))
+}
+
+fn read_u64_le(data: &[u8], off: usize) -> Option<u64> {
+    let b: [u8; 8] = data.get(off..off + 8)?.try_into().ok()?;
+    Some(u64::from_le_bytes(b))
+}
+
+fn cstr_at(blob: &[u8], off: usize) -> Option<&str> {
+    let slice = blob.get(off..)?;
+    let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+    std::str::from_utf8(&slice[..end]).ok()
+}
+
+/// Locate a named ELF64 little-endian section slice.
+pub fn find_elf64_section<'a>(data: &'a [u8], target: &str) -> Option<&'a [u8]> {
+    if data.len() < 64 || &data[0..4] != b"\x7fELF" || data[4] != 2 || data[5] != 1 {
+        return None;
+    }
+    let e_shoff = read_u64_le(data, 0x28)? as usize;
+    let e_shentsize = read_u16_le(data, 0x3A)? as usize;
+    let e_shnum = read_u16_le(data, 0x3C)? as usize;
+    let e_shstrndx = read_u16_le(data, 0x3E)? as usize;
+    if e_shentsize < 64 || e_shnum == 0 || e_shstrndx >= e_shnum {
+        return None;
+    }
+
+    let shstr_hdr = e_shoff.checked_add(e_shstrndx.checked_mul(e_shentsize)?)?;
+    let shstr_off = read_u64_le(data, shstr_hdr + 0x18)? as usize;
+    let shstr_sz = read_u64_le(data, shstr_hdr + 0x20)? as usize;
+    let shstr = data.get(shstr_off..shstr_off.checked_add(shstr_sz)?)?;
+
+    for i in 0..e_shnum {
+        let hdr = e_shoff.checked_add(i.checked_mul(e_shentsize)?)?;
+        let sh_name = read_u32_le(data, hdr)? as usize;
+        if cstr_at(shstr, sh_name) == Some(target) {
+            let off = read_u64_le(data, hdr + 0x18)? as usize;
+            let sz = read_u64_le(data, hdr + 0x20)? as usize;
+            return data.get(off..off.checked_add(sz)?);
+        }
+    }
+    None
+}
+
+/// Parse classic `__versions` (64-byte records: u64 crc + 56-byte NUL-terminated name)
+/// and Linux 6.12+ `__version_ext_crcs` + `__version_ext_names` from an ELF64 `.ko`.
+pub fn parse_ko_modversions(data: &[u8]) -> Vec<(String, u32)> {
+    let mut out = Vec::new();
+    if let Some(sec) = find_elf64_section(data, "__versions") {
+        let mut off = 0usize;
+        while off + 64 <= sec.len() {
+            if let Some(crc64) = read_u64_le(sec, off) {
+                let name_bytes = &sec[off + 8..off + 64];
+                let end = name_bytes
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(name_bytes.len());
+                if let Ok(name) = std::str::from_utf8(&name_bytes[..end]) {
+                    if !name.is_empty() && crc64 != 0 {
+                        out.push((name.to_string(), (crc64 & 0xffff_ffff) as u32));
+                    }
+                }
+            }
+            off += 64;
+        }
+    }
+    // Extended modversions (CONFIG_EXTENDED_MODVERSIONS on Linux 6.12+)
+    if let (Some(crcs), Some(names)) = (
+        find_elf64_section(data, "__version_ext_crcs"),
+        find_elf64_section(data, "__version_ext_names"),
+    ) {
+        let mut idx = 0usize;
+        for name_bytes in names.split(|&b| b == 0) {
+            if name_bytes.is_empty() {
+                continue;
+            }
+            if let Some(crc) = read_u32_le(crcs, idx * 4) {
+                if let Ok(name) = std::str::from_utf8(name_bytes) {
+                    if crc != 0 {
+                        out.push((name.to_string(), crc));
+                    }
+                }
+            }
+            idx += 1;
+        }
+    }
+    out
+}
+
+/// Required GKI symbols imported by `src/cvchg.c`.
+pub const REQUIRED_GKI_SYMS: &[&str] = &[
+    "module_layout",
+    "_printk",
+    "memset",
+    "memcpy",
+    "register_kprobe",
+    "unregister_kprobe",
+    "__stack_chk_fail",
+    "alt_cb_patch_nops",
+    "kstrtoint",
+    "param_ops_bool",
+    "param_ops_int",
+];
+
+/// Kprobe target symbols in `oplus_chg_v2.ko`.
+pub const OPLUS_CHG_V2_SYMS: &[&str] = &[
+    "vote",
+    "puc_strategy_get_data",
+    "puc2_strategy_register",
+    "oplus_ufcs_monitor_work",
+    "oplus_pps_monitor_work",
+    "oplus_ufcs_gauge_update_work",
+    "oplus_pps_charge_allow_check",
+    "oplus_chg_adsp_ufcs_pdo_set",
+];
+
+fn scan_vendor_gki_crcs(dirs: &[&Path]) -> (BTreeMap<String, u32>, usize, Option<String>) {
+    let mut found: BTreeMap<String, u32> = BTreeMap::new();
+    let mut scanned = 0usize;
+    let mut sample_vermagic: Option<String> = None;
+
+    for dir in dirs {
+        let entries = match fs::read_dir(dir) {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            if found.len() >= REQUIRED_GKI_SYMS.len() || scanned >= 200 {
+                break;
+            }
+            let p = entry.path();
+            if p.extension().and_then(|s| s.to_str()) != Some("ko") {
+                continue;
+            }
+            // Cap single-file read at 32 MiB to keep recon fast and memory-safe
+            let meta = match fs::metadata(&p) {
+                Ok(m) if m.is_file() && m.len() <= 32 * 1024 * 1024 => m,
+                _ => continue,
+            };
+            let _ = meta;
+            let data = match fs::read(&p) {
+                Ok(d) => d,
+                Err(_) => continue,
+            };
+            scanned += 1;
+            if sample_vermagic.is_none() {
+                if let Some(sec) = find_elf64_section(&data, ".modinfo") {
+                    for ent in sec.split(|&b| b == 0) {
+                        if let Some(rest) = ent.strip_prefix(b"vermagic=") {
+                            sample_vermagic = Some(String::from_utf8_lossy(rest).into_owned());
+                            break;
+                        }
+                    }
+                }
+            }
+            for (sym, crc) in parse_ko_modversions(&data) {
+                if REQUIRED_GKI_SYMS.contains(&sym.as_str()) {
+                    found.entry(sym).or_insert(crc);
+                }
+            }
+        }
+    }
+
+    (found, scanned, sample_vermagic)
+}
+
+struct OplusChgV2Inspect {
+    path: PathBuf,
+    size: u64,
+    syms: Vec<(&'static str, bool)>,
+}
+
+/// Check whether each target symbol name is defined (`st_shndx != 0`) in an ELF64 `.symtab`.
+/// Uses `.symtab` + `.strtab` offsets rather than raw NUL-delimited scans so LLD tail-merged
+/// strings (e.g. `oplus_ufcs_set_fcs_icl_vote\0` serving `vote`) are resolved accurately.
+pub fn find_elf64_defined_symbols(data: &[u8], targets: &[&'static str]) -> Vec<(&'static str, bool)> {
+    let mut found = vec![false; targets.len()];
+    if let (Some(symtab), Some(strtab)) = (
+        find_elf64_section(data, ".symtab"),
+        find_elf64_section(data, ".strtab"),
+    ) {
+        let mut off = 0usize;
+        while off + 24 <= symtab.len() {
+            let st_name = read_u32_le(symtab, off).unwrap_or(0) as usize;
+            let st_shndx = read_u16_le(symtab, off + 6).unwrap_or(0);
+            if st_shndx != 0 && st_name != 0 {
+                if let Some(name) = cstr_at(strtab, st_name) {
+                    for (idx, &t) in targets.iter().enumerate() {
+                        if !found[idx] && name == t {
+                            found[idx] = true;
+                        }
+                    }
+                }
+            }
+            off += 24;
+        }
+    }
+    targets.iter().copied().zip(found).collect()
+}
+
+fn inspect_oplus_chg_v2(dirs: &[&Path]) -> Option<OplusChgV2Inspect> {
+    for dir in dirs {
+        let cand = dir.join("oplus_chg_v2.ko");
+        if !cand.is_file() {
+            continue;
+        }
+        let sz = fs::metadata(&cand).map(|m| m.len()).unwrap_or(0);
+        let mut buf = Vec::new();
+        if let Ok(mut f) = File::open(&cand) {
+            if sz <= 32 * 1024 * 1024 && f.read_to_end(&mut buf).is_ok() {
+                let results = find_elf64_defined_symbols(&buf, OPLUS_CHG_V2_SYMS);
+                return Some(OplusChgV2Inspect {
+                    path: cand,
+                    size: sz,
+                    syms: results,
+                });
+            }
+        }
+    }
+    None
+}
+
+/// Run read-only hardware & kernel reconnaissance (`cvchg recon`), returning a sanitized report.
+pub fn run_recon(env: &SysEnv) -> String {
+    let dev = resolve_device(env, 0);
+    let osrel = read_trimmed(&env.osrelease_file).unwrap_or_else(|| "unknown".into());
+    let brand = read_prop("ro.product.brand");
+    let device_code = read_prop("ro.product.device");
+    let platform = read_prop("ro.board.platform");
+    let hardware = read_prop("ro.hardware");
+    let android_rel = read_prop("ro.build.version.release");
+    let display_id = read_prop("ro.build.display.id");
+
+    let mut out = String::with_capacity(4096);
+    out.push_str("# cvchg recon (read-only, sanitized — safe to attach to GitHub issue)\n\n");
+
+    out.push_str("[IDENTITY]\n");
+    out.push_str(&format!("model={}\n", dev.model));
+    out.push_str(&format!("device={}\n", device_code));
+    out.push_str(&format!("brand={}\n", brand));
+    out.push_str(&format!("platform={}\n", platform));
+    out.push_str(&format!("hardware={}\n", hardware));
+    out.push_str(&format!("soc_vendor={}\n", dev.soc_vendor.as_str()));
+    out.push_str(&format!("android_release={}\n", android_rel));
+    out.push_str(&format!("display_id={}\n", display_id));
+    out.push_str(&format!("osrelease={}\n", osrel));
+    out.push_str(&format!("kmi_key={}\n", dev.kmi_key));
+    out.push_str(&format!("profile_match={}\n", dev.profile_label));
+    out.push_str(&format!(
+        "platform_support={}\n\n",
+        match check_platform_support(env) {
+            Ok(()) => "ok".to_string(),
+            Err(e) => format!("unsupported ({})", e),
+        }
+    ));
+
+    out.push_str("[TOPOLOGY_AND_FV]\n");
+    out.push_str(&format!(
+        "cell_series={} (source={})\n",
+        dev.cell_series, dev.cell_series_source
+    ));
+    match probe_cell_series_from_dt(env) {
+        Some((n, p)) => out.push_str(&format!("dt_oplus_batt_num={} ({})\n", n, p.display())),
+        None => out.push_str("dt_oplus_batt_num=NA\n"),
+    }
+    for f in &[
+        "voltage_max_design",
+        "voltage_max",
+        "constant_charge_voltage_max",
+        "charge_full_design",
+        "voltage_now",
+        "current_now",
+    ] {
+        let val = read_trimmed(&env.ps_batt_dir.join(f)).unwrap_or_else(|| "NA".into());
+        out.push_str(&format!("ps_battery_{}={}\n", f, val));
+    }
+    if let Some(b) = read_battery_log(env) {
+        out.push_str(&format!(
+            "blog_fv_mv={} blog_vbat_mv={} blog_ibat_ma={} blog_temp={} blog_soc={} blog_type={}\n",
+            b.fv_mv, b.vbat_mv, b.ibat_ma, b.batt_temp, b.ui_soc, b.charge_type
+        ));
+    } else {
+        out.push_str("blog=unavailable\n");
+    }
+    out.push_str(&format!(
+        "detected_factory_fv_mv={}\n",
+        dev.factory_fv_mv
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "NA".into())
+    ));
+    out.push_str(&format!(
+        "pps_no_ladder_clamp_mv={}\n\n",
+        dev.pps_no_ladder_clamp_mv
+    ));
+
+    out.push_str("[PATHS]\n");
+    out.push_str(&format!("vot_dir={}\n", env.vot_dir.display()));
+    out.push_str(&format!("batt_dir={}\n", env.batt_dir.display()));
+    out.push_str(&format!("adp_file={} (exists={})\n", env.adp_file.display(), env.adp_file.is_file()));
+    out.push_str(&format!("cpa_file={} (exists={})\n", env.cpa_file.display(), env.cpa_file.is_file()));
+    out.push_str(&format!("plc_file={} (exists={})\n", env.plc_file.display(), env.plc_file.is_file()));
+    out.push_str(&format!(
+        "usb_online_file={} (exists={})\n",
+        env.usb_online_file.display(),
+        env.usb_online_file.is_file()
+    ));
+    out.push_str(&format!(
+        "shell_back_tz={}\n",
+        find_shell_back_tz(env)
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "NA".into())
+    ));
+    if let Some(head) = read_trimmed(&env.head_file) {
+        out.push_str(&format!("battery_log_head={}\n", head));
+    }
+    out.push('\n');
+
+    out.push_str("[VOTABLES]\n");
+    for &v in VOT_NODES
+        .iter()
+        .chain(["PLC_FORCE_BUCK", "WIRED_CHARGING_DISABLE"].iter())
+    {
+        let dir = env.vot_dir.join(v);
+        if dir.is_dir() {
+            let eff = read_full(&dir.join("status"))
+                .and_then(|s| {
+                    s.lines()
+                        .find_map(|l| l.split("effective=").nth(1).map(|x| x.trim().to_string()))
+                })
+                .unwrap_or_else(|| "NA".into());
+            out.push_str(&format!("{}=ok effective={}\n", v, eff));
+        } else {
+            out.push_str(&format!("{}=missing\n", v));
+        }
+    }
+    if let Some(st) = read_full(&env.vot_dir.join("UFCS_CURR/status")) {
+        for line in st.lines() {
+            if line.contains("ADAPTER_IMAX_VOTER") {
+                out.push_str(&format!("ufcs_adapter_imax_line={}\n", line.trim()));
+            }
+        }
+    }
+    out.push('\n');
+
+    out.push_str("[KERNEL_HOOKS]\n");
+    out.push_str(&format!("cvchg_loaded={}\n", u8::from(cvchg_loaded(env))));
+    out.push_str(&format!(
+        "selected_ko={:?}\n",
+        select_ko_for_kernel(&env.mod_dir, &osrel)
+    ));
+    for p in &["puc_stat", "full_stat", "warm_stat", "pdo_stat"] {
+        let v = read_trimmed(&env.cvchg_param_dir.join(p)).unwrap_or_else(|| "NA".into());
+        out.push_str(&format!("{}={}\n", p, v));
+    }
+    out.push('\n');
+
+    let ko_dirs = [
+        Path::new("/vendor_dlkm/lib/modules"),
+        Path::new("/vendor/lib/modules"),
+    ];
+    let (crcs, scanned, sample_vm) = scan_vendor_gki_crcs(&ko_dirs);
+    out.push_str("[GKI_SYMBOL_CRCS]\n");
+    out.push_str(&format!(
+        "vendor_kos_scanned={} matched={}/{}\n",
+        scanned,
+        crcs.len(),
+        REQUIRED_GKI_SYMS.len()
+    ));
+    if let Some(vm) = sample_vm {
+        out.push_str(&format!("sample_vendor_vermagic={}\n", vm));
+    }
+    for &sym in REQUIRED_GKI_SYMS {
+        if let Some(&crc) = crcs.get(sym) {
+            out.push_str(&format!("{:#010x}\t{}\tvmlinux\tEXPORT_SYMBOL\n", crc, sym));
+        } else {
+            out.push_str(&format!("MISSING\t{}\n", sym));
+        }
+    }
+    out.push('\n');
+
+    out.push_str("[OPLUS_CHG_V2_SYMBOLS]\n");
+    if let Some(info) = inspect_oplus_chg_v2(&ko_dirs) {
+        out.push_str(&format!(
+            "path={} size={}\n",
+            info.path.display(),
+            info.size
+        ));
+        for (sym, ok) in info.syms {
+            out.push_str(&format!("{}={}\n", sym, if ok { "Y" } else { "N" }));
+        }
+    } else {
+        out.push_str("oplus_chg_v2.ko=not_found\n");
+    }
+
+    out
+}

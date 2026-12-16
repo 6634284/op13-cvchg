@@ -4,6 +4,7 @@
 
 mod config;
 mod control;
+mod device;
 mod netlink;
 mod power;
 mod service;
@@ -13,6 +14,7 @@ mod webui;
 use std::process::ExitCode;
 
 use crate::control::run_controller;
+use crate::device::run_recon;
 use crate::netlink::wait_for_charger;
 use crate::service::{run_post_fs_data, run_service, run_service_daemon, run_uninstall};
 use crate::sys::{SysEnv, MODULE_VERSION};
@@ -20,14 +22,15 @@ use crate::webui::dispatch_webui;
 
 fn usage_text() -> String {
     format!(
-        "cvchg {} — OnePlus 13 (PJZ110) multi-protocol constant-voltage charging controller\n\
+        "cvchg {} — Oplus-family multi-device constant-voltage charging controller\n\
          Usage:\n  \
            cvchg run              Run constant-voltage & thermal controller\n  \
            cvchg wait [0|1]       Zero-polling netlink USB plug listener (default 1)\n  \
-           cvchg service          Boot daemon (insmod + wait + run + failsafe guard)\n  \
+           cvchg service          Boot daemon (multi-KMI insmod + wait + run + failsafe guard)\n  \
            cvchg service-daemon   Spawn detached background service daemon (reparented)\n  \
            cvchg post-fs-data     Early boot stale state cleanup\n  \
            cvchg uninstall        Stop service, restore nodes/hooks, rmmod\n  \
+           cvchg recon            Read-only hardware, topology, FV & GKI CRC reconnaissance\n  \
            cvchg webui <cmd> ...  WebUI backend CLI (status/nodes/diag/set_conf/...)\n  \
            cvchg --version        Print version\n  \
            cvchg --help           Show this help\n",
@@ -50,13 +53,17 @@ fn main() -> ExitCode {
         "service-daemon" => run_service_daemon(env),
         "post-fs-data" => run_post_fs_data(env),
         "uninstall" => run_uninstall(env),
+        "recon" => {
+            print!("{}", run_recon(&env));
+            0
+        }
         "webui" => {
             let (code, output) = dispatch_webui(&env, &args[2..]);
             print!("{}", output);
             code
         }
         "--version" | "-V" | "version" => {
-            println!("cvchg {} (Rust / OnePlus 13 PJZ110)", MODULE_VERSION);
+            println!("cvchg {} (Rust / Oplus multi-device)", MODULE_VERSION);
             0
         }
         "--help" | "-h" | "help" => {
@@ -74,14 +81,21 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use crate::config::{conf_update_keys, conf_write_default, Config};
+    use crate::config::{
+        conf_update_keys, conf_write_default, render_default_conf_for_device, Config,
+    };
     use crate::control::{
         compute_eff_thresholds, compute_eff_thresholds_with_ladder, compute_pps_envelope,
         file_meta_sig, GaugeTracker, PidState, ThermalState, PPS_SAFE_CLAMP_NO_LADDER_MV,
     };
+    use crate::device::{
+        check_platform_support, find_elf64_defined_symbols, lookup_profile, parse_kmi_key,
+        parse_ko_modversions, probe_cell_series_from_dt, probe_cell_series_from_ps,
+        resolve_device, run_recon, select_ko_for_kernel, KoSelection, SocVendor,
+    };
     use crate::netlink::uevent_is_power_supply;
     use crate::power::{cap_for_proto_with_imax, cap_from_power};
-    use crate::service::{ko_guard_signature, should_skip_insmod};
+    use crate::service::{cgroup_needs_detach, ko_guard_signature, should_skip_insmod};
     use crate::sys::{
         classify_module_argv, clear_all_forces, find_shell_back_tz, has_other_service_in_tree,
         is_valid_cell_vbat_mv, normalize_dir, parse_tz_offset_hhmm, plc_bypass_status,
@@ -108,12 +122,24 @@ mod tests {
         let param_dir = base.join("params");
         let thermal_dir = base.join("thermal");
         let export_dir = base.join("export");
+        let ps_batt_dir = base.join("ps_batt");
+        let dt_root = base.join("dt");
+        let osrelease_file = base.join("osrelease");
         fs::create_dir_all(&log_dir).unwrap();
         fs::create_dir_all(&batt_dir).unwrap();
         fs::create_dir_all(&common_dir).unwrap();
         fs::create_dir_all(&param_dir).unwrap();
         fs::create_dir_all(thermal_dir.join("thermal_zone42")).unwrap();
         fs::create_dir_all(&export_dir).unwrap();
+        fs::create_dir_all(&ps_batt_dir).unwrap();
+        fs::create_dir_all(&dt_root).unwrap();
+        fs::write(ps_batt_dir.join("voltage_max_design"), "9000000\n").unwrap();
+        fs::write(
+            &osrelease_file,
+            "6.6.118-android15-8-gb1422e39c313-abogki552867473-4k\n",
+        )
+        .unwrap();
+        fs::write(log_dir.join(".device_model"), "PJZ110\n").unwrap();
 
         for &v in VOT_NODES
             .iter()
@@ -159,7 +185,7 @@ mod tests {
         fs::write(param_dir.join("pdo_stat"), "1 456 24 0 10880 1 0 0 0\n").unwrap();
         fs::write(
             mod_dir.join("module.prop"),
-            "id=cvchg\nversion=v2.0.0\nversionCode=100\n",
+            "id=cvchg\nversion=v2.1.0\nversionCode=110\n",
         )
         .unwrap();
 
@@ -180,6 +206,9 @@ mod tests {
             thermal_root: thermal_dir,
             proc_modules: base.join("modules"),
             export_dir,
+            ps_batt_dir,
+            dt_root,
+            osrelease_file,
             dry_run: false,
         };
         assert!(conf_write_default(&env, false));
@@ -682,5 +711,197 @@ mod tests {
         // UFCS stays untouched at 4560mV
         let ufcs_without_ko = compute_eff_thresholds_with_ladder(&cfg, 15, false);
         assert_eq!(ufcs_without_ko.setpoint, 4560);
+    }
+
+    #[test]
+    fn test_kmi_key_parsing_all_gki_generations() {
+        assert_eq!(
+            parse_kmi_key("6.6.118-android15-8-gb1422e39c313-abogki552867473-4k").as_deref(),
+            Some("6.6-android15-8-4k")
+        );
+        assert_eq!(
+            parse_kmi_key("6.12.69-android16-6-o-gd49c9d7602d2-4k").as_deref(),
+            Some("6.12-android16-6-4k")
+        );
+        assert_eq!(
+            parse_kmi_key("6.12.38-android16-5-ga8f88ad96df3-ab13929693-4k").as_deref(),
+            Some("6.12-android16-5-4k")
+        );
+        assert_eq!(
+            parse_kmi_key("6.1.141-android14-11-o-g46428f7c0bc7").as_deref(),
+            Some("6.1-android14-11-4k")
+        );
+        assert_eq!(
+            parse_kmi_key("6.18.21-android17-5-gf957accaf563-ab15926176-4k").as_deref(),
+            Some("6.18-android17-5-4k")
+        );
+        assert_eq!(
+            parse_kmi_key("6.12.69-android16-6-g12345-16k").as_deref(),
+            Some("6.12-android16-6-16k")
+        );
+        assert_eq!(parse_kmi_key("6.6.118-custom-kernel"), None);
+    }
+
+    #[test]
+    fn test_multi_kmi_ko_routing_and_cross_major_guard() {
+        let (base, env) = make_temp_env("ko_routing");
+        let ko_dir = env.mod_dir.join("bin/ko");
+        fs::create_dir_all(&ko_dir).unwrap();
+
+        let k66 = ko_dir.join("6.6-android15-8-4k.ko");
+        let k612 = ko_dir.join("6.12-android16-6-4k.ko");
+        fs::write(&k66, b"dummy66").unwrap();
+        fs::write(&k612, b"dummy612").unwrap();
+
+        assert_eq!(
+            select_ko_for_kernel(&env.mod_dir, "6.6.118-android15-8-gabc-4k"),
+            KoSelection::MatchedKmi {
+                path: k66,
+                kmi: "6.6-android15-8-4k".into()
+            }
+        );
+        assert_eq!(
+            select_ko_for_kernel(&env.mod_dir, "6.12.69-android16-6-gdef-4k"),
+            KoSelection::MatchedKmi {
+                path: k612,
+                kmi: "6.12-android16-6-4k".into()
+            }
+        );
+        assert_eq!(
+            select_ko_for_kernel(&env.mod_dir, "6.12.38-android16-5-gxyz-4k"),
+            KoSelection::NoneAvailable {
+                kmi: Some("6.12-android16-5-4k".into())
+            }
+        );
+
+        // If real built 6.6 cvchg.ko is present in repo, verify cross-major rejection on 6.12
+        let repo_ko = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("产物/cvchg/bin/cvchg.ko");
+        if repo_ko.is_file() {
+            fs::copy(&repo_ko, env.mod_dir.join("bin/cvchg.ko")).unwrap();
+            let sel = select_ko_for_kernel(&env.mod_dir, "6.12.69-android16-5-gdef-4k");
+            assert!(
+                matches!(
+                    sel,
+                    KoSelection::MajorMismatch {
+                        ref ko_ver,
+                        ref kernel_ver,
+                        ..
+                    } if ko_ver == "6.6" && kernel_ver == "6.12"
+                ),
+                "expected MajorMismatch, got {:?}",
+                sel
+            );
+            let crcs = parse_ko_modversions(&fs::read(&repo_ko).unwrap());
+            assert!(
+                crcs.iter().any(|(n, c)| n == "module_layout" && *c != 0),
+                "expected module_layout CRC from real cvchg.ko"
+            );
+            assert!(
+                crcs.iter().any(|(n, c)| n == "register_kprobe" && *c != 0),
+                "expected register_kprobe CRC from real cvchg.ko"
+            );
+            let syms = find_elf64_defined_symbols(
+                &fs::read(&repo_ko).unwrap(),
+                &["init_module", "cleanup_module", "nonexistent_symbol_xyz"],
+            );
+            assert_eq!(
+                syms,
+                vec![
+                    ("init_module", true),
+                    ("cleanup_module", true),
+                    ("nonexistent_symbol_xyz", false),
+                ]
+            );
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_device_topology_fv_calibration_and_platform_gate() {
+        let (base, env) = make_temp_env("device_topo");
+
+        // 1. Calibrated 2S OnePlus 13
+        assert_eq!(lookup_profile("PJZ110").unwrap().cell_series, 2);
+        let d_op13 = resolve_device(&env, 0);
+        assert_eq!(d_op13.cell_series, 2);
+        assert_eq!(d_op13.soc_vendor, SocVendor::Qcom);
+        assert_eq!(d_op13.kmi_key, "6.6-android15-8-4k");
+        assert!(check_platform_support(&env).is_ok());
+
+        // 2. Unknown 2S Oplus device whose power_supply/battery/voltage_max is live single-cell 4466mV,
+        //    but Device Tree `oplus,batt_num` is big-endian 2 -> MUST resolve as 2S via DT!
+        fs::write(env.device_model_cache_file(), "UNKNOWN2S\n").unwrap();
+        let _ = fs::remove_file(env.ps_batt_dir.join("voltage_max_design"));
+        fs::write(env.ps_batt_dir.join("voltage_max"), "4466000\n").unwrap();
+        let dt_chg = env
+            .dt_root
+            .join("soc/qcom,pmic_glink/qcom,battery_charger");
+        fs::create_dir_all(&dt_chg).unwrap();
+        fs::write(dt_chg.join("oplus,batt_num"), [0u8, 0, 0, 2]).unwrap();
+        assert_eq!(probe_cell_series_from_ps(&env.ps_batt_dir), None);
+        assert_eq!(probe_cell_series_from_dt(&env).map(|(n, _)| n), Some(2));
+        let d_dt2s = resolve_device(&env, 0);
+        assert_eq!(d_dt2s.cell_series, 2);
+        assert_eq!(d_dt2s.cell_series_source, "dt");
+
+        // Verify DTBO-calibrated profiles (e.g. OP12 4470mV / Ace 5 Pro 3000mA PPS / OP15T 1S 4550mV / Pad 4 Pro 1S 4485mV)
+        let p_op12 = lookup_profile("PJD110").unwrap();
+        assert_eq!((p_op12.cell_series, p_op12.setpoint_mv, p_op12.pps_cap_max_ma), (2, 4470, 3000));
+        let p_15t = lookup_profile("PLZ110").unwrap();
+        assert_eq!((p_15t.cell_series, p_15t.setpoint_mv, p_15t.pps_no_ladder_clamp_mv), (1, 4550, 4530));
+        let p_pad = lookup_profile("OPD2409").unwrap();
+        assert_eq!((p_pad.cell_series, p_pad.setpoint_mv), (1, 4485));
+        let p_pyb = lookup_profile("PYB110").unwrap();
+        assert_eq!((p_pyb.cell_series, p_pyb.setpoint_mv), (2, 4560));
+
+        // 3. Unknown 1S Si/C device with DT oplus,batt_num=1 and 4480 mV factory FV
+        let _ = fs::remove_file(env.batt_num_cache_file());
+        fs::write(env.device_model_cache_file(), "PLG110\n").unwrap();
+        fs::write(dt_chg.join("oplus,batt_num"), [0u8, 0, 0, 1]).unwrap();
+        fs::write(
+            &env.content_file,
+            ",385,372,4420,4418,-6800,62,64,1,15,0,3400,10800,64,1,4480,6000,3000,1,98,3800,5900\n",
+        )
+        .unwrap();
+        let d_1s = resolve_device(&env, 0);
+        assert_eq!(d_1s.cell_series, 1);
+        assert_eq!(d_1s.cell_series_source, "dt");
+        assert_eq!(d_1s.factory_fv_mv, Some(4480));
+        assert_eq!(d_1s.pps_no_ladder_clamp_mv, 4460);
+
+        let conf_1s = render_default_conf_for_device(&d_1s);
+        assert!(conf_1s.contains("SETPOINT=4480\n"));
+        assert!(conf_1s.contains("FAILSAFE=4495\n"));
+
+        // Explicit conf override forces 2S
+        let d_ov = resolve_device(&env, 2);
+        assert_eq!(d_ov.cell_series, 2);
+        assert_eq!(d_ov.cell_series_source, "conf");
+
+        // 4. Recon output & WebUI 1S status power calculation
+        let (rc, status_out) = dispatch_webui(&env, &["status".into()]);
+        assert_eq!(rc, 0);
+        assert!(status_out.contains("CELL_SERIES=1\n"));
+        // 1S power = 1 * 4420 * 6800 / 1000 = 30056 mW
+        assert!(status_out.contains("PACK_MW=30056\n"));
+
+        let recon_out = run_recon(&env);
+        assert!(recon_out.contains("[IDENTITY]"));
+        assert!(recon_out.contains("cell_series=1 (source=dt)"));
+        assert!(recon_out.contains("dt_oplus_batt_num=1"));
+        assert!(recon_out.contains("[GKI_SYMBOL_CRCS]"));
+
+        // 5. Fail-closed when core votables missing
+        fs::remove_dir_all(env.vot_dir.join("FV_MAX")).unwrap();
+        assert!(check_platform_support(&env).is_err());
+
+        // 6. Android app cgroup detach detection
+        assert!(!cgroup_needs_detach("4:freezer:/\n0::/\n"));
+        assert!(cgroup_needs_detach(
+            "4:freezer:/\n0::/uid_10321/pid_19200\n"
+        ));
+        assert!(cgroup_needs_detach("4:freezer:/apps/uid_10321\n0::/\n"));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

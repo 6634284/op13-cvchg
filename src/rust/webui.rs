@@ -12,10 +12,11 @@ use std::thread;
 use std::time::Duration;
 
 use crate::config::{conf_update_keys, conf_write_default, Config};
+use crate::device::resolve_device;
 use crate::power::cap_for_proto;
 use crate::sys::{
     clear_all_forces, clear_kernel_hooks, cvchg_loaded, find_cmd, find_module_pids,
-    find_module_pids_fast, find_shell_back_tz, format_compact_ts, format_ymd_hms, get_device_model,
+    find_module_pids_fast, find_shell_back_tz, format_compact_ts, format_ymd_hms,
     ht_hold_clear, ht_hold_is_active, kill_module_procs, parse_i64_strict, parse_kernel_bool,
     parse_u64_strict, plc_bypass_status, plc_force_buck_active, read_battery_log, read_full,
     read_num_val, read_trimmed, shell_temp_inject_active, shell_temp_inject_clear,
@@ -177,7 +178,9 @@ fn err_out(code: &str, detail: Option<&str>) -> String {
 
 pub fn cmd_status(env: &SysEnv) -> String {
     let mod_ver = read_module_version(env);
-    let device_model = get_device_model(env);
+    let cfg = Config::parse_file(&env.conf_path);
+    let dev = resolve_device(env, cfg.cell_series);
+    let device_model = dev.model.clone();
     let mod_dis = u8::from(env.mod_dir.join("disable").is_file());
     let pids = find_module_pids_fast(env);
 
@@ -243,7 +246,6 @@ pub fn cmd_status(env: &SysEnv) -> String {
 
     let adp_pw = read_num_val(&env.adp_file);
     let cpa_pw = read_num_val(&env.cpa_file);
-    let cfg = Config::parse_file(&env.conf_path);
     let dyn_cap = cap_for_proto(
         env,
         chgtype,
@@ -370,8 +372,9 @@ pub fn cmd_status(env: &SysEnv) -> String {
     }
 
     let ibat_abs = ibat_raw.unsigned_abs() as i64;
+    let series = i64::from(dev.cell_series);
     let pack_mw = if vbat_mv > 0 && vbat_mv < 10_000 && ibat_abs < 100_000 {
-        2 * vbat_mv * ibat_abs / 1000
+        series * vbat_mv * ibat_abs / 1000
     } else {
         0
     };
@@ -479,6 +482,10 @@ pub fn cmd_status(env: &SysEnv) -> String {
     out.push_str("RESULT=ok\n");
     out.push_str(&format!("MOD_VERSION={}\n", mod_ver));
     out.push_str(&format!("DEVICE_MODEL={}\n", device_model));
+    out.push_str(&format!("CELL_SERIES={}\n", dev.cell_series));
+    out.push_str(&format!("SOC_VENDOR={}\n", dev.soc_vendor.as_str()));
+    out.push_str(&format!("KMI_KEY={}\n", dev.kmi_key));
+    out.push_str(&format!("PROFILE_MATCH={}\n", dev.profile_label));
     out.push_str(&format!("BATT_LOG_OK={}\n", batt_log_ok));
     out.push_str(&format!("MOD_DISABLED={}\n", mod_dis));
     out.push_str(&format!("SVC_PID={}\n", pids.svc_pid));
@@ -948,6 +955,9 @@ pub fn cmd_csv_read(env: &SysEnv, bn: &str) -> (i32, String) {
         Some(t) => t,
         None => return (1, err_out("not_found", None)),
     };
+    let cfg = Config::parse_file(&env.conf_path);
+    let dev = resolve_device(env, cfg.cell_series);
+    let series_f = f64::from(dev.cell_series);
 
     let mut rows: Vec<String> = Vec::new();
     let mut bad: usize = 0;
@@ -1041,7 +1051,7 @@ pub fn cmd_csv_read(env: &SysEnv, bn: &str) -> (i32, String) {
         let vbus = cols[5].trim().parse::<f64>().unwrap_or(0.0);
         let chgtype_s = cols[6].trim();
         let note = cols[8].trim();
-        let pw = (2.0 * v * i) / 1_000_000.0;
+        let pw = (series_f * v * i) / 1_000_000.0;
 
         let idx = rows.len();
         rows.push(line.to_string());
@@ -1165,7 +1175,7 @@ pub fn cmd_csv_read(env: &SysEnv, bn: &str) -> (i32, String) {
 
     let mut out = String::with_capacity(8192);
     out.push_str("RESULT=ok\n");
-    out.push_str(&format!("FILE={}\n", bn));
+    out.push_str(&format!("FILE={}\nCELL_SERIES={}\n", bn, dev.cell_series));
     out.push_str(&format!(
         "ROWS={}\nSTART_TS={}\nEND_TS={}\nDURATION_S={}\nSTART_SOC={}\nEND_SOC={}\n",
         n,

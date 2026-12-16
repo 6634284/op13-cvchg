@@ -1,6 +1,6 @@
-# 一加 13（PJZ110）多协议恒压充电控制模块 `cvchg`
+# 欧加系（一加 / OPPO / 真我）多协议恒压充电控制模块 `cvchg`
 
-适用设备：一加 13（`PJZ110` / ColorOS C15–C17 / KernelSU & Magisk），当前版本 `v2.0.0`（`versionCode=100`，Rust 统一静态主控架构）。
+适用设备：以一加 13（`PJZ110`）为参考基线，扩展支持搭载 `oplus_chg_v2` + `/proc/oplus-votable` 的欧加系机型（ColorOS / OxygenOS / realme UI，KernelSU & Magisk），当前版本 `v2.1.0`（`versionCode=110`，Rust 统一多机型 + 云端多 KMI 自动编译架构）。
 
 不刷分区、不改 `dtbo`、不修改原厂 `oplus_chg_v2.ko` 镜像文件：通过 **用户态 `/proc/oplus-votable` 恒压与闭环温控控制器 + 运行期可逆内核辅助模块 `cvchg.ko`**，在运行期接管 **UFCS（`15`）与 PPS（`8`）**；**SVOOC（`14`）与 PD（`6`）旁路交还原厂**。停用、卸载、开启系统旁路充电（PLC）或触发 `>= 50.0°C` 高温退回时无残留交还原厂（电芯过压红线 `FAILSAFE=4575 mV` 锁存除外）。
 
@@ -12,26 +12,30 @@
 
 ```text
 .
+├── .github/workflows/build.yml 云端多 KMI 自动编译矩阵（Rust + 6.6/6.12/6.1/6.18 GKI `.ko`）
 ├── Cargo.toml                  零外部依赖纯 std Rust 工程清单（GPL-2.0-only）
 ├── .cargo/config.toml          aarch64-unknown-linux-musl 内置 rust-lld 静态链接配置
+├── tools/
+│   └── gen_symvers.py          从 Android GKI `abi.stg` 自动生成 `Module.symvers`
 ├── src/                        源码（构建唯一输入）
 │   ├── cvchg.c                 内核辅助模块源码（full_hook + ladder_hook + warm_hook + pdo_hook）
 │   ├── cvchg.symvers           内核导出符号 CRC 表（modpost 强校验）
-│   ├── rust/                   Rust 统一主控源码（main/sys/config/power/netlink/control/service/webui）
+│   ├── rust/                   Rust 统一主控源码（main/device/sys/config/power/netlink/control/service/webui）
 │   ├── legacy-shell/           v1.24.5 旧版 Shell + charger_wait.c 历史归档（只读留档，不参与打包）
-│   └── build.sh                唯一编译、测试与打包入口
+│   └── build.sh                唯一编译、测试与打包入口（支持单机与多 KMI）
 ├── 产物/
 │   ├── cvchg/                  KernelSU / Magisk 模块根目录
-│   │   ├── module.prop         模块元信息（v2.0.0 / versionCode=100）
+│   │   ├── module.prop         模块元信息（v2.1.0 / versionCode=110）
 │   │   ├── customize.sh        安装权限设置；覆盖升级保留 cvchg.conf 与 logs/
 │   │   ├── service.sh          薄包装 -> exec bin/cvchg service
 │   │   ├── post-fs-data.sh     薄包装 -> exec bin/cvchg post-fs-data
 │   │   ├── uninstall.sh        薄包装 -> exec bin/cvchg uninstall
-│   │   ├── cvchg.conf          默认配置文件（45 项）
+│   │   ├── cvchg.conf          默认配置文件（46 项，含可选 CELL_SERIES）
 │   │   ├── README.md           模块侧配置与使用文档
 │   │   ├── bin/
-│   │   │   ├── cvchg           纯静态 AArch64 Rust 统一二进制（0755，内置 service/run/wait/webui）
-│   │   │   ├── cvchg.ko        预编译内核辅助模块（0644）
+│   │   │   ├── cvchg           纯静态 AArch64 Rust 统一二进制（0755，内置 service/run/wait/recon/webui）
+│   │   │   ├── cvchg.ko        本地单 KMI 预编译内核模块（0644）
+│   │   │   ├── ko/<kmi>.ko     云端多 KMI 内核模块目录（按 `uname -r` 动态路由）
 │   │   │   └── webui.sh        命令行兼容薄包装 -> exec bin/cvchg webui
 │   │   └── webroot/            MIUIX 风格三页 WebUI（ksu.spawn 真异步 + 0ms 乐观开关）
 │   └── cvchg.ko                顶层编译产物副本
@@ -59,8 +63,14 @@
 - `LLVM_BIN`：LLVM 工具链目录（默认优先使用 `/usr/lib/llvm-18/bin`）。
 - `RUST_TARGET`：Rust 静态交叉编译目标（默认 `aarch64-unknown-linux-musl`，需先执行 `rustup target add aarch64-unknown-linux-musl`，使用内置 `rust-lld` 链接，无需外置交叉 gcc）。
 - `PYTHON_ELF`：安装有 `pyelftools` 的 `python3` 路径（默认 `python3`），用于校验 `.ko` ELF 结构。
+- `KO_OUT_NAME` / `EXPECTED_TM_SIZE` / `EXPECTED_INIT_OFF` / `EXPECTED_EXIT_OFF`：多 KMI 构建模式变量（由 `.github/workflows/build.yml` 云端矩阵自动注入，产出 `产物/cvchg/bin/ko/<kmi>.ko` 并按世代强校 `this_module` 大小与 `init`/`exit` 偏移）。
 - `EXTRA_SYMVERS`：额外符号 CRC 表路径（默认自动匹配 `src/cvchg.symvers`）。
 - `ZIP_NAME`：自定义导出 zip 文件名（默认从 `module.prop` 读取 `version`，生成 `产物/cvchg-<version>.zip`）。
+
+### 多机型侦察与云端编译
+
+- **新机型自助侦察（只读脱敏）**：在目标 Root 设备执行 `su -c "/data/adb/modules/cvchg/bin/cvchg recon"`，无需下载 OTA 包即可一次性采集 `uname -r` / KMI 键、1S/2S 拓扑、原厂 `fv_mv`、votable 节点、本机 11 个 GKI 核心符号 CRC 与 `oplus_chg_v2.ko` 8 个 kprobe 符号存在性。
+- **GitHub Actions 云端多 KMI 矩阵**：[.github/workflows/build.yml](.github/workflows/build.yml) 自动在云端浅克隆 `OnePlusOSS` / AOSP GKI 内核树并用 [tools/gen_symvers.py](tools/gen_symvers.py) 生成 `Module.symvers`，免去本地存储多套 GB 级内核树，直接组装包含 `6.6-android15-8-4k`、`6.12-android16-6-4k`、`6.12-android16-5-4k`（及实验性 `6.1` / `6.18`）的通用刷机包。
 
 打包门禁强制检查：
 
@@ -123,9 +133,9 @@
 
 1. **`/proc/oplus-votable/*` 是投票上限，不是电流驱动**：写入 `force_val` 只是限制天花板，实际电流仍受原厂 CV、电池内阻与温控制约，不能把「目标电流 - 实测电流」直接当作控制误差。
 2. **64 位整数与单调时间差**：Rust 主控统一使用 64 位整数与 `now_ms()`（读 `/proc/uptime`）`saturating_sub` 差值比较，彻底消除旧版 32 位 `mksh` 整数溢出和分词风险；本地时区由 `localtime_r` + Android `date +%z` 一次性缓存自适配。
-3. **2S 串联电池口径**：配置中的所有电压阈值均为**单芯 mV**（如 `4560 mV`），整包功率按 `2 × vbat × ibat` 计算。
+3. **1S / 2S 串联电池口径**：配置中的所有电压阈值均为**单芯 mV**（如一加 13 为 `4560 mV`），由 [src/rust/device.rs](src/rust/device.rs) 按已标定 Profile 或 `power_supply/battery/voltage_max_design` 自动识别 1S/2S（亦支持 `CELL_SERIES=1|2` 覆盖），实时整包功率与 CSV 积分均按 `CELL_SERIES × vbat × ibat` 计算；未收录机型首启按原厂 `fv_mv` 自动生成保守电压护栏。
 4. **内核 `bool` 参数回读为 `Y`/`N`**：`/sys/module/cvchg/parameters/full_hook` 等节点写入接受 `0`/`1`，但读回为 `Y`/`N`，状态比对前须归一化。
-5. **跨平台/跨代内核加固**：`cvchg.c` 已支持 `oplus_chg_v2:` 前缀回退、`desc+{0x38,0x40,0x48,0x30}` 锚点多偏移探测与 `row[0] <= 22000` 校验；单二进制由 `./src/build.sh --rust` 产出并内置 15 组离线单元/集成测试。
+5. **跨平台/跨代内核加固**：`cvchg.c` 已支持 `oplus_chg_v2:` 前缀回退、`desc+{0x38,0x40,0x48,0x30}` 锚点多偏移探测与 `row[0] <= 22000` 校验；单二进制由 `./src/build.sh --rust` 产出并内置 18 组离线单元/集成测试。
 
 ---
 

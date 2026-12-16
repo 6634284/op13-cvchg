@@ -13,15 +13,16 @@ use std::thread;
 use std::time::Duration;
 
 use crate::config::Config;
-use crate::power::cap_for_proto;
+use crate::device::{resolve_device, ResolvedDevice};
+use crate::power::cap_for_proto_scaled;
 use crate::sys::{
     classify_module_argv, clear_all_forces, clear_kernel_hooks, cv_set, cvchg_loaded, epoch_secs,
     epoch_secs_f64, find_cmd, format_hms, ht_hold_clear, ht_hold_exists, ht_hold_is_active,
     ht_hold_set, is_valid_cell_vbat_mv, mmi_restore, now_ms, parse_kernel_bool, pid_alive,
-    plc_bypass_status, read_battery_log, read_num_val, read_proc_argv, read_trimmed,
-    set_disable_node, shell_temp_inject_active, shell_temp_inject_clear, shell_temp_inject_set,
-    sync_plc_force_buck, sync_protocol_disables, vset, write_atomic, BatteryLog, SysEnv,
-    MODULE_VERSION, VOT_NODES,
+    plc_bypass_status, read_adapter_imax, read_battery_log, read_num_val, read_proc_argv,
+    read_trimmed, set_disable_node, shell_temp_inject_active, shell_temp_inject_clear,
+    shell_temp_inject_set, sync_plc_force_buck, sync_protocol_disables, vset, write_atomic,
+    BatteryLog, SysEnv, MODULE_VERSION, VOT_NODES,
 };
 
 const INTEGRAL_CLAMP: i64 = 200;
@@ -80,15 +81,16 @@ pub struct EffThresholds {
     pub ladder_mv: i64,
 }
 
-pub fn compute_eff_thresholds_with_ladder(
+pub fn compute_eff_thresholds_full(
     cfg: &Config,
     chgtype: i64,
     ladder_available: bool,
+    pps_no_ladder_clamp_mv: i64,
 ) -> EffThresholds {
     let (sp, warn, stop, vmax, hred, vcv) = if chgtype == 8 {
         let mut sp = cfg.pps_setpoint.min(cfg.setpoint);
-        if !ladder_available && sp > PPS_SAFE_CLAMP_NO_LADDER_MV {
-            sp = PPS_SAFE_CLAMP_NO_LADDER_MV;
+        if !ladder_available && sp > pps_no_ladder_clamp_mv {
+            sp = pps_no_ladder_clamp_mv;
         }
         let warn = (sp - 55).min(cfg.warn_zone).max(4200);
         let stop = (sp - 20).min(cfg.stop_zone).max(warn + 1);
@@ -123,6 +125,14 @@ pub fn compute_eff_thresholds_with_ladder(
         vbat_cv_only: vcv,
         ladder_mv,
     }
+}
+
+pub fn compute_eff_thresholds_with_ladder(
+    cfg: &Config,
+    chgtype: i64,
+    ladder_available: bool,
+) -> EffThresholds {
+    compute_eff_thresholds_full(cfg, chgtype, ladder_available, PPS_SAFE_CLAMP_NO_LADDER_MV)
 }
 
 pub fn compute_eff_thresholds(cfg: &Config, chgtype: i64) -> EffThresholds {
@@ -698,6 +708,7 @@ struct Controller {
     conf_meta: Option<(i64, i64, u64)>,
     log_csv: PathBuf,
     csv_file: Option<File>,
+    dev: ResolvedDevice,
     thermal: ThermalState,
     gauge: GaugeTracker,
     pid: PidState,
@@ -783,6 +794,7 @@ impl Controller {
         let log_csv = env.log_dir.join(format!("cvchg-run-{}.csv", epoch_secs()));
         let conf_meta = file_meta_sig(&env.conf_path);
         let mut cfg = Config::parse_file(&env.conf_path);
+        let dev = resolve_device(&env, cfg.cell_series);
         let mut proto_safety_logged = false;
         if !cfg.enforce_protocol_safety() {
             log_line("ALL_PROTOCOLS_DISABLED fail-closed -> PPS_ENABLE=1");
@@ -802,6 +814,7 @@ impl Controller {
             conf_meta,
             log_csv,
             csv_file: None,
+            dev,
             thermal: ThermalState::default(),
             gauge: GaugeTracker::default(),
             pid: PidState::default(),
@@ -1086,13 +1099,19 @@ impl Controller {
     }
 
     fn update_cap(&mut self) -> bool {
-        match cap_for_proto(
-            &self.env,
+        let aimax = if self.batt.charge_type == 15 {
+            read_adapter_imax(&self.env)
+        } else {
+            0
+        };
+        match cap_for_proto_scaled(
             self.batt.charge_type,
             self.adapter_power,
             self.cpa_power,
             self.cfg.cap_max,
             self.cfg.pps_cap_max,
+            aimax,
+            (self.dev.current_scale_num, self.dev.current_scale_den),
         ) {
             Some(pc) => {
                 self.cap_current = pc.cap_ma;
@@ -1825,13 +1844,19 @@ impl Controller {
         self.compress_old_csvs();
 
         log_line(&format!(
-            "cvchg {} (Rust / OnePlus 13 PJZ110) start DRY_RUN={} thermal_tgt={} floor={} setpoint={} pps_sp={} fv={} red={} failsafe={} hold={} max_temp={} resume_temp={} cv_soc={} cv_vbat={} ufcs={} vooc={} pps={} bypass_buck={} ladder={}/+{}mv full_hook={} cap_max={} pps_cap={} div={}",
+            "cvchg {} (Rust / {} {}S soc={} kmi={} profile={}) start DRY_RUN={} thermal_tgt={} floor={} setpoint={} pps_sp={} pps_clamp={} fv={} red={} failsafe={} hold={} max_temp={} resume_temp={} cv_soc={} cv_vbat={} ufcs={} vooc={} pps={} bypass_buck={} ladder={}/+{}mv full_hook={} cap_max={} pps_cap={} div={}",
             MODULE_VERSION,
+            self.dev.model,
+            self.dev.cell_series,
+            self.dev.soc_vendor.as_str(),
+            self.dev.kmi_key,
+            self.dev.profile_label,
             u8::from(self.env.dry_run),
             self.cfg.thermal_target,
             self.cfg.derate_floor_ma,
             self.cfg.setpoint,
             self.cfg.pps_setpoint,
+            self.dev.pps_no_ladder_clamp_mv,
             self.cfg.fv_target,
             self.cfg.hard_red,
             self.cfg.failsafe,
@@ -2039,10 +2064,11 @@ impl Controller {
             let ladder_available = cvchg_loaded(&self.env)
                 && self.cfg.ladder_hook_enable == 1
                 && !self.ladder_dead;
-            self.eff = compute_eff_thresholds_with_ladder(
+            self.eff = compute_eff_thresholds_full(
                 &self.cfg,
                 self.batt.charge_type,
                 ladder_available,
+                self.dev.pps_no_ladder_clamp_mv,
             );
 
             if self.write_fail {

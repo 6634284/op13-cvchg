@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
+use crate::device::{resolve_device, ResolvedDevice};
 use crate::sys::{parse_u64_strict, write_atomic, DirLock, SysEnv, UFCS_CAP_MAX};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,6 +62,8 @@ pub struct Config {
     pub term_count: i64,
     pub gauge_rate: i64,
     pub votable_div: i64,
+    /// Optional battery series override: 0 = auto (profile/sysfs), 1 = 1S, 2 = 2S.
+    pub cell_series: u8,
 }
 
 impl Default for Config {
@@ -117,6 +120,7 @@ impl Default for Config {
             term_count: 3,
             gauge_rate: 1000,
             votable_div: default_div,
+            cell_series: 0,
         }
     }
 }
@@ -194,6 +198,16 @@ impl Config {
             "TERM_COUNT" => self.term_count = parse_num(val)?,
             "GAUGE_RATE" => self.gauge_rate = parse_num(val)?,
             "VOTABLE_DIV" => self.votable_div = parse_num(val)?,
+            "CELL_SERIES" => {
+                let n = parse_num(val)?;
+                if !(0..=2).contains(&n) {
+                    return Err(ConfError {
+                        code: "invalid_value",
+                        detail: key.to_string(),
+                    });
+                }
+                self.cell_series = n as u8;
+            }
             _ => {
                 return Err(ConfError {
                     code: "unknown_key",
@@ -351,6 +365,9 @@ impl Config {
         if !(1..=10).contains(&self.votable_div) {
             self.votable_div = 1;
         }
+        if self.cell_series > 2 {
+            self.cell_series = 0;
+        }
     }
 
     /// Fail-closed guard: prevents disabling all 3 fast-charge protocols simultaneously.
@@ -496,12 +513,15 @@ impl Config {
         if !(100..=1000).contains(&self.gauge_rate) || !(1..=10).contains(&self.votable_div) {
             return err("invalid_value", "LOWLEVEL");
         }
+        if self.cell_series > 2 {
+            return err("invalid_value", "CELL_SERIES");
+        }
         Ok(())
     }
 
     pub fn emit_cfg_kv(&self) -> String {
         let mut s = String::with_capacity(1024);
-        let pairs: [(&str, i64); 45] = [
+        let pairs: [(&str, i64); 46] = [
             ("CFG_THERMAL_TARGET", self.thermal_target),
             ("CFG_DERATE_FLOOR_MA", self.derate_floor_ma),
             ("CFG_SHELL_TEMP_INJECT", self.shell_temp_inject as i64),
@@ -547,6 +567,7 @@ impl Config {
             ("CFG_RAMP_COARSE_BELOW_PCT", self.ramp_coarse_below_pct),
             ("CFG_GAUGE_RATE", self.gauge_rate),
             ("CFG_VOTABLE_DIV", self.votable_div),
+            ("CFG_CELL_SERIES", self.cell_series as i64),
         ];
         for (k, v) in pairs {
             s.push_str(k);
@@ -781,9 +802,93 @@ FAILSAFE_HOLD_TICKS=3
 # TERM_COUNT=3
 # GAUGE_RATE=1000
 # VOTABLE_DIV=1
+# CELL_SERIES=0          # 0=自动探测(推荐), 1=单电芯(1S), 2=双电芯(2S)
 "#;
 
-pub fn conf_write_default(env: &SysEnv, already_locked: bool) -> bool {
+/// Build an auto-calibrated initial configuration text for the active device.
+/// Calibrated 2S devices (e.g. OnePlus 13 / OnePlus 15 / GT8) emit the exact proven 4560mV baseline;
+/// 1S or unknown Oplus devices automatically derive conservative single-cell voltage guardrails
+/// from their profile or runtime factory `fv_mv` so Si/C cells are never over-voltaged.
+pub fn render_default_conf_for_device(dev: &ResolvedDevice) -> String {
+    if let Some(p) = dev.profile {
+        if p.calibrated
+            && p.setpoint_mv == 4560
+            && p.pps_setpoint_mv == 4550
+            && p.pps_cap_max_ma == 5000
+        {
+            return DEFAULT_CONF_TEXT.to_string();
+        }
+        let sp = p.setpoint_mv.clamp(4350, 4560);
+        let pps_sp = p.pps_setpoint_mv.min(sp).clamp(4300, 4550);
+        let warn = (sp - 60).max(4200);
+        let stop = (sp - 30).max(warn + 1);
+        let vmax = p.volt_max_mv.max(sp + 5).min(4585);
+        let hred = p.hard_red_mv.max(vmax + 5).min(4595);
+        let fs = p.failsafe_mv.max(hred + 5).min(4600);
+        let pps_cap = p.pps_cap_max_ma.clamp(500, 5000);
+        return format!(
+            "# cvchg 自动标定配置（{} / {}S / profile={}）\n\
+             THERMAL_TARGET=450\n\
+             UFCS_ENABLE=1\n\
+             VOOC_ENABLE=1\n\
+             PPS_ENABLE=1\n\
+             PPS_CAP_MAX={pps_cap}\n\
+             SOC_CV_ONLY=85\n\
+             VBAT_CV_ONLY={sp}\n\
+             SETPOINT={sp}\n\
+             PPS_SETPOINT={pps_sp}\n\
+             FV_TARGET={sp}\n\
+             WARN_ZONE={warn}\n\
+             STOP_ZONE={stop}\n\
+             VOLT_MAX={vmax}\n\
+             HARD_RED={hred}\n\
+             FAILSAFE={fs}\n\
+             FAILSAFE_HOLD_TICKS=3\n\
+             CELL_SERIES=0\n",
+            dev.model, dev.cell_series, dev.profile_label
+        );
+    }
+
+    if let Some(fv) = dev.factory_fv_mv {
+        let sp = fv.clamp(4350, 4560);
+        if sp < 4560 {
+            let pps_sp = (sp - 10).max(4300);
+            let warn = (sp - 60).max(4200);
+            let stop = (sp - 30).max(warn + 1);
+            let vmax = (sp + 5).min(4585);
+            let hred = (sp + 10).min(4595);
+            let fs = (sp + 15).min(4600);
+            return format!(
+                "# cvchg 自动标定配置（{} / {}S / 原厂 FV={}mV）\n\
+                 THERMAL_TARGET=450\n\
+                 UFCS_ENABLE=1\n\
+                 VOOC_ENABLE=1\n\
+                 PPS_ENABLE=1\n\
+                 SOC_CV_ONLY=85\n\
+                 VBAT_CV_ONLY={sp}\n\
+                 SETPOINT={sp}\n\
+                 PPS_SETPOINT={pps_sp}\n\
+                 FV_TARGET={sp}\n\
+                 WARN_ZONE={warn}\n\
+                 STOP_ZONE={stop}\n\
+                 VOLT_MAX={vmax}\n\
+                 HARD_RED={hred}\n\
+                 FAILSAFE={fs}\n\
+                 FAILSAFE_HOLD_TICKS=3\n\
+                 CELL_SERIES=0\n",
+                dev.model, dev.cell_series, fv
+            );
+        }
+    }
+
+    DEFAULT_CONF_TEXT.to_string()
+}
+
+pub fn conf_write_default_for_device(
+    env: &SysEnv,
+    dev: &ResolvedDevice,
+    already_locked: bool,
+) -> bool {
     let _lock = if already_locked {
         None
     } else {
@@ -792,5 +897,11 @@ pub fn conf_write_default(env: &SysEnv, already_locked: bool) -> bool {
             None => return false,
         }
     };
-    write_atomic(&env.conf_path, DEFAULT_CONF_TEXT, 0o644, true).is_ok()
+    let content = render_default_conf_for_device(dev);
+    write_atomic(&env.conf_path, &content, 0o644, true).is_ok()
+}
+
+pub fn conf_write_default(env: &SysEnv, already_locked: bool) -> bool {
+    let dev = resolve_device(env, 0);
+    conf_write_default_for_device(env, &dev, already_locked)
 }

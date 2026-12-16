@@ -1,0 +1,337 @@
+name: Build Multi-KMI Universal cvchg (Rust + GKI ko Matrix)
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional tag (e.g. v2.1.0) to publish a formal GitHub Release"
+        required: false
+        default: ""
+      include_experimental:
+        description: "Also attempt experimental KMI builds (6.1-android14-11, 6.18-android17-5)"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-rust:
+    name: Rust Static Controller (aarch64-musl)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable + clippy + aarch64-unknown-linux-musl
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustup component add clippy
+          rustup target add aarch64-unknown-linux-musl
+          rustc --version
+          cargo --version
+
+      - name: Test, lint & cross-compile static bin/cvchg (built-in rust-lld)
+        run: |
+          ./src/build.sh --rust
+          file 产物/cvchg/bin/cvchg
+          readelf -h 产物/cvchg/bin/cvchg
+          readelf -l 产物/cvchg/bin/cvchg
+
+      - name: Upload Rust binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cvchg-rust-bin
+          path: 产物/cvchg/bin/cvchg
+          retention-days: 7
+
+  build-ko:
+    name: KMI ${{ matrix.kmi }}
+    runs-on: ubuntu-latest
+    continue-on-error: ${{ matrix.experimental }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Tier 1 — Android 15 GKI 6.6 (OnePlus 13 / Ace 5 Pro / Ace 6 / GT8 / GT7 / Ace 5 Ultra / Find X8 ...)
+          - kmi: "6.6-android15-8-4k"
+            repo: "https://github.com/OnePlusOSS/android_kernel_common_oneplus_sm8750.git"
+            branch: "oneplus/sm8750_b_16.0.0_oneplus_13"
+            cfi_cfg: "CONFIG_CFI_CLANG"
+            cfi_norm: "false"
+            ext_modver: "false"
+            kunit: "m"
+            tm_size: "0x600"
+            init_off: ""
+            exit_off: ""
+            experimental: false
+
+          # Tier 2a — Android 16/17 GKI 6.12 KMI-6 (OnePlus 15 / 15T / Ace 6T C17 / Find X9 Pro / Find X10 PM ...)
+          - kmi: "6.12-android16-6-4k"
+            repo: "https://github.com/OnePlusOSS/android_kernel_common_oneplus_sm8850.git"
+            branch: "oneplus/sm8850_b_16.0.0_oneplus_15"
+            cfi_cfg: "CONFIG_CFI_CLANG"
+            cfi_norm: "true"
+            ext_modver: "true"
+            kunit: "m"
+            tm_size: "0x640"
+            init_off: "0x188"
+            exit_off: "0x5f8"
+            experimental: false
+
+          # Tier 2b — Android 16 GKI 6.12 KMI-5 (Ace 6T C16 / early ColorOS 16 SM8850/SM8845 builds)
+          - kmi: "6.12-android16-5-4k"
+            repo: "https://github.com/OnePlusOSS/android_kernel_common_oneplus_sm8845.git"
+            branch: "oneplus/sm8845_b_16.0.0_ace_6t"
+            cfi_cfg: "CONFIG_CFI_CLANG"
+            cfi_norm: "true"
+            ext_modver: "true"
+            kunit: "m"
+            tm_size: "0x640"
+            init_off: "0x188"
+            exit_off: "0x5f8"
+            experimental: false
+
+          # Tier 3 (Experimental) — Android 14 GKI 6.1 (OnePlus 12 / Ace 3 Pro / Find X7 Ultra)
+          - kmi: "6.1-android14-11-4k"
+            repo: "https://github.com/OnePlusOSS/android_kernel_common_oneplus_sm8650.git"
+            branch: "oneplus/sm8650_v_15.0.0_oneplus12"
+            cfi_cfg: "CONFIG_CFI_CLANG"
+            cfi_norm: "false"
+            ext_modver: "false"
+            kunit: "y"
+            tm_size: "0"
+            init_off: ""
+            exit_off: ""
+            experimental: true
+
+          # Tier 4 (Experimental) — Android 17 GKI 6.18 (next-gen Oplus devices)
+          - kmi: "6.18-android17-5-4k"
+            repo: "https://github.com/aosp-mirror/kernel_common.git"
+            branch: "android17-6.18"
+            cfi_cfg: "CONFIG_CFI"
+            cfi_norm: "true"
+            ext_modver: "true"
+            kunit: "m"
+            tm_size: "0"
+            init_off: ""
+            exit_off: ""
+            experimental: true
+
+    steps:
+      - name: Skip experimental matrix entries if disabled
+        if: matrix.experimental && github.event_name == 'workflow_dispatch' && !inputs.include_experimental
+        run: echo "Experimental KMI builds disabled by dispatch input" && exit 0
+
+      - name: Checkout repository
+        if: "!matrix.experimental || github.event_name != 'workflow_dispatch' || inputs.include_experimental"
+        uses: actions/checkout@v4
+
+      - name: Install LLVM/Clang & kernel module build dependencies
+        if: "!matrix.experimental || github.event_name != 'workflow_dispatch' || inputs.include_experimental"
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libelf-dev libdw-dev libssl-dev zlib1g-dev pkg-config kmod cpio dwarves file
+          sudo apt-get install -y --no-install-recommends python3-pyelftools \
+            || python3 -m pip install --break-system-packages pyelftools
+          if sudo apt-get install -y --no-install-recommends clang-19 lld-19 llvm-19; then
+            echo "LLVM_BIN=/usr/lib/llvm-19/bin" >> "$GITHUB_ENV"
+          elif sudo apt-get install -y --no-install-recommends clang-18 lld-18 llvm-18; then
+            echo "LLVM_BIN=/usr/lib/llvm-18/bin" >> "$GITHUB_ENV"
+          else
+            sudo apt-get install -y --no-install-recommends clang lld llvm
+            echo "LLVM_BIN=/usr/bin" >> "$GITHUB_ENV"
+          fi
+
+      - name: Shallow-clone GKI tree, prepare ABI config & compile cvchg.ko
+        if: "!matrix.experimental || github.event_name != 'workflow_dispatch' || inputs.include_experimental"
+        run: |
+          export PATH="${LLVM_BIN}:$PATH"
+          clang --version | head -n 2
+          KT="/tmp/kt_${{ matrix.kmi }}"
+          rm -rf "$KT"
+          git clone --depth=1 --branch "${{ matrix.branch }}" "${{ matrix.repo }}" "$KT"
+
+          make -C "$KT" ARCH=arm64 LLVM=1 gki_defconfig
+          "$KT/scripts/config" --file "$KT/.config" \
+            --disable CONFIG_RUST \
+            --disable CONFIG_ANDROID_BINDER_IPC_RUST \
+            --disable CONFIG_ASHMEM_RUST \
+            --disable CONFIG_RUST_INLINE_HELPERS \
+            --disable CONFIG_MODULE_SIG_PROTECT \
+            --disable CONFIG_MODULE_SIG_ALL
+
+          if [ "${{ matrix.cfi_norm }}" = "true" ]; then
+            "$KT/scripts/config" --file "$KT/.config" --enable CONFIG_CFI_ICALL_NORMALIZE_INTEGERS
+          fi
+          if [ "${{ matrix.ext_modver }}" = "true" ]; then
+            "$KT/scripts/config" --file "$KT/.config" --enable CONFIG_EXTENDED_MODVERSIONS
+          fi
+          make -C "$KT" ARCH=arm64 LLVM=1 olddefconfig
+
+          echo "== Verify exact GKI ABI flags for ${{ matrix.kmi }} =="
+          REQ_CFGS=(
+            "^${{ matrix.cfi_cfg }}=y$"
+            "^# CONFIG_CFI_PERMISSIVE is not set$"
+            "^CONFIG_SHADOW_CALL_STACK=y$"
+            "^CONFIG_DEBUG_INFO_BTF=y$"
+            "^CONFIG_DEBUG_INFO_BTF_MODULES=y$"
+            "^CONFIG_MODVERSIONS=y$"
+            "^CONFIG_KUNIT=${{ matrix.kunit }}$"
+            "^CONFIG_MODULE_SIG=y$"
+          )
+          if [ "${{ matrix.cfi_norm }}" = "true" ]; then
+            REQ_CFGS+=("^CONFIG_CFI_ICALL_NORMALIZE_INTEGERS=y$")
+          fi
+          if [ "${{ matrix.ext_modver }}" = "true" ]; then
+            REQ_CFGS+=("^CONFIG_EXTENDED_MODVERSIONS=y$")
+          fi
+          for cfg in "${REQ_CFGS[@]}"; do
+            grep -qE "$cfg" "$KT/.config" || {
+              echo "::error::Missing required GKI ABI config for ${{ matrix.kmi }}: $cfg"
+              grep -E 'CONFIG_(CFI|SHADOW_CALL|DEBUG_INFO_BTF|MODVERSIONS|EXTENDED_MODVERSIONS|KUNIT|MODULE_SIG)' "$KT/.config" || true
+              exit 1
+            }
+          done
+
+          # Strip .git so scripts/setlocalversion never appends '+' to vermagic
+          rm -rf "$KT/.git"
+
+          LOCALVERSION="" make -C "$KT" ARCH=arm64 LLVM=1 \
+            HOSTCFLAGS="-Wno-error=incompatible-pointer-types-discards-qualifiers" \
+            -j"$(nproc)" modules_prepare
+
+          python3 tools/gen_symvers.py "$KT" "$KT/Module.symvers"
+
+          KO_OUT_NAME="${{ matrix.kmi }}" \
+          EXPECTED_TM_SIZE="${{ matrix.tm_size }}" \
+          EXPECTED_INIT_OFF="${{ matrix.init_off }}" \
+          EXPECTED_EXIT_OFF="${{ matrix.exit_off }}" \
+          KT="$KT" LLVM_BIN="$LLVM_BIN" bash src/build.sh
+
+          echo "== Verify KCFI & SCS/branch-protection flags on cvchg.o =="
+          grep -oE -- '(-fsanitize=[^ ]+|-fsanitize-cfi-icall-experimental-normalize-integers|-mbranch-protection=[^ ]+)' \
+            build/_build_cvchg/.cvchg.o.cmd | sort -u
+          grep -q -- '-fsanitize=kcfi' build/_build_cvchg/.cvchg.o.cmd
+          if [ "${{ matrix.cfi_norm }}" = "true" ]; then
+            grep -q -- '-fsanitize-cfi-icall-experimental-normalize-integers' build/_build_cvchg/.cvchg.o.cmd
+          fi
+          grep -qE -- '(-mbranch-protection=pac-ret|-fsanitize=shadow-call-stack)' build/_build_cvchg/.cvchg.o.cmd
+
+          OUT_KO="产物/cvchg/bin/ko/${{ matrix.kmi }}.ko"
+          modinfo "$OUT_KO"
+          VM=$(modinfo -F vermagic "$OUT_KO")
+          echo "$VM" | grep -q "SMP preempt mod_unload modversions aarch64"
+
+      - name: Upload built KMI kernel module
+        if: "!matrix.experimental || github.event_name != 'workflow_dispatch' || inputs.include_experimental"
+        uses: actions/upload-artifact@v4
+        with:
+          name: ko-${{ matrix.kmi }}
+          path: 产物/cvchg/bin/ko/${{ matrix.kmi }}.ko
+          if-no-files-found: error
+          retention-days: 7
+
+  pack-universal:
+    name: Assemble & Verify Universal Package
+    needs: [build-rust, build-ko]
+    if: always() && needs.build-rust.result == 'success' && needs.build-ko.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install packaging & audit tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends zip binutils mksh nodejs python3-pyelftools
+
+      - name: Download Rust binary & all KMI .ko artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: _ci_artifacts
+
+      - name: Assemble 产物/cvchg (universal multi-KMI layout)
+        run: |
+          cp -f _ci_artifacts/cvchg-rust-bin/cvchg 产物/cvchg/bin/cvchg
+          chmod 0755 产物/cvchg/bin/cvchg
+
+          mkdir -p 产物/cvchg/bin/ko
+          rm -f 产物/cvchg/bin/cvchg.ko 产物/cvchg.ko
+          for kof in _ci_artifacts/ko-*/*.ko; do
+            [ -f "$kof" ] || continue
+            cp -f "$kof" 产物/cvchg/bin/ko/
+            chmod 0644 "产物/cvchg/bin/ko/$(basename "$kof")"
+          done
+          ls -lh 产物/cvchg/bin/ 产物/cvchg/bin/ko/
+
+          # Verify required production KMIs exist
+          for req in 6.6-android15-8-4k.ko 6.12-android16-6-4k.ko 6.12-android16-5-4k.ko; do
+            test -f "产物/cvchg/bin/ko/$req" || {
+              echo "::error::Missing required production KMI module: $req"
+              exit 1
+            }
+          done
+
+      - name: Run full packaging & ELF/CRC/mksh/JS gates
+        run: |
+          MOD_VER=$(awk -F= '$1=="version"{print $2; exit}' 产物/cvchg/module.prop | tr -d '\r[:space:]')
+          ZIP_NAME="cvchg-universal-${MOD_VER}.zip"
+          ZIP_NAME="$ZIP_NAME" ./src/build.sh --pack-only
+          sha256sum "产物/$ZIP_NAME" 产物/cvchg/bin/cvchg 产物/cvchg/bin/ko/*.ko > 产物/SHA256SUMS.txt
+          cat 产物/SHA256SUMS.txt
+          {
+            echo "MOD_VER=$MOD_VER"
+            echo "ZIP_PATH=产物/$ZIP_NAME"
+          } >> "$GITHUB_ENV"
+
+      - name: Upload universal module artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cvchg-universal-${{ env.MOD_VER }}
+          path: |
+            ${{ env.ZIP_PATH }}
+            产物/SHA256SUMS.txt
+            产物/cvchg/bin/ko/*.ko
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}"
+          KO_LIST=$(ls 产物/cvchg/bin/ko/*.ko | xargs -n1 basename | sed 's/^/- `/' | sed 's/$/`/')
+          cat > release_notes.md <<EOF
+          ## cvchg ${TAG} — 欧加系多机型 Rust 统一恒压充电控制模块（多 KMI 通用版）
+
+          ### 内置 GKI KMI 内核模块矩阵
+          ${KO_LIST}
+
+          开机由 Rust 守护进程按 \`/proc/sys/kernel/osrelease\` 自动路由匹配对应 KMI 模块（附一次性 \`.ko_insmod_pending\` 崩溃防循环守卫），未收录 KMI 或大版本 OTA 空窗期自动无痛降级纯用户态。
+
+          ### 校验信息
+          \`\`\`
+          $(cat 产物/SHA256SUMS.txt)
+          \`\`\`
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${{ env.ZIP_PATH }}" 产物/SHA256SUMS.txt --clobber
+            gh release edit "$TAG" --title "cvchg ${TAG} (Universal Multi-KMI Rust)" --notes-file release_notes.md
+          else
+            gh release create "$TAG" "${{ env.ZIP_PATH }}" 产物/SHA256SUMS.txt \
+              --title "cvchg ${TAG} (Universal Multi-KMI Rust)" \
+              --notes-file release_notes.md
+          fi

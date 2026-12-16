@@ -763,13 +763,15 @@
 
     renderNotices(d);
 
+    var cellSeries = num(d.CELL_SERIES, 2);
+    if (cellSeries !== 1 && cellSeries !== 2) cellSeries = 2;
     var rawIbat = num(d.IBAT_MA, 0);
     var packMw = num(d.PACK_MW, 0);
     var isDischarging = rawIbat > 0 && packMw > 0;
     var pwrW = (isDischarging && packMw >= 50 ? "-" : "") + (packMw / 1000).toFixed(1);
     $("heroPower").textContent = pwrW;
     $("heroKicker").textContent = d.WIRED_ONLINE === "1"
-      ? (isDischarging ? "2S 实时包功率 · 净放电" : "2S 实时包功率")
+      ? (isDischarging ? (cellSeries + "S 实时包功率 · 净放电") : (cellSeries + "S 实时包功率"))
       : (isDischarging ? "未接入电源 · 电池待机放电" : "未接入电源 · 电池待机");
 
     var protoName = PROTO_MAP[d.CHARGE_TYPE] || ("type=" + d.CHARGE_TYPE);
@@ -985,10 +987,15 @@
 
     if ($("pdoState")) {
       var pds = parsePdoStat(d);
+      var isMtk = String(d.SOC_VENDOR || "").toLowerCase() === "mtk";
       if (!hookLoaded) {
         renderKvTwoLine($("pdoState"), "未加载", "");
       } else if (pds.valid && !pds.ok) {
-        renderKvTwoLine($("pdoState"), "探针未注册", "见 dmesg");
+        if (isMtk) {
+          renderKvTwoLine($("pdoState"), "MTK 不适用", "非高通 ADSP");
+        } else {
+          renderKvTwoLine($("pdoState"), "探针未注册", "见 dmesg");
+        }
       } else {
         var pMain = d.PDO_HOOK === "1" ? "生效中" : (isHt ? "高温暂关" : "待 UFCS 接管");
         renderKvTwoLine($("pdoState"), pMain, "命中 " + pds.hits + " · 自愈 " + pds.recovered);
@@ -1567,7 +1574,10 @@
     return r + "s";
   }
 
-  function parseCsvPoints(rows) {
+  function parseCsvPoints(rows, cellSeries) {
+    var series = (cellSeries === 1 || cellSeries === 2)
+      ? cellSeries
+      : ((state.status && num(state.status.CELL_SERIES, 2) === 1) ? 1 : 2);
     var out = [];
     for (var i = 0; i < rows.length; i++) {
       var c = rows[i].split(",");
@@ -1586,7 +1596,7 @@
         chgtype: String(c[6] || "").trim(),
         target: num(c[7], 0),
         note: c.length > 8 ? c.slice(8).join(",").trim() : "",
-        power: (2 * vb * ib) / 1000000
+        power: (series * vb * ib) / 1000000
       });
     }
     return out;
@@ -2050,7 +2060,7 @@
     }
 
     var rows = String(kv._BODY || "").trim().split(/\r?\n/).filter(Boolean);
-    var points = parseCsvPoints(rows);
+    var points = parseCsvPoints(rows, num(kv.CELL_SERIES, 0));
     state.csvDetail = { file: filename, kv: kv, points: points };
     state.csvPoints = points;
     renderCsvChart(points);

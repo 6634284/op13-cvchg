@@ -2,8 +2,11 @@
 SKIPUNZIP=0
 _ver=$(awk -F= '$1=="version"{print $2; exit}' "$MODPATH/module.prop" 2>/dev/null | tr -d '\r ')
 [ -n "$_ver" ] || _ver="cvchg"
-ui_print "- 恒压充电模块 ${_ver} Rust 统一版 (一加13 PJZ110)"
-ui_print "- 支持 UFCS、PPS 协议自适应功率恒压充电加速，闭环温控，旁路让渡，充电协议控制与曲线记录"
+_model=$(getprop ro.product.model 2>/dev/null | tr -d '\r')
+_krel=$(cat /proc/sys/kernel/osrelease 2>/dev/null | tr -d '\r')
+ui_print "- 恒压充电模块 ${_ver} Rust 统一多机型版"
+[ -n "$_model" ] && ui_print "- 当前设备: ${_model} | 内核: ${_krel:-unknown}"
+ui_print "- 支持 UFCS、PPS 自适应功率恒压充电加速，闭环温控，旁路让渡，多 KMI 内核钩子与曲线记录"
 
 _modpath_norm=${MODPATH%/}
 if [ -n "$_modpath_norm" ] && [ "$_modpath_norm" != "/data/adb/modules/cvchg" ]; then
@@ -27,6 +30,8 @@ if [ -n "$_modpath_norm" ] && [ "$_modpath_norm" != "/data/adb/modules/cvchg" ];
               "$MODPATH/logs/.wait.pid" \
               "$MODPATH/logs/.shell_back_tz" \
               "$MODPATH/logs/.device_model" \
+              "$MODPATH/logs/.soc_vendor" \
+              "$MODPATH/logs/.batt_num" \
               "$MODPATH/logs/.ko_insmod_pending" \
               "$MODPATH/logs"/.*.tmp.* 2>/dev/null
     fi
@@ -34,8 +39,11 @@ fi
 
 set_perm_recursive "$MODPATH/bin" 0 0 0755 0755
 [ -f "$MODPATH/bin/cvchg.ko" ] && set_perm "$MODPATH/bin/cvchg.ko" 0 0 0644
+if [ -d "$MODPATH/bin/ko" ]; then
+    set_perm_recursive "$MODPATH/bin/ko" 0 0 0755 0644
+fi
 [ -d "$MODPATH/webroot" ] && set_perm_recursive "$MODPATH/webroot" 0 0 0755 0644
 set_perm "$MODPATH/service.sh" 0 0 0755
 set_perm "$MODPATH/post-fs-data.sh" 0 0 0755
 [ -f "$MODPATH/uninstall.sh" ] && set_perm "$MODPATH/uninstall.sh" 0 0 0755
-set_perm "$MODPATH/cvchg.conf" 0 0 0644
+[ -f "$MODPATH/cvchg.conf" ] && set_perm "$MODPATH/cvchg.conf" 0 0 0644
