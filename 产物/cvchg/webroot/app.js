@@ -112,7 +112,7 @@
     ["FULL_HOOK_MAX_TEMP",      "inFullHookTemp",     "FULL_HOOK_MAX_TEMP",      10, 500,   false],
     ["LADDER_MV_MARGIN",        "inLadderMargin",     "LADDER_MV_MARGIN",        1,  15,    false],
     ["RAMP_COARSE_MA",          "inRampCoarse",       "RAMP_COARSE_MA",          1,  500,   false],
-    ["RAMP_COARSE_BELOW_PCT",   "inRampPct",          "RAMP_COARSE_BELOW_PCT",   1,  85,    false],
+    ["RAMP_COARSE_BELOW_PCT",   "inRampPct",          "RAMP_COARSE_BELOW_PCT",   1,  100,   false],
     ["TERM_COUNT",              "inTermCount",        "TERM_COUNT",              1,  3,     false],
     ["GAUGE_RATE",              "inGaugeRate",        "GAUGE_RATE",              1,  1000,  false],
     ["VOTABLE_DIV",             "inVotableDiv",       "VOTABLE_DIV",             1,  1,     false],
@@ -228,6 +228,8 @@
   var lastNoticeKey = null;
   var lastTuningCfgKey = null;
   var lastCsvListKey = null;
+  var lastTopCsv = "";
+  var refreshing = false;
   var lastNodesKey = "";
   var nodeRowRefs = [];
 
@@ -1694,7 +1696,7 @@
     if ($("csvSelectTrigger")) $("csvSelectTrigger").setAttribute("aria-expanded", "false");
   }
 
-  function renderCsvSelectFromLines(lines) {
+  function renderCsvSelectFromLines(lines, preferLatest) {
     var csvLines = [];
     for (var i = 0; i < lines.length; i++) {
       if (lines[i].indexOf("CSV=") === 0) csvLines.push(lines[i]);
@@ -1710,14 +1712,18 @@
 
     var parsed = parseCsvListEntries(csvLines);
     var vis = parsed.visible;
+    var prevTop = lastTopCsv;
+    var nextTop = vis.length > 0 ? vis[0].name : "";
+    lastTopCsv = nextTop;
     if (vis.length > 0) {
       var keep = false;
-      if (state.selectedCsv) {
+      var hasNewLatest = !!(nextTop && prevTop && nextTop !== prevTop);
+      if (state.selectedCsv && !(preferLatest && hasNewLatest)) {
         for (var k = 0; k < vis.length; k++) {
           if (vis[k].name === state.selectedCsv) { keep = true; break; }
         }
       }
-      if (!keep) state.selectedCsv = vis[0].name;
+      if (!keep) state.selectedCsv = nextTop;
       updateCsvActionButtons(true);
     } else {
       state.selectedCsv = "";
@@ -1728,7 +1734,7 @@
     return state.selectedCsv;
   }
 
-  async function loadDiag(includeCsvChart) {
+  async function loadDiag(includeCsvChart, preferLatest) {
     var res = await execAsync(sh("diag"));
     var kv = parseKV(res.out);
     if (!isCmdOk(res, kv)) {
@@ -1739,19 +1745,22 @@
     var split = raw.split(/\r?\n---BEGIN---(?:\r?\n|$)/);
     var headLines = split[0].split(/\r?\n/);
     renderNodesFromLines(headLines);
-    var firstCsv = renderCsvSelectFromLines(headLines);
+    var firstCsv = renderCsvSelectFromLines(headLines, !!preferLatest);
     state.rawLogs = split.length > 1 ? split.slice(1).join("\n---BEGIN---\n") : "(暂无日志)";
     renderLogs();
-    if (includeCsvChart && firstCsv) {
-      await loadCsvData(firstCsv);
+    if (includeCsvChart) {
+      state.csvLoaded = true;
+      if (firstCsv) {
+        await loadCsvData(firstCsv);
+      }
     }
     return true;
   }
 
-  function triggerLoadDiag(includeCsvChart) {
+  function triggerLoadDiag(includeCsvChart, preferLatest) {
     if (state.csvLoading) return;
     state.csvLoading = true;
-    loadDiag(includeCsvChart).then(function (ok) {
+    loadDiag(includeCsvChart, !!preferLatest).then(function (ok) {
       if (ok && includeCsvChart) state.csvLoaded = true;
       state.csvLoading = false;
       if (ok && !state.reconLoaded && !reconLoading) {
@@ -2646,11 +2655,19 @@
       panel.addEventListener("change", syncDirty, true);
     })();
 
-    onEl("refreshBtn", "click", function () {
-      if (state.busy) return;
-      loadStatus(true);
-      if (state.tab === "diag") loadDiag(true);
-      toast("已刷新");
+    onEl("refreshBtn", "click", async function () {
+      if (state.busy || refreshing) return;
+      refreshing = true;
+      try {
+        var includeChart = state.tab === "overview" || state.tab === "diag";
+        await Promise.all([
+          loadStatus(true),
+          loadDiag(includeChart, true)
+        ]);
+        toast("已刷新");
+      } finally {
+        refreshing = false;
+      }
     });
 
     // Tab 1 开关统一改为“待保存草稿”模式：切换即标记 dirty，随右上角“应用”保存
@@ -3228,6 +3245,14 @@
   initDockScrub();
   bindEvents();
   loadStatus(true).catch(function () {});
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden && !state.busy && !csvScrubbing) {
+      loadStatus(false);
+      if ((state.tab === "overview" || state.tab === "diag") && !isMaskOpen("csvModalBackdrop")) {
+        triggerLoadDiag(true, true);
+      }
+    }
+  });
   setInterval(function () {
     if (!document.hidden) loadStatus(false);
   }, POLL_MS);
