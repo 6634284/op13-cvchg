@@ -1,4 +1,4 @@
-/* cvchg MIUIX WebUI 前端控制逻辑 */
+/* cvchg COUI WebUI 前端控制逻辑 */
 (function () {
   "use strict";
 
@@ -75,11 +75,11 @@
   };
 
   var CSV_SERIES_META = [
-    { key: "power",   label: "功率", unit: "W",  color: "var(--mx-primary)", dec: 1 },
-    { key: "current", label: "电流", unit: "mA", color: "var(--mx-curr)",    dec: 0 },
-    { key: "temp",    label: "温度", unit: "°C", color: "var(--mx-amber)",   dec: 1 },
-    { key: "soc",     label: "SOC",  unit: "%",  color: "var(--mx-soc)",     dec: 0 },
-    { key: "vbat",    label: "电压", unit: "V",  color: "var(--mx-green)",   dec: 3 }
+    { key: "power",   label: "功率", unit: "W",  color: "var(--coui-primary)", dec: 1 },
+    { key: "current", label: "电流", unit: "mA", color: "var(--coui-curr)",    dec: 0 },
+    { key: "temp",    label: "温度", unit: "°C", color: "var(--coui-amber)",   dec: 1 },
+    { key: "soc",     label: "SOC",  unit: "%",  color: "var(--coui-soc)",     dec: 0 },
+    { key: "vbat",    label: "电压", unit: "V",  color: "var(--coui-green)",   dec: 3 }
   ];
 
   // Tab 2 全部表单字段统一定义：[confKey, inputId, label, scale, defaultVal, isHv]
@@ -169,8 +169,6 @@
   var csvScrubbing = false;
   var csvScrubEls = null;
   var csvReadoutEls = null;
-  var csvSheetBusy = false;
-  var csvSheetTimer = null;
 
   var moduleDir = resolveModuleDir();
   var cbSeq = 0;
@@ -420,36 +418,115 @@
     state.busy = !!on;
     var bar = $("busyBar");
     if (bar) bar.hidden = !on;
+    updateSavePill();
   }
 
   function toast(msg) {
     var el = $("toast");
     if (!el) return;
     el.textContent = msg;
-    el.classList.add("show");
+    el.hidden = false;
     if (toastTimer) clearTimeout(toastTimer);
-    toastTimer = setTimeout(function () { el.classList.remove("show"); }, 2800);
+    toastTimer = setTimeout(function () { el.hidden = true; }, 2800);
+  }
+
+  function blurIfInside(container) {
+    try {
+      var ae = document.activeElement;
+      if (ae && container && container.contains(ae) && typeof ae.blur === "function") {
+        ae.blur();
+      }
+    } catch (_e) {}
+  }
+
+  function isMaskOpen(id) {
+    var el = $(id);
+    return !!(el && el.classList.contains("open"));
   }
 
   function syncScrollLock() {
-    var bd = $("csvModalBackdrop");
-    var mb = $("modalBackdrop");
-    var shLayer = $("csvSheet");
-    var anyOpen = (bd && !bd.hidden) || (mb && !mb.hidden) || (shLayer && !shLayer.hidden);
+    var anyOpen = isMaskOpen("csvModalBackdrop") || isMaskOpen("modalBackdrop") || isMaskOpen("csvSheet");
     document.documentElement.classList.toggle("modal-open", !!anyOpen);
     document.body.classList.toggle("modal-open", !!anyOpen);
   }
 
+  function openSheetMask(maskId, sheetId) {
+    var mask = $(maskId);
+    var sheet = $(sheetId);
+    if (!mask || !sheet) return;
+    sheet.style.transform = "";
+    sheet.classList.remove("dragging");
+    mask.setAttribute("aria-hidden", "false");
+    requestAnimationFrame(function () {
+      requestAnimationFrame(function () {
+        mask.classList.add("open");
+        syncScrollLock();
+      });
+    });
+    syncScrollLock();
+  }
+
+  function closeSheetMask(maskId, sheetId) {
+    var mask = $(maskId);
+    var sheet = $(sheetId);
+    if (!mask) return;
+    blurIfInside(mask);
+    if (sheet) {
+      sheet.classList.remove("dragging");
+      sheet.style.transform = "";
+    }
+    mask.classList.remove("open");
+    mask.setAttribute("aria-hidden", "true");
+    syncScrollLock();
+  }
+
+  function bindSheetDragDismiss(zoneId, sheetId, maskId, onClose) {
+    var zone = $(zoneId);
+    var sheet = $(sheetId);
+    var mask = $(maskId);
+    if (!zone || !sheet || !mask) return;
+    var pid = null;
+    var startY = 0;
+    var dy = 0;
+    zone.addEventListener("pointerdown", function (e) {
+      if (pid !== null || !mask.classList.contains("open")) return;
+      pid = e.pointerId;
+      startY = e.clientY;
+      dy = 0;
+      sheet.classList.add("dragging");
+      try { zone.setPointerCapture(e.pointerId); } catch (_err) {}
+    });
+    zone.addEventListener("pointermove", function (e) {
+      if (e.pointerId !== pid) return;
+      dy = Math.max(0, e.clientY - startY);
+      sheet.style.transform = "translate3d(0, " + dy.toFixed(1) + "px, 0)";
+    });
+    function finishDrag() {
+      if (pid === null) return;
+      pid = null;
+      sheet.classList.remove("dragging");
+      if (dy > 72) {
+        onClose();
+      } else {
+        sheet.style.transform = "";
+      }
+      dy = 0;
+    }
+    zone.addEventListener("pointerup", function (e) {
+      if (e.pointerId !== pid) return;
+      finishDrag();
+    });
+    zone.addEventListener("pointercancel", finishDrag);
+    zone.addEventListener("lostpointercapture", finishDrag);
+  }
+
   // touchmove guard：任一弹层打开时，起点落在弹层内容区外的拖动直接拦截，防止穿透滚动底层面板
   document.addEventListener("touchmove", function (e) {
-    var bd = $("csvModalBackdrop");
-    var mb = $("modalBackdrop");
-    var shLayer = $("csvSheet");
-    var open = (bd && !bd.hidden) || (mb && !mb.hidden) || (shLayer && !shLayer.hidden);
+    var open = isMaskOpen("csvModalBackdrop") || isMaskOpen("modalBackdrop") || isMaskOpen("csvSheet");
     if (!open) return;
-    var csvSheetEl = bd && !bd.hidden ? bd.querySelector(".csv-modal-sheet") : null;
-    var dlgEl = mb && !mb.hidden ? mb.querySelector(".miuix-dialog") : null;
-    var pickSheetEl = shLayer && !shLayer.hidden ? shLayer.querySelector(".mx-sheet") : null;
+    var csvSheetEl = isMaskOpen("csvModalBackdrop") ? $("csvModalSheet") : null;
+    var dlgEl = isMaskOpen("modalBackdrop") ? $("modalSheet") : null;
+    var pickSheetEl = isMaskOpen("csvSheet") ? $("csvSheetPanel") : null;
     var t = e.target;
     var inside = (csvSheetEl && csvSheetEl.contains(t)) ||
       (dlgEl && dlgEl.contains(t)) ||
@@ -457,18 +534,18 @@
     if (!inside && e.cancelable) e.preventDefault();
   }, { passive: false });
 
-  function openModal(title, body, onConfirm) {
+  function openModal(title, body, onConfirm, isDanger) {
     $("modalTitle").textContent = title;
     $("modalBody").textContent = body;
+    var confirmBtn = $("modalConfirm");
+    if (confirmBtn) confirmBtn.className = isDanger ? "coui-danger-btn" : "coui-primary-btn";
     modalCallback = onConfirm || null;
-    $("modalBackdrop").hidden = false;
-    syncScrollLock();
+    openSheetMask("modalBackdrop", "modalSheet");
   }
 
   function closeModal() {
-    $("modalBackdrop").hidden = true;
     modalCallback = null;
-    syncScrollLock();
+    closeSheetMask("modalBackdrop", "modalSheet");
   }
 
   function setSwitch(id, on) {
@@ -497,18 +574,18 @@
     var el = $(pillId);
     if (!el) return;
     var forcedOff = (disActive === "1" && disVal === "1");
-    el.className = "node-pill";
+    el.className = "mini-tag";
     if (forcedOff) {
-      el.classList.add("warn");
+      el.classList.add("amber");
       el.textContent = enabled ? "节点仍禁用(待同步)" : "节点已禁用";
     } else if (!enabled && isHt) {
-      el.classList.add("warn");
+      el.classList.add("amber");
       el.textContent = "高温放行(延迟生效)";
     } else if (!enabled) {
-      el.classList.add("offline");
+      el.classList.add("gray");
       el.textContent = "节点未禁用(待同步)";
     } else {
-      el.classList.add("ok");
+      el.classList.add("green");
       el.textContent = "节点已放行";
     }
   }
@@ -516,26 +593,26 @@
   function updateHookNodePill(pillId, cfgOn, kernelOn, hookLoaded, isHt) {
     var el = $(pillId);
     if (!el) return;
-    el.className = "node-pill";
+    el.className = "mini-tag";
     if (!hookLoaded) {
-      el.classList.add("offline");
+      el.classList.add("gray");
       el.textContent = "模块未加载";
     } else if (kernelOn) {
       if (cfgOn) {
-        el.classList.add("ok");
+        el.classList.add("green");
         el.textContent = "内核生效中";
       } else {
-        el.classList.add("warn");
+        el.classList.add("amber");
         el.textContent = "待释放关闭";
       }
     } else if (cfgOn && isHt) {
-      el.classList.add("warn");
+      el.classList.add("amber");
       el.textContent = "高温已暂关";
     } else if (cfgOn) {
-      el.classList.add("offline");
+      el.classList.add("gray");
       el.textContent = "待接管启用";
     } else {
-      el.classList.add("offline");
+      el.classList.add("gray");
       el.textContent = "未启用";
     }
   }
@@ -600,24 +677,24 @@
   function updateWarmNodePill(pillId, d, isHt) {
     var el = $(pillId);
     if (!el) return;
-    el.className = "node-pill";
+    el.className = "mini-tag";
     if (!d || d.HOOK_LOADED !== "1") {
-      el.classList.add("offline");
+      el.classList.add("gray");
       el.textContent = "模块未加载";
       return;
     }
     var ws = parseWarmStat(d);
     if (ws.valid && !ws.uOk && !ws.pOk) {
-      el.classList.add("warn");
+      el.classList.add("amber");
       el.textContent = "探针未注册";
     } else if (d.WARM_HOOK === "1") {
-      el.classList.add("ok");
+      el.classList.add("green");
       el.textContent = (ws.uAct || ws.pAct) ? "已升至 50.0°C" : "已开启待捕获";
     } else if (isHt) {
-      el.classList.add("warn");
+      el.classList.add("amber");
       el.textContent = "高温已恢复";
     } else {
-      el.classList.add("offline");
+      el.classList.add("gray");
       el.textContent = "待插电自动启用";
     }
   }
@@ -684,12 +761,22 @@
     lastNoticeKey = key;
 
     var host = $("notices");
+    var tuningHost = $("tuningNotices");
     if (!host) return;
-    var frag = document.createDocumentFragment();
-    function pushNotice(kind, text) { frag.appendChild(createNoticeEl(kind, text)); }
+    var items = [];
+    function pushNotice(kind, text) { items.push([kind, text]); }
+    function mountNotices(target) {
+      if (!target) return;
+      var frag = document.createDocumentFragment();
+      for (var ni = 0; ni < items.length; ni++) {
+        frag.appendChild(createNoticeEl(items[ni][0], items[ni][1]));
+      }
+      target.replaceChildren(frag);
+    }
     if (!hasK) {
       pushNotice("warn", "当前处于浏览器预览或非 KernelSU 环境，无法执行 root 读取与控制操作。");
-      host.replaceChildren(frag);
+      mountNotices(host);
+      mountNotices(tuningHost);
       return;
     }
     if (d.MOD_DISABLED === "1") {
@@ -728,7 +815,8 @@
         pushNotice("warn", "当前协议与配置不一致，需重新拔插生效（当前仍为 " + curProtoName + "）。");
       }
     }
-    host.replaceChildren(frag);
+    mountNotices(host);
+    mountNotices(tuningHost);
   }
 
   function renderStatus(d) {
@@ -754,7 +842,8 @@
 
     state.status = d;
     if ($("modelText") && d.DEVICE_MODEL) $("modelText").textContent = d.DEVICE_MODEL;
-    $("verText").textContent = d.MOD_VERSION || "—";
+    if ($("verText")) $("verText").textContent = d.MOD_VERSION || "—";
+    if ($("topBadge")) $("topBadge").textContent = d.MOD_VERSION ? ("cvchg " + d.MOD_VERSION) : "cvchg";
     if ($("diagDeviceSub")) {
       var parts = [];
       if (d.KMI_KEY && d.KMI_KEY !== "unknown") parts.push(d.KMI_KEY);
@@ -764,9 +853,12 @@
     }
 
     var ph = PHASE_MAP[d.CTL_PHASE] || { text: d.CTL_PHASE || "未知", cls: "offline" };
-    var pill = $("phasePill");
-    pill.className = "status-pill " + (ph.cls || "");
-    $("phaseText").textContent = ph.text;
+    var circleCls = ph.cls === "ok" ? "ok"
+      : (ph.cls === "warn" ? "warn"
+        : (ph.cls === "danger" ? "err"
+          : (ph.cls === "offline" ? "idle" : "blue")));
+    if ($("heroCircle")) $("heroCircle").className = "status-circle " + circleCls;
+    if ($("phaseText")) $("phaseText").textContent = ph.text;
 
     renderNotices(d);
 
@@ -851,24 +943,24 @@
     if ($("shellInjectSwitch")) $("shellInjectSwitch").disabled = !shNodeOk;
     if ($("shellInjectPill")) {
       var shEl = $("shellInjectPill");
-      shEl.className = "node-pill";
+      shEl.className = "mini-tag";
       if (!shNodeOk) {
-        shEl.classList.add("offline");
+        shEl.classList.add("gray");
         shEl.textContent = "节点不可用";
       } else if (d.SHELL_INJECT_ACTIVE === "1") {
-        shEl.classList.add("ok");
+        shEl.classList.add("green");
         shEl.textContent = "注入中 " + (num(d.CFG_SHELL_TEMP_INJECT_VAL, 360) / 10).toFixed(1) + "°C";
       } else if (shInjOn && isHt) {
-        shEl.classList.add("warn");
+        shEl.classList.add("amber");
         shEl.textContent = "高温已还原";
       } else if (shInjOn && isBypass) {
-        shEl.classList.add("warn");
+        shEl.classList.add("amber");
         shEl.textContent = "旁路已还原";
       } else if (shInjOn) {
-        shEl.classList.add("offline");
+        shEl.classList.add("gray");
         shEl.textContent = "待插电启用";
       } else {
-        shEl.classList.add("offline");
+        shEl.classList.add("gray");
         shEl.textContent = "未启用";
       }
     }
@@ -878,21 +970,21 @@
     if ($("bypassBuckSwitch")) $("bypassBuckSwitch").disabled = !bbNodeOk;
     if ($("bypassBuckPill")) {
       var bbEl = $("bypassBuckPill");
-      bbEl.className = "node-pill";
+      bbEl.className = "mini-tag";
       if (!bbNodeOk) {
-        bbEl.classList.add("offline");
+        bbEl.classList.add("gray");
         bbEl.textContent = "节点不可用";
       } else if (d.PLC_FORCE_BUCK_ACTIVE === "1") {
-        bbEl.classList.add("ok");
+        bbEl.classList.add("green");
         bbEl.textContent = isBypass ? "旁路 Buck 生效" : "内核已就绪";
       } else if (bbOn && isHt) {
-        bbEl.classList.add("warn");
+        bbEl.classList.add("amber");
         bbEl.textContent = "高温已还原";
       } else if (bbOn) {
-        bbEl.classList.add("offline");
+        bbEl.classList.add("gray");
         bbEl.textContent = "待服务同步";
       } else {
-        bbEl.classList.add("offline");
+        bbEl.classList.add("gray");
         bbEl.textContent = "未启用";
       }
     }
@@ -1116,15 +1208,34 @@
     return false;
   }
 
+  function updateSavePill() {
+    var on = !!state.dirty;
+    var actions = $("topActions");
+    var grp = $("topBtnGroup");
+    var saveGrp = $("topSaveGroup");
+    var discBtn = $("discardBtn");
+    var saveBtn = $("saveConfBtn");
+    if (!grp || !saveGrp) return;
+    if (on && saveGrp.offsetWidth > 0) {
+      grp.style.setProperty("--save-shift", (saveGrp.offsetWidth + 6) + "px");
+    }
+    if (!on) blurIfInside(saveGrp);
+    if (actions) actions.classList.toggle("has-save", on);
+    grp.classList.toggle("has-save", on);
+    saveGrp.setAttribute("aria-hidden", on ? "false" : "true");
+    if (discBtn) {
+      discBtn.tabIndex = on ? 0 : -1;
+      discBtn.disabled = !on || state.busy;
+    }
+    if (saveBtn) {
+      saveBtn.tabIndex = on ? 0 : -1;
+      saveBtn.disabled = !on || state.busy;
+    }
+  }
+
   function setDirty(on) {
     state.dirty = !!on;
-    var bar = $("saveBar");
-    if (bar) bar.classList.toggle("dirty", !!on);
-    var toastEl = $("toast");
-    if (toastEl) toastEl.classList.toggle("above-save", !!on);
-    $("dirtyText").textContent = on ? "有未保存的参数更改" : "参数已同步";
-    $("discardBtn").disabled = !on;
-    $("saveConfBtn").disabled = !on;
+    updateSavePill();
   }
 
   async function loadStatus(force) {
@@ -1140,8 +1251,8 @@
       if (isCmdOk(res, kv)) {
         renderStatus(kv);
       } else {
-        $("phasePill").className = "status-pill offline";
-        $("phaseText").textContent = hasKsu() ? "读取失败" : "预览模式";
+        if ($("heroCircle")) $("heroCircle").className = hasKsu() ? "status-circle err" : "status-circle warn";
+        if ($("phaseText")) $("phaseText").textContent = hasKsu() ? "读取失败" : "预览模式";
         renderNotices({});
       }
     } finally {
@@ -1231,7 +1342,7 @@
       lastNodesKey = "";
       nodeRowRefs = [];
       var empty = document.createElement("div");
-      empty.className = "empty-tip";
+      empty.className = "vot-empty";
       empty.textContent = "未能读取节点信息";
       host.replaceChildren(empty);
       return;
@@ -1253,8 +1364,15 @@
       for (var k = 0; k < rows.length; k++) {
         var row = document.createElement("div");
         row.className = "node-item";
+        var left = document.createElement("div");
+        left.className = "node-left";
         var nEl = document.createElement("span");
         nEl.className = "node-name";
+        var fTag = document.createElement("span");
+        fTag.className = "mini-tag blue";
+        fTag.textContent = "强控";
+        left.appendChild(nEl);
+        left.appendChild(fTag);
         var mEl = document.createElement("span");
         mEl.className = "node-meta";
         var pNode = document.createTextNode("");
@@ -1263,10 +1381,10 @@
         mEl.appendChild(pNode);
         mEl.appendChild(bEl);
         mEl.appendChild(sNode);
-        row.appendChild(nEl);
+        row.appendChild(left);
         row.appendChild(mEl);
         frag.appendChild(row);
-        nodeRowRefs.push({ row: row, nEl: nEl, pNode: pNode, bEl: bEl, sNode: sNode });
+        nodeRowRefs.push({ row: row, nEl: nEl, fTag: fTag, pNode: pNode, bEl: bEl, sNode: sNode });
       }
       host.replaceChildren(frag);
     }
@@ -1276,6 +1394,7 @@
       var ref = nodeRowRefs[m];
       ref.row.className = "node-item" + (item.forced ? " forced" : "");
       ref.nEl.textContent = item.name;
+      ref.fTag.hidden = !item.forced;
       ref.pNode.nodeValue = item.prefix;
       ref.bEl.textContent = item.bold;
       ref.sNode.nodeValue = item.suffix;
@@ -1302,7 +1421,7 @@
       textEl.setAttribute("x", "170");
       textEl.setAttribute("y", "78");
       textEl.setAttribute("text-anchor", "middle");
-      textEl.setAttribute("fill", "var(--mx-text-muted)");
+      textEl.setAttribute("fill", "var(--coui-text-muted)");
       textEl.setAttribute("font-size", "12");
       textEl.textContent = msg || "暂无充电会话记录";
       $("csvSvg").replaceChildren(textEl);
@@ -1359,19 +1478,17 @@
       for (i = 0; i < list.length; i++) {
         var nm = list[i][0], rows = list[i][1] || 0;
         var rowWrap = document.createElement("div");
-        rowWrap.className = "mx-opt-row";
+        rowWrap.className = "csv-opt-row";
         var btn = document.createElement("button");
         btn.type = "button";
-        btn.className = "mx-opt";
+        btn.className = "csv-opt";
         btn.setAttribute("role", "option");
         btn.setAttribute("data-v", nm);
         btn.setAttribute("aria-selected", nm === current ? "true" : "false");
-        btn.innerHTML = '<span class="mx-opt__check"><svg viewBox="0 0 26 26" aria-hidden="true">' +
-          '<path d="M5.061 13.464 L10.725 18.943 L20.429 7.429" fill="none" stroke="currentColor" ' +
-          'stroke-width="3.25" stroke-linecap="round" stroke-linejoin="round" pathLength="1"/></svg></span>' +
-          '<span class="mx-opt__text"><span class="mx-opt__title"></span><span class="mx-opt__summary"></span></span>';
-        btn.querySelector(".mx-opt__title").textContent = nm;
-        btn.querySelector(".mx-opt__summary").textContent = rows + " 行";
+        btn.innerHTML = '<span class="coui-radio" aria-hidden="true"></span>' +
+          '<span class="csv-opt__text"><span class="csv-opt__title"></span><span class="csv-opt__summary"></span></span>';
+        btn.querySelector(".csv-opt__title").textContent = nm;
+        btn.querySelector(".csv-opt__summary").textContent = rows + " 行";
         btn.addEventListener("click", function () {
           var v = this.getAttribute("data-v");
           var sel = $("csvSelect");
@@ -1382,7 +1499,7 @@
         });
         var delBtn = document.createElement("button");
         delBtn.type = "button";
-        delBtn.className = "mx-opt__del";
+        delBtn.className = "csv-opt__del";
         delBtn.setAttribute("data-del", nm);
         delBtn.setAttribute("aria-label", "删除 " + nm);
         delBtn.setAttribute("title", "删除此记录");
@@ -1418,7 +1535,7 @@
     var cur = sel ? sel.value : "";
     var box = $("csvOptions");
     if (!box) return;
-    var opts = box.querySelectorAll(".mx-opt");
+    var opts = box.querySelectorAll(".csv-opt");
     for (var i = 0; i < opts.length; i++) {
       opts[i].setAttribute("aria-selected", opts[i].getAttribute("data-v") === cur ? "true" : "false");
     }
@@ -1426,46 +1543,20 @@
   }
 
   function openCsvSheet() {
-    if (csvSheetBusy) return;
     var layer = $("csvSheet");
     if (!layer || !$("csvOptions").children.length) { toast("暂无充电会话记录"); return; }
-    var sheet = layer.querySelector(".mx-sheet");
-    if (csvSheetTimer) { clearTimeout(csvSheetTimer); csvSheetTimer = null; }
-    layer.classList.remove("is-open");
-    sheet.classList.remove("is-in", "is-out");
     markCsvSelected();
-    layer.hidden = false;
-    $("csvSelectTrigger").setAttribute("aria-expanded", "true");
-    syncScrollLock();
-    var started = false;
-    function startAnim() {
-      if (started) return;
-      started = true;
-      layer.classList.add("is-open");
-      sheet.classList.add("is-in");
+    if ($("csvSelectTrigger")) $("csvSelectTrigger").setAttribute("aria-expanded", "true");
+    openSheetMask("csvSheet", "csvSheetPanel");
+    requestAnimationFrame(function () {
       var cur = $("csvOptions").querySelector('[aria-selected="true"]');
       if (cur && cur.scrollIntoView) cur.scrollIntoView({ block: "center" });
-    }
-    requestAnimationFrame(function () { requestAnimationFrame(startAnim); });
-    csvSheetTimer = setTimeout(startAnim, 32);
+    });
   }
 
   function closeCsvSheet() {
-    var layer = $("csvSheet");
-    if (!layer || layer.hidden || csvSheetBusy) return;
-    csvSheetBusy = true;
-    if (csvSheetTimer) { clearTimeout(csvSheetTimer); csvSheetTimer = null; }
-    var sheet = layer.querySelector(".mx-sheet");
-    sheet.classList.remove("is-in");
-    sheet.classList.add("is-out");
-    layer.classList.remove("is-open");
-    setTimeout(function () {
-      layer.hidden = true;
-      sheet.classList.remove("is-out");
-      if ($("csvSelectTrigger")) $("csvSelectTrigger").setAttribute("aria-expanded", "false");
-      csvSheetBusy = false;
-      syncScrollLock();
-    }, 270);
+    closeSheetMask("csvSheet", "csvSheetPanel");
+    if ($("csvSelectTrigger")) $("csvSelectTrigger").setAttribute("aria-expanded", "false");
   }
 
   function renderCsvSelectFromLines(lines) {
@@ -1674,7 +1765,7 @@
     var g = document.createElementNS("http://www.w3.org/2000/svg", "g");
     g.setAttribute("id", "csvScrubGroup");
     var line = document.createElementNS("http://www.w3.org/2000/svg", "line");
-    line.setAttribute("stroke", "var(--mx-text-muted)");
+    line.setAttribute("stroke", "var(--coui-text-muted)");
     line.setAttribute("stroke-width", "1.2");
     line.setAttribute("stroke-dasharray", "3 2");
     line.style.display = "none";
@@ -1685,7 +1776,7 @@
       var cir = document.createElementNS("http://www.w3.org/2000/svg", "circle");
       cir.setAttribute("r", "3.6");
       cir.setAttribute("fill", CSV_SERIES_META[i].color);
-      cir.setAttribute("stroke", "var(--mx-surface)");
+      cir.setAttribute("stroke", "var(--coui-card)");
       cir.setAttribute("stroke-width", "1.5");
       cir.style.display = "none";
       g.appendChild(cir);
@@ -1761,7 +1852,7 @@
     if (!points.length) {
       csvDetailPlot = null;
       csvScrubEls = null;
-      svg.innerHTML = '<text x="180" y="102" text-anchor="middle" fill="var(--mx-text-muted)" font-size="12">该会话暂无有效采样点</text>';
+      svg.innerHTML = '<text x="180" y="102" text-anchor="middle" fill="var(--coui-text-muted)" font-size="12">该会话暂无有效采样点</text>';
       updateCsvScrubVisual();
       return;
     }
@@ -1814,14 +1905,14 @@
     var html = [];
     for (var g2 = 0; g2 <= 4; g2++) {
       var gy = padT + (g2 / 4) * plotH;
-      html.push('<line x1="' + padL + '" y1="' + gy.toFixed(1) + '" x2="' + (W - padR) + '" y2="' + gy.toFixed(1) + '" stroke="var(--mx-border)" stroke-width="1"/>');
+      html.push('<line x1="' + padL + '" y1="' + gy.toFixed(1) + '" x2="' + (W - padR) + '" y2="' + gy.toFixed(1) + '" stroke="var(--coui-divider)" stroke-width="1"/>');
     }
     if (state.csvSeries.power) {
       for (var gl = 0; gl <= 4; gl++) {
         var lv = axP * (4 - gl) / 4;
-        html.push('<text x="' + (padL - 4) + '" y="' + (padT + (gl / 4) * plotH + 3).toFixed(1) + '" text-anchor="end" fill="var(--mx-text-muted)" font-size="9">' + Math.round(lv) + '</text>');
+        html.push('<text x="' + (padL - 4) + '" y="' + (padT + (gl / 4) * plotH + 3).toFixed(1) + '" text-anchor="end" fill="var(--coui-text-muted)" font-size="9">' + Math.round(lv) + '</text>');
       }
-      html.push('<text x="2" y="9" text-anchor="start" fill="var(--mx-text-muted)" font-size="9" font-weight="600">功率 W</text>');
+      html.push('<text x="2" y="9" text-anchor="start" fill="var(--coui-text-muted)" font-size="9" font-weight="600">功率 W</text>');
     }
 
     // 后端已按极值+事件保真降采样（<=160 点），前端直接全量绘制
@@ -1877,12 +1968,12 @@
 
     var xShort = (t1 - t0) < 120;
     var fmtX = function (ts) { var s = fmtClock(ts, false); return xShort ? s : s.slice(0, 5); };
-    html.push('<text x="' + padL + '" y="' + (H - 5) + '" text-anchor="start" fill="var(--mx-text-muted)" font-size="9.5">' + fmtX(t0) + '</text>');
+    html.push('<text x="' + padL + '" y="' + (H - 5) + '" text-anchor="start" fill="var(--coui-text-muted)" font-size="9.5">' + fmtX(t0) + '</text>');
     if (points.length > 2) {
       var midTs = useTs ? (t0 + (t1 - t0) * 0.5) : points[Math.floor(points.length / 2)].ts;
-      html.push('<text x="' + (padL + plotW / 2).toFixed(1) + '" y="' + (H - 5) + '" text-anchor="middle" fill="var(--mx-text-muted)" font-size="9.5">' + fmtX(midTs) + '</text>');
+      html.push('<text x="' + (padL + plotW / 2).toFixed(1) + '" y="' + (H - 5) + '" text-anchor="middle" fill="var(--coui-text-muted)" font-size="9.5">' + fmtX(midTs) + '</text>');
     }
-    html.push('<text x="' + (W - padR) + '" y="' + (H - 5) + '" text-anchor="end" fill="var(--mx-text-muted)" font-size="9.5">' + fmtX(t1) + '</text>');
+    html.push('<text x="' + (W - padR) + '" y="' + (H - 5) + '" text-anchor="end" fill="var(--coui-text-muted)" font-size="9.5">' + fmtX(t1) + '</text>');
 
     if ($("csvAxisNote")) {
       var parts = [];
@@ -1995,17 +2086,14 @@
     syncSeriesChipsUi();
     renderCsvDetailKpis(kv, detail.points);
     try { renderCsvDetailChart(); } catch (e) { csvDetailPlot = null; }
-    $("csvModalBackdrop").hidden = false;
-    syncScrollLock();
+    openSheetMask("csvModalBackdrop", "csvModalSheet");
   }
 
   function closeCsvModal() {
-    var bd = $("csvModalBackdrop");
-    if (bd) bd.hidden = true;
     csvScrubbing = false;
     scrubPending = false;
     if (csvDetailPlot) csvDetailPlot.rect = null;
-    syncScrollLock();
+    closeSheetMask("csvModalBackdrop", "csvModalSheet");
   }
 
   function scrubCsvAtClientX(clientX) {
@@ -2071,8 +2159,7 @@
     state.csvDetail = { file: filename, kv: kv, points: points };
     state.csvPoints = points;
     renderCsvChart(points);
-    var modal = $("csvModalBackdrop");
-    if (modal && !modal.hidden) {
+    if (isMaskOpen("csvModalBackdrop")) {
       openCsvModal();
     }
     return true;
@@ -2124,13 +2211,13 @@
           setBusy(false);
         }
       });
-    });
+    }, true);
   }
 
   function renderCsvChart(points) {
     var svg = $("csvSvg");
     if (!points.length) {
-      svg.innerHTML = '<text x="170" y="78" text-anchor="middle" fill="var(--mx-text-muted)" font-size="12">该会话暂无有效采样点</text>';
+      svg.innerHTML = '<text x="170" y="78" text-anchor="middle" fill="var(--coui-text-muted)" font-size="12">该会话暂无有效采样点</text>';
       return;
     }
     var W = 340, H = 150, padL = 8, padR = 8, padT = 10, padB = 14;
@@ -2157,71 +2244,56 @@
     }
 
     svg.innerHTML =
-      '<line x1="' + padL + '" y1="' + (H - padB) + '" x2="' + (W - padR) + '" y2="' + (H - padB) + '" stroke="var(--mx-divider)" stroke-width="1"/>' +
-      mkLine(vbats, minV, maxV, "var(--mx-green)") +
-      mkLine(temps, minT, maxT, "var(--mx-amber)") +
-      mkLine(pwrs, 0, maxP, "var(--mx-primary)");
+      '<line x1="' + padL + '" y1="' + (H - padB) + '" x2="' + (W - padR) + '" y2="' + (H - padB) + '" stroke="var(--coui-divider)" stroke-width="1"/>' +
+      mkLine(vbats, minV, maxV, "var(--coui-green)") +
+      mkLine(temps, minT, maxT, "var(--coui-amber)") +
+      mkLine(pwrs, 0, maxP, "var(--coui-primary)");
   }
 
   var TAB_NAMES = ["overview", "tuning", "diag"];
+  var TAB_IDS = ["tab-overview", "tab-tuning", "tab-diag"];
   var TAB_ORDER = { overview: 0, tuning: 1, diag: 2 };
-  var curIdx = 0, baseX = 0, slideTimer = 0, slideListener = null;
+  var curIdx = 0;
 
-  function clearSlideWait() {
-    if (slideTimer) { clearTimeout(slideTimer); slideTimer = 0; }
-    if (slideListener) {
-      var track = $("mxTrack");
-      if (track) track.removeEventListener("transitionend", slideListener);
-      slideListener = null;
+  function setDockPillPosition(idx, dragOffsetPx) {
+    var pill = $("dockPill");
+    if (!pill) return;
+    if (typeof dragOffsetPx === "number") {
+      pill.style.transform = "translate3d(" + dragOffsetPx.toFixed(1) + "px, 0, 0) scale(1.06)";
+    } else {
+      pill.style.transform = "translate3d(" + (idx * 100) + "%, 0, 0)";
     }
   }
 
-  function afterSlide(fn) {
-    clearSlideWait();
-    var track = $("mxTrack");
-    var done = false;
-    function run(e) {
-      if (e && e.target !== track) return;
-      if (done) return;
-      done = true;
-      clearSlideWait();
-      fn();
-    }
-    slideListener = run;
-    if (track) track.addEventListener("transitionend", run);
-    slideTimer = setTimeout(function () { run(); }, 460);
-  }
-
-  function applyTab(i) {
+  function applyTab(i, fromScrub) {
     i = Math.max(0, Math.min(TAB_NAMES.length - 1, i));
     curIdx = i;
     var tab = TAB_NAMES[i];
-    var track = $("mxTrack"), wrapEl = $("mxSwipe");
-    if (track) {
-      baseX = -(i * (wrapEl ? wrapEl.clientWidth : 0));
-      track.style.transform = "translate3d(" + baseX + "px,0,0)";
-    }
-    var panels = document.querySelectorAll(".tab-panel");
-    for (var k = 0; k < panels.length; k++) {
+    for (var k = 0; k < TAB_IDS.length; k++) {
+      var panel = $(TAB_IDS[k]);
+      if (!panel) continue;
       var on = k === i;
-      panels[k].classList.toggle("active", on);
-      if (on) { panels[k].removeAttribute("aria-hidden"); panels[k].removeAttribute("inert"); }
-      else { panels[k].setAttribute("aria-hidden", "true"); panels[k].setAttribute("inert", ""); }
+      if (!on) blurIfInside(panel);
+      panel.classList.toggle("active", on);
+      if (on) { panel.removeAttribute("aria-hidden"); panel.removeAttribute("inert"); }
+      else { panel.setAttribute("aria-hidden", "true"); panel.setAttribute("inert", ""); }
     }
-    var navs = document.querySelectorAll(".nav-item");
+    var navs = document.querySelectorAll(".dock-item");
     for (var j = 0; j < navs.length; j++) {
-      navs[j].classList.toggle("active", navs[j].getAttribute("data-tab") === tab);
+      var active = Number(navs[j].getAttribute("data-tab")) === i;
+      navs[j].classList.toggle("active", active);
+      navs[j].setAttribute("aria-selected", active ? "true" : "false");
     }
+    if (!fromScrub) setDockPillPosition(i);
     state.tab = tab;
-    clearSlideWait();
     if (tab === "overview") {
       if (state.csvLoaded) {
-        afterSlide(function () { try { renderCsvChart(state.csvPoints || []); } catch (e) {} });
+        requestAnimationFrame(function () { try { renderCsvChart(state.csvPoints || []); } catch (e) {} });
       } else {
-        afterSlide(function () { triggerLoadDiag(true); });
+        triggerLoadDiag(true);
       }
     } else if (tab === "diag") {
-      afterSlide(function () {
+      setTimeout(function () {
         if (state.tab !== "diag") return;
         if (state.csvLoaded) {
           loadNodes();
@@ -2229,86 +2301,105 @@
         } else {
           triggerLoadDiag(true);
         }
-      });
+      }, 120);
     }
   }
 
   function switchTab(tab) {
     if (TAB_ORDER[tab] === undefined || state.tab === tab) return;
-    applyTab(TAB_ORDER[tab]);
+    applyTab(TAB_ORDER[tab], false);
   }
 
-  function recalcBase() {
-    var track = $("mxTrack"), wrapEl = $("mxSwipe");
-    if (!track || !wrapEl) return;
-    baseX = -(curIdx * wrapEl.clientWidth);
-    track.style.transform = "translate3d(" + baseX + "px,0,0)";
-  }
-  window.addEventListener("resize", recalcBase);
+  /* OPCamera Pro 同款悬浮底栏：点击弹簧滑动 + 按住拖移跟手胶囊 + 原地淡入淡出 */
+  function initDockScrub() {
+    var dock = $("couiDock");
+    if (!dock) return;
+    var activePointer = null;
+    var startX = 0;
+    var isDragging = false;
+    var lastPointerTs = 0;
 
-  function bindSwipe() {
-    var wrap = $("mxSwipe"), track = $("mxTrack");
-    if (!wrap || !track) return;
-    var N = TAB_NAMES.length, sx = 0, sy = 0, dx = 0, axis = null, dragging = false, raf2 = 0;
-    function paint() { raf2 = 0; track.style.transform = "translate3d(" + (baseX + dx) + "px,0,0)"; }
-    function sched() { if (!raf2) raf2 = requestAnimationFrame(paint); }
-    wrap.addEventListener("touchstart", function (e) {
-      if (e.touches.length !== 1 || document.documentElement.classList.contains("modal-open")) return;
-      sx = e.touches[0].clientX; sy = e.touches[0].clientY;
-      dx = 0; axis = null; dragging = true;
-      baseX = -(curIdx * (wrap.clientWidth || 0));
-      if (raf2) { cancelAnimationFrame(raf2); raf2 = 0; }
-    }, { passive: true });
-    wrap.addEventListener("touchmove", function (e) {
-      if (!dragging || e.touches.length !== 1) return;
-      if (axis === "v") return;
-      var mx = e.touches[0].clientX - sx, my = e.touches[0].clientY - sy;
-      if (axis === null) {
-        var amx = Math.abs(mx), amy = Math.abs(my);
-        if (amy > 8 && amy >= amx) { axis = "v"; return; }
-        if (amx <= 10 || amx <= amy * 1.15) return;
-        axis = "h";
-        track.classList.add("is-dragging");
+    function getMetrics(clientX) {
+      var rect = dock.getBoundingClientRect();
+      var pad = 5;
+      var innerW = Math.max(1, rect.width - pad * 2);
+      var slotW = innerW / 3;
+      var relX = clientX - rect.left - pad;
+      var clampedX = Math.max(0, Math.min(innerW - 1, relX));
+      var targetIdx = Math.min(2, Math.floor(clampedX / slotW));
+      var pillLeft = Math.max(0, Math.min(innerW - slotW, relX - slotW / 2));
+      return { targetIdx: targetIdx, pillLeft: pillLeft, rect: rect };
+    }
+
+    function updateFromClientX(clientX) {
+      var m = getMetrics(clientX);
+      setDockPillPosition(m.targetIdx, m.pillLeft);
+      if (m.targetIdx !== curIdx) {
+        applyTab(m.targetIdx, true);
       }
-      if (e.cancelable) e.preventDefault();
-      var d = mx;
-      if ((curIdx === 0 && d > 0) || (curIdx === N - 1 && d < 0)) d /= 3;
-      dx = d; sched();
-    }, { passive: false });
-    function end() {
-      if (!dragging) return;
-      var wasH = axis === "h";
-      dragging = false; axis = null;
-      if (raf2) { cancelAnimationFrame(raf2); raf2 = 0; }
-      if (!wasH) return;
-      track.classList.remove("is-dragging");
-      var w = wrap.clientWidth || 0;
-      var th = w ? Math.min(w * 0.22, 96) : 64;
-      var next = curIdx;
-      if (dx < -th && curIdx < N - 1) next = curIdx + 1;
-      else if (dx > th && curIdx > 0) next = curIdx - 1;
-      dx = 0;
-      track.style.transform = "translate3d(" + baseX + "px,0,0)";
-      if (next !== curIdx) applyTab(next);
     }
-    wrap.addEventListener("touchend", end, { passive: true });
-    wrap.addEventListener("touchcancel", end, { passive: true });
-  }
 
-  // Android WebView 对非 <a> 元素的 :active 不即时生效，补 is-pressed
-  (function bindNavPress() {
-    var items = document.querySelectorAll(".nav-item");
-    for (var i = 0; i < items.length; i++) {
-      (function (btn) {
-        function on() { btn.classList.add("is-pressed"); }
-        function off() { btn.classList.remove("is-pressed"); }
-        btn.addEventListener("pointerdown", on, { passive: true });
-        ["pointerup", "pointercancel", "pointerleave", "blur"].forEach(function (t) {
-          btn.addEventListener(t, off, { passive: true });
-        });
-      })(items[i]);
+    function resetPointer() {
+      activePointer = null;
+      isDragging = false;
+      dock.classList.remove("scrubbing");
     }
-  })();
+
+    dock.addEventListener("pointerdown", function (e) {
+      if (activePointer !== null) return;
+      if (e.button !== 0 && e.pointerType === "mouse") return;
+      activePointer = e.pointerId;
+      startX = e.clientX;
+      isDragging = false;
+      try { dock.setPointerCapture(e.pointerId); } catch (_err) {}
+    });
+
+    dock.addEventListener("pointermove", function (e) {
+      if (e.pointerId !== activePointer) return;
+      if (!isDragging) {
+        if (Math.abs(e.clientX - startX) < 6) return;
+        isDragging = true;
+        dock.classList.add("scrubbing");
+      }
+      updateFromClientX(e.clientX);
+    });
+
+    dock.addEventListener("pointerup", function (e) {
+      if (e.pointerId !== activePointer) return;
+      lastPointerTs = Date.now();
+      if (isDragging) {
+        updateFromClientX(e.clientX);
+        resetPointer();
+        setDockPillPosition(curIdx);
+      } else {
+        var m = getMetrics(e.clientX);
+        var insideY = e.clientY >= m.rect.top - 16 && e.clientY <= m.rect.bottom + 16;
+        resetPointer();
+        if (insideY) applyTab(m.targetIdx, false);
+      }
+    });
+
+    dock.addEventListener("pointercancel", function () {
+      if (activePointer === null) return;
+      resetPointer();
+      setDockPillPosition(curIdx);
+    });
+    dock.addEventListener("lostpointercapture", function () {
+      if (activePointer === null) return;
+      resetPointer();
+      setDockPillPosition(curIdx);
+    });
+
+    var items = document.querySelectorAll(".dock-item");
+    for (var i = 0; i < items.length; i++) {
+      items[i].addEventListener("click", function () {
+        if (Date.now() - lastPointerTs < 350) return;
+        applyTab(Number(this.getAttribute("data-tab")), false);
+      });
+    }
+
+    setDockPillPosition(0);
+  }
 
   function tryFullscreen() {
     try {
@@ -2343,9 +2434,12 @@
       root.classList.add("theme-switching");
       root.setAttribute("data-theme", next);
       void root.offsetHeight;
-      root.classList.remove("theme-switching");
+      requestAnimationFrame(function () {
+        requestAnimationFrame(function () {
+          root.classList.remove("theme-switching");
+        });
+      });
       try { window.localStorage && window.localStorage.setItem("cvchg_theme", next); } catch (e) {}
-      toast(next === "dark" ? "已切换暗色主题" : "已切换亮色主题");
     });
   }
 
@@ -2358,14 +2452,6 @@
       panel.addEventListener("input", syncDirty, true);
       panel.addEventListener("change", syncDirty, true);
     })();
-
-    // 底部导航
-    var navs = document.querySelectorAll(".nav-item");
-    for (var i = 0; i < navs.length; i++) {
-      navs[i].addEventListener("click", function () {
-        switchTab(this.getAttribute("data-tab"));
-      });
-    }
 
     onEl("refreshBtn", "click", function () {
       if (state.busy) return;
@@ -2486,7 +2572,8 @@
                 setDirty(isFormDirty());
               }
             );
-          }
+          },
+          true
         );
         return;
       }
@@ -2554,7 +2641,7 @@
             await loadStatus(true);
           } finally { setBusy(false); }
         });
-      });
+      }, true);
     });
 
     onEl("clearNodesBtn", "click", function () {
@@ -2604,7 +2691,7 @@
             await loadStatus(true);
           } finally { setBusy(false); }
         });
-      });
+      }, true);
     });
 
     onEl("inWarnZone", "input", function () {
@@ -2709,7 +2796,7 @@
         setSwitch("unlockHvSwitch", true);
         var hvInputs = $("hvFields").querySelectorAll("input");
         for (var i = 0; i < hvInputs.length; i++) hvInputs[i].disabled = false;
-      });
+      }, true);
     });
 
     // Tab 1 CSV 选择、详情分析、导出与删除
@@ -2721,8 +2808,9 @@
       if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openCsvSheet(); }
     });
     onEl("csvSheet", "click", function (e) {
-      if (e.target.hasAttribute("data-close")) closeCsvSheet();
+      if (e.target === $("csvSheet")) closeCsvSheet();
     });
+    onEl("csvSheetCloseBtn", "click", closeCsvSheet);
 
     onEl("csvChartTrigger", "click", openCsvModal);
     onEl("csvChartTrigger", "keydown", function (e) {
@@ -2797,9 +2885,9 @@
     document.addEventListener("keydown", function (e) {
       if (e.key === "Escape") {
         // 按 z-index 从顶到底依次关闭：确认弹窗 -> 会话选择器 -> CSV 详情弹窗
-        if (!$("modalBackdrop").hidden) { closeModal(); return; }
-        if ($("csvSheet") && !$("csvSheet").hidden) { closeCsvSheet(); return; }
-        if (!$("csvModalBackdrop").hidden) closeCsvModal();
+        if (isMaskOpen("modalBackdrop")) { closeModal(); return; }
+        if (isMaskOpen("csvSheet")) { closeCsvSheet(); return; }
+        if (isMaskOpen("csvModalBackdrop")) closeCsvModal();
       }
     });
 
@@ -2857,6 +2945,11 @@
         try { cb(); } catch (e) { console.error(e); }
       }
     });
+
+    // COUI 底部弹窗下拉手势关闭
+    bindSheetDragDismiss("modalDragZone", "modalSheet", "modalBackdrop", closeModal);
+    bindSheetDragDismiss("csvSheetDragZone", "csvSheetPanel", "csvSheet", closeCsvSheet);
+    bindSheetDragDismiss("csvModalDragZone", "csvModalSheet", "csvModalBackdrop", closeCsvModal);
   }
 
   document.addEventListener("pointerdown", function once() {
@@ -2865,8 +2958,8 @@
   }, { passive: true });
 
   initTheme();
+  initDockScrub();
   bindEvents();
-  bindSwipe();
   loadStatus(true).catch(function () {});
   setInterval(function () {
     if (!document.hidden) loadStatus(false);
