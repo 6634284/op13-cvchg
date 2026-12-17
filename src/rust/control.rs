@@ -448,7 +448,16 @@ impl PidState {
         let deriv = (error - self.last_error) * 10_000 / deriv_dt;
         self.last_error = error;
 
-        let p = cfg.kp * error + cfg.ki * self.integral + cfg.kd * deriv;
+        // Below WARN_ZONE (including one-step upward extrapolation), ignore negative KD
+        // braking caused by normal battery IR voltage rise during initial ramp.
+        let suppress_neg_deriv =
+            vbat_mv < eff.warn && vbat_mv + gauge.dv_mv.max(0) < eff.warn;
+        let eff_deriv = if suppress_neg_deriv && deriv < 0 {
+            0
+        } else {
+            deriv
+        };
+        let p = cfg.kp * error + cfg.ki * self.integral + cfg.kd * eff_deriv;
         let mut adjust = if p > 0 {
             1
         } else if p < 0 {
@@ -501,9 +510,46 @@ impl PidState {
             t.max(0)
         };
 
+        let pps_low_v_fast = chgtype == 8
+            && !discharging
+            && !cv_only
+            && cfg.ramp_coarse_ma > 0
+            && !gauge.slow_mode
+            && vbat_mv < eff.setpoint - 220
+            && soc < 75;
+        let pps_mid_v_hold = chgtype == 8
+            && !discharging
+            && !cv_only
+            && cfg.ramp_coarse_ma > 0
+            && !gauge.slow_mode
+            && !pps_low_v_fast
+            && vbat_mv < eff.warn;
+        let pps_hyst = if chgtype == 8 && vbat_mv < eff.warn && !gauge.slow_mode {
+            150
+        } else {
+            0
+        };
+        let pps_hold_floor = if pps_low_v_fast {
+            ibat_ma + 450
+        } else if pps_mid_v_hold {
+            ibat_ma + 250
+        } else {
+            i64::MAX
+        };
+        let pps_hold = adjust > 0
+            && pps_env > 0
+            && target_current <= pps_env + pps_hyst
+            && (((pps_low_v_fast || pps_mid_v_hold) && target_current >= pps_hold_floor)
+                || (pps_hyst > 0 && target_current >= pps_env));
+
         if cv_only && target_current < 300 && vbat_mv < eff.setpoint && adjust == 0 {
             target_current = clamp_target(300);
             should_write = target_current != last_written_ma;
+        } else if pps_hold {
+            // Keep PPS_CURR steady while the kernel steps VBUS +40mV/500ms
+            // (now_curr == target_curr gate), while still honoring thermal/cap ceilings.
+            target_current = target_current.min(ceiling).min(cap_current).max(0);
+            should_write = last_written_ma < 0 || target_current != last_written_ma;
         } else if adjust != 0 {
             let mut coarse_ok = false;
             let mut coarse_step = cfg.ramp_coarse_ma;
@@ -521,13 +567,16 @@ impl PidState {
                             coarse_ok = true;
                         }
                     } else if vbat_mv < eff.setpoint - 220 && soc < 75 {
-                        coarse_step = coarse_step.min(300);
+                        coarse_step = (coarse_step * 2).min(1000);
                         coarse_ok = true;
                     } else if vbat_mv < eff.warn {
-                        coarse_step = coarse_step.min(200);
+                        coarse_step = coarse_step.min(250);
                         coarse_ok = true;
                     }
                 } else if vbat_mv < eff.setpoint - 120 {
+                    coarse_ok = true;
+                } else if vbat_mv < eff.warn {
+                    coarse_step = (coarse_step / 2).max(100);
                     coarse_ok = true;
                 }
             }
@@ -551,7 +600,7 @@ impl PidState {
             }
             target_current = clamp_target(target_current);
             should_write = target_current != last_written_ma;
-        } else if pps_env > 0 && target_current > pps_env {
+        } else if pps_env > 0 && target_current > pps_env + pps_hyst {
             target_current = clamp_target(pps_env);
             should_write = target_current != last_written_ma;
         } else if last_written_ma < 0 {
@@ -609,10 +658,12 @@ pub fn compute_pps_envelope(
     }
     let mut env = if gauge.slow_mode {
         ibat_ma + 300
+    } else if vbat_mv < eff.setpoint - 220 && soc < 75 {
+        ibat_ma + 1000
     } else {
         ibat_ma + 500
     };
-    let min_floor = if vbat_mv >= 4300 || soc >= 75 {
+    let min_floor = if vbat_mv >= eff.setpoint - 250 || soc >= 75 {
         1200
     } else {
         1500
@@ -621,6 +672,17 @@ pub fn compute_pps_envelope(
         env = min_floor;
     }
     env
+}
+
+/// High-risk ENGAGE gate: clear gauge freshness when starting at high voltage/SOC or zero/negative current.
+pub fn should_conservative_engage(
+    eff: &EffThresholds,
+    vbat_mv: i64,
+    ibat_ma: i64,
+    soc: i64,
+    discharging: bool,
+) -> bool {
+    ibat_ma <= 0 || discharging || vbat_mv >= eff.setpoint - 220 || soc >= 75
 }
 
 /// File metadata fingerprint `(mtime_sec, mtime_nsec, size)` for zero-cost config hot-reload.
@@ -2693,10 +2755,22 @@ impl Controller {
                 self.last_timer_reset_ms = now_eng;
                 self.gauge.engage_ms = now_eng;
                 self.gauge.rearm_ms = 0;
-                self.gauge.fresh = false;
-                self.gauge.seen_fresh = false;
                 self.gauge.stale = false;
                 self.gauge.slow_mode = false;
+                if should_conservative_engage(
+                    &self.eff,
+                    self.batt.vbat_mv,
+                    self.batt.ibat_ma,
+                    self.batt.ui_soc,
+                    self.batt.discharging,
+                ) {
+                    self.gauge.fresh = false;
+                    self.gauge.seen_fresh = false;
+                } else {
+                    // Low-V/low-SOC with positive current: allow coarse ramp on tick-1 ENGAGE
+                    // (stale >= 2.5s still gates raise if gauge stops updating).
+                    self.gauge.seen_fresh = true;
+                }
                 if self.dropped_to_5v {
                     self.dropped_to_5v = false;
                     self.thermal.reset_window(self.batt.batt_temp, now_eng);

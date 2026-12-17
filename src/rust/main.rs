@@ -101,7 +101,8 @@ mod tests {
     };
     use crate::control::{
         compute_eff_thresholds, compute_eff_thresholds_with_ladder, compute_pps_envelope,
-        file_meta_sig, GaugeTracker, PidState, ThermalState, PPS_SAFE_CLAMP_NO_LADDER_MV,
+        file_meta_sig, should_conservative_engage, GaugeTracker, PidState, ThermalState,
+        PPS_SAFE_CLAMP_NO_LADDER_MV,
     };
     use crate::device::{
         check_platform_support, find_elf64_defined_symbols, lookup_profile, parse_kmi_key,
@@ -963,5 +964,163 @@ mod tests {
         assert!(cgroup_needs_detach("4:freezer:/apps/uid_10321\n0::/\n"));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_ufcs_ramp_suppresses_low_v_kd_and_mid_coarse() {
+        let cfg = Config::default();
+        assert_eq!(cfg.ramp_coarse_below_pct, 100);
+        let eff = compute_eff_thresholds(&cfg, 15);
+        assert_eq!(eff.setpoint, 4560);
+        assert_eq!(eff.warn, 4500);
+
+        // 100W UFCS: normal IR voltage jump (+43mV at 4065 -> 4108mV) must NOT be killed to adj=0.
+        let mut g = GaugeTracker::default();
+        g.update(4065, 2059, 1000);
+        g.update(4108, 2793, 2006);
+        let mut pid = PidState {
+            integral: 200,
+            last_error: eff.setpoint - 4065,
+            ..PidState::default()
+        };
+        let out = pid.step(
+            &cfg, &eff, &g, 15, 4108, 2793, 48, false, false, 9100, 9100, 1006, 0, 3108, 3108,
+        );
+        assert_eq!(out.adjust, 1);
+        assert_eq!(out.target_current, 3608);
+        assert!(out.should_write);
+
+        // UFCS mid-coarse zone (eff.setpoint - 120 <= vbat < eff.warn): steps by half coarse_ma (+250mA)
+        // even when target >= 85% cap (e.g. 8108 -> 8358mA).
+        g.update(4454, 8124, 3006);
+        pid.last_error = eff.setpoint - 4448;
+        let out_mid = pid.step(
+            &cfg, &eff, &g, 15, 4454, 8124, 49, false, false, 9100, 9100, 1000, 0, 8108, 8108,
+        );
+        assert_eq!(out_mid.adjust, 1);
+        assert_eq!(out_mid.target_current, 8358);
+        assert!(out_mid.should_write);
+
+        // Near WARN_ZONE: sharp upward jump whose extrapolation crosses eff.warn (4460 + 45 >= 4500)
+        // MUST re-enable full KD braking so overshoot is still prevented.
+        g.update(4460, 8400, 4006);
+        g.dv_mv = 45;
+        pid.last_error = eff.setpoint - 4415;
+        let out_brake = pid.step(
+            &cfg, &eff, &g, 15, 4460, 8400, 50, false, false, 9100, 9100, 1000, 0, 8600, 8600,
+        );
+        assert_eq!(out_brake.adjust, 0);
+        assert_eq!(out_brake.target_current, 8600);
+
+        // 33W UFCS (cap=3000): default 100% coarse threshold lets 2476 -> 2976 -> 3000 in 2 ticks.
+        let mut g33 = GaugeTracker::default();
+        g33.update(3901, 0, 1000);
+        g33.update(4079, 2476, 3000);
+        let mut pid33 = PidState::default();
+        let o1 = pid33.step(
+            &cfg, &eff, &g33, 15, 4079, 2476, 47, false, false, 3000, 3000, 1000, 0, 2476, 2476,
+        );
+        assert_eq!(o1.target_current, 2976);
+        let o2 = pid33.step(
+            &cfg, &eff, &g33, 15, 4082, 2600, 47, false, false, 3000, 3000, 1000, 0, o1.target_current,
+            o1.target_current,
+        );
+        assert_eq!(o2.target_current, 3000);
+    }
+
+    #[test]
+    fn test_pps_low_v_lookahead_hold_and_jitter_immunity() {
+        let cfg = Config::default();
+        let eff = compute_eff_thresholds(&cfg, 8);
+        let mut g = GaugeTracker::default();
+        g.update(3925, 171, 1000);
+        g.update(3978, 1376, 3000);
+        let mut pid = PidState::default();
+
+        // Low-V / low-SOC initial lookahead step: jumps straight to ibat + 1000 = 2376mA.
+        let env1 = compute_pps_envelope(&eff, &g, 8, 3978, 1376, 43, false, true);
+        assert_eq!(env1, 2376);
+        let o1 = pid.step(
+            &cfg, &eff, &g, 8, 3978, 1376, 43, false, false, 5000, 5000, 1000, env1, 1500, 1500,
+        );
+        assert_eq!(o1.target_current, 2376);
+        assert!(o1.should_write);
+
+        // Minor ibat downward jitter (1376 -> 1340, within 150mA hysteresis): MUST hold 2376 with no write.
+        g.update(3978, 1340, 4000);
+        let env_jit = compute_pps_envelope(&eff, &g, 8, 3978, 1340, 43, false, true);
+        assert_eq!(env_jit, 2340);
+        let o_jit = pid.step(
+            &cfg, &eff, &g, 8, 3978, 1340, 43, false, false, 5000, 5000, 1000, env_jit, 2376, 2376,
+        );
+        assert_eq!(o_jit.target_current, 2376);
+        assert!(!o_jit.should_write);
+
+        // While ibat climbs to 1850 (target 2376 >= 1850 + 450): still holds steady so kernel steps VBUS.
+        g.update(4015, 1850, 5000);
+        let env_climb = compute_pps_envelope(&eff, &g, 8, 4015, 1850, 44, false, true);
+        let o_hold = pid.step(
+            &cfg, &eff, &g, 8, 4015, 1850, 44, false, false, 5000, 5000, 1000, env_climb, 2376,
+            2376,
+        );
+        assert_eq!(o_hold.target_current, 2376);
+        assert!(!o_hold.should_write);
+
+        // Once ibat reaches 1950 (target 2376 < 1950 + 450): raises cleanly to next lookahead step 2950.
+        g.update(4026, 1950, 6000);
+        let env_next = compute_pps_envelope(&eff, &g, 8, 4026, 1950, 44, false, true);
+        assert_eq!(env_next, 2950);
+        let o_next = pid.step(
+            &cfg, &eff, &g, 8, 4026, 1950, 44, false, false, 5000, 5000, 1000, env_next, 2376,
+            2376,
+        );
+        assert_eq!(o_next.target_current, 2950);
+        assert!(o_next.should_write);
+
+        // Thermal ceiling drop during hold MUST immediately clamp and write (never delayed by hold).
+        let o_th = pid.step(
+            &cfg, &eff, &g, 8, 4026, 1950, 44, false, false, 5000, 2200, 1000, env_next, 2950,
+            2950,
+        );
+        assert_eq!(o_th.target_current, 2200);
+        assert!(o_th.should_write);
+    }
+
+    #[test]
+    fn test_pps_high_soc_slow_mode_and_warn_safety_regression() {
+        let cfg = Config::default();
+        let eff = compute_eff_thresholds(&cfg, 8);
+
+        // ENGAGE freshness policy: low-V/low-SOC positive current keeps freshness; high-V/high-SOC/0mA clears.
+        assert!(!should_conservative_engage(&eff, 3978, 1376, 43, false));
+        assert!(should_conservative_engage(&eff, 4224, 0, 80, false));
+        assert!(should_conservative_engage(&eff, 4340, 1500, 50, false));
+        assert!(should_conservative_engage(&eff, 4100, 1500, 75, false));
+        assert!(should_conservative_engage(&eff, 4100, 1500, 40, true));
+
+        // Entering WARN_ZONE (4495mV): ZERO hysteresis, immediately pulls target down to ibat + 250.
+        let mut g = GaugeTracker::default();
+        g.update(4490, 2700, 1000);
+        g.update(4498, 2700, 2000);
+        let env_warn = compute_pps_envelope(&eff, &g, 8, 4498, 2700, 70, false, true);
+        assert_eq!(env_warn, 2950);
+        let mut pid = PidState::default();
+        let o_warn = pid.step(
+            &cfg, &eff, &g, 8, 4498, 2700, 70, false, false, 5000, 5000, 1000, env_warn, 3050,
+            3050,
+        );
+        assert_eq!(o_warn.target_current, 2950);
+        assert!(o_warn.should_write);
+
+        // Slow-mode (5s gauge): tight +300mA low-V envelope with zero hysteresis.
+        g.slow_mode = true;
+        let env_slow = compute_pps_envelope(&eff, &g, 8, 4100, 2000, 45, false, true);
+        assert_eq!(env_slow, 2300);
+        let o_slow = pid.step(
+            &cfg, &eff, &g, 8, 4100, 2000, 45, false, false, 5000, 5000, 1000, env_slow, 2400,
+            2400,
+        );
+        assert_eq!(o_slow.target_current, 2300);
+        assert!(o_slow.should_write);
     }
 }

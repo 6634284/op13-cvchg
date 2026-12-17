@@ -115,7 +115,7 @@ impl Default for Config {
             kd: 6,
             term_curr: 1100,
             ramp_coarse_ma: 500,
-            ramp_coarse_below_pct: 85,
+            ramp_coarse_below_pct: 100,
             term_soc: 100,
             term_count: 3,
             gauge_rate: 1000,
@@ -314,7 +314,7 @@ impl Config {
             self.ramp_coarse_ma = 500;
         }
         if !(0..=100).contains(&self.ramp_coarse_below_pct) {
-            self.ramp_coarse_below_pct = 85;
+            self.ramp_coarse_below_pct = 100;
         }
         if self.fv_target < self.setpoint {
             self.fv_target = self.setpoint;
@@ -789,9 +789,9 @@ FAILSAFE_HOLD_TICKS=3
 # TIMER_RESET_VBAT_MARGIN=50
 
 # ---- 起始粗调爬升 ----
-# 目标电流低于 cap 的 RAMP_COARSE_BELOW_PCT% 且端压低于恒压目标 120mV 以上时，每拍步进 RAMP_COARSE_MA mA。
+# 目标电流低于 cap 的 RAMP_COARSE_BELOW_PCT% 且端压低于预警区时走粗调爬升（远低压全速 RAMP_COARSE_MA，接近预警区自动收半步）。
 # RAMP_COARSE_MA=500
-# RAMP_COARSE_BELOW_PCT=85
+# RAMP_COARSE_BELOW_PCT=100
 
 # ---- 进阶控制参数（PID / 满充终止 / 底层频率）----
 # KP=2
