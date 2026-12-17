@@ -45,6 +45,7 @@
     inset 0 1px 2px rgba(255, 255, 255, 0.65);
 
   --coui-card-shadow: 0 1px 10px rgba(0, 0, 0, 0.028);
+  --coui-scrim-bg: rgba(0, 0, 0, 0.34);
   --coui-radius: 24px;
   --top-inset: max(env(safe-area-inset-top, 0px), var(--window-inset-top, 0px));
   --bottom-inset: max(env(safe-area-inset-bottom, 0px), var(--window-inset-bottom, 0px));
@@ -91,6 +92,7 @@
       inset 0 -5px 8px -3px rgba(255, 255, 255, 0.085),
       inset 0 1px 2px rgba(255, 255, 255, 0.09);
     --coui-card-shadow: none;
+    --coui-scrim-bg: rgba(0, 0, 0, 0.50);
   }
 }
 
@@ -134,6 +136,7 @@
     inset 0 -5px 8px -3px rgba(255, 255, 255, 0.085),
     inset 0 1px 2px rgba(255, 255, 255, 0.09);
   --coui-card-shadow: none;
+  --coui-scrim-bg: rgba(0, 0, 0, 0.50);
 }
 
 /* 同帧主题切换锁：切换日/夜瞬间禁用全部过渡，根治 WebView 闪烁 */
@@ -194,7 +197,7 @@ html.modal-open, body.modal-open { overflow: hidden; }
   position: relative;
 }
 
-/* ColorOS 同款顶部/底部多层轻度递进高斯模糊（从红线与底部对称位置起，柔和渐进不遮文字、防跳变） */
+/* ColorOS 同款顶部/底部 2 层裁剪递进高斯模糊（等效原 4 层 ~5px 柔焦，零压暗、GPU 采样面积 -62%） */
 .edge-blur {
   position: fixed;
   left: 0;
@@ -208,7 +211,8 @@ html.modal-open, body.modal-open { overflow: hidden; }
 }
 .edge-blur i {
   position: absolute;
-  inset: 0;
+  left: 0;
+  right: 0;
   display: block;
   pointer-events: none;
 }
@@ -220,55 +224,37 @@ html.modal-open, body.modal-open { overflow: hidden; }
   bottom: 0;
   height: calc(86px + var(--bottom-inset));
 }
-/* 顶部 4 层递进（1px -> 1.8px -> 2.8px -> 4px，收在顶部大字上方） */
+/* 顶部 2 层裁剪递进（eb-1 全高 1.8px 柔焦过渡 + eb-2 54% 裁剪高 4.6px 贴边加浓） */
 .edge-blur-top .eb-1 {
-  -webkit-backdrop-filter: blur(1px);
-  backdrop-filter: blur(1px);
-  -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 32%, transparent 100%);
-  mask-image: linear-gradient(to bottom, #000 0%, #000 32%, transparent 100%);
+  inset: 0;
+  -webkit-backdrop-filter: blur(1.8px);
+  backdrop-filter: blur(1.8px);
+  -webkit-mask-image: linear-gradient(to bottom, #000 0%, rgba(0, 0, 0, 0.58) 42%, rgba(0, 0, 0, 0.16) 74%, transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 0%, rgba(0, 0, 0, 0.58) 42%, rgba(0, 0, 0, 0.16) 74%, transparent 100%);
 }
 .edge-blur-top .eb-2 {
+  top: 0;
+  height: 54%;
+  -webkit-backdrop-filter: blur(4.6px);
+  backdrop-filter: blur(4.6px);
+  -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 28%, rgba(0, 0, 0, 0.34) 68%, transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 0%, #000 28%, rgba(0, 0, 0, 0.34) 68%, transparent 100%);
+}
+/* 底部 2 层对称裁剪递进 */
+.edge-blur-bottom .eb-1 {
+  inset: 0;
   -webkit-backdrop-filter: blur(1.8px);
   backdrop-filter: blur(1.8px);
-  -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 26%, transparent 82%);
-  mask-image: linear-gradient(to bottom, #000 0%, #000 26%, transparent 82%);
-}
-.edge-blur-top .eb-3 {
-  -webkit-backdrop-filter: blur(2.8px);
-  backdrop-filter: blur(2.8px);
-  -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 22%, transparent 64%);
-  mask-image: linear-gradient(to bottom, #000 0%, #000 22%, transparent 64%);
-}
-.edge-blur-top .eb-4 {
-  -webkit-backdrop-filter: blur(4px);
-  backdrop-filter: blur(4px);
-  -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 18%, transparent 46%);
-  mask-image: linear-gradient(to bottom, #000 0%, #000 18%, transparent 46%);
-}
-/* 底部 4 层对称递进 */
-.edge-blur-bottom .eb-1 {
-  -webkit-backdrop-filter: blur(1px);
-  backdrop-filter: blur(1px);
-  -webkit-mask-image: linear-gradient(to top, #000 0%, #000 32%, transparent 100%);
-  mask-image: linear-gradient(to top, #000 0%, #000 32%, transparent 100%);
+  -webkit-mask-image: linear-gradient(to top, #000 0%, rgba(0, 0, 0, 0.58) 42%, rgba(0, 0, 0, 0.16) 74%, transparent 100%);
+  mask-image: linear-gradient(to top, #000 0%, rgba(0, 0, 0, 0.58) 42%, rgba(0, 0, 0, 0.16) 74%, transparent 100%);
 }
 .edge-blur-bottom .eb-2 {
-  -webkit-backdrop-filter: blur(1.8px);
-  backdrop-filter: blur(1.8px);
-  -webkit-mask-image: linear-gradient(to top, #000 0%, #000 26%, transparent 82%);
-  mask-image: linear-gradient(to top, #000 0%, #000 26%, transparent 82%);
-}
-.edge-blur-bottom .eb-3 {
-  -webkit-backdrop-filter: blur(2.8px);
-  backdrop-filter: blur(2.8px);
-  -webkit-mask-image: linear-gradient(to top, #000 0%, #000 22%, transparent 64%);
-  mask-image: linear-gradient(to top, #000 0%, #000 22%, transparent 64%);
-}
-.edge-blur-bottom .eb-4 {
-  -webkit-backdrop-filter: blur(4px);
-  backdrop-filter: blur(4px);
-  -webkit-mask-image: linear-gradient(to top, #000 0%, #000 18%, transparent 46%);
-  mask-image: linear-gradient(to top, #000 0%, #000 18%, transparent 46%);
+  bottom: 0;
+  height: 54%;
+  -webkit-backdrop-filter: blur(4.6px);
+  backdrop-filter: blur(4.6px);
+  -webkit-mask-image: linear-gradient(to top, #000 0%, #000 28%, rgba(0, 0, 0, 0.34) 68%, transparent 100%);
+  mask-image: linear-gradient(to top, #000 0%, #000 28%, rgba(0, 0, 0, 0.34) 68%, transparent 100%);
 }
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
   .edge-blur { display: none; }
@@ -326,9 +312,8 @@ html.modal-open, body.modal-open { overflow: hidden; }
 .top-icon-pair {
   display: flex;
   align-items: center;
-  transform: translate3d(0, 0, 0);
+  transform: translateX(0);
   transition: transform 0.34s cubic-bezier(0.22, 1.12, 0.36, 1);
-  will-change: transform;
 }
 .top-btn-group.has-save .top-icon-pair {
   transform: translate3d(calc(-1 * var(--save-shift, 124px)), 0, 0);
@@ -419,6 +404,7 @@ html.modal-open, body.modal-open { overflow: hidden; }
 .tab-panel {
   position: absolute;
   inset: 0;
+  contain: layout style paint;
   overflow-y: auto;
   overscroll-behavior-y: contain;
   -webkit-overflow-scrolling: touch;
@@ -1250,7 +1236,6 @@ html.modal-open, body.modal-open { overflow: hidden; }
   z-index: 30;
   contain: layout style;
   transform: translateZ(0);
-  will-change: transform;
   touch-action: none;
   user-select: none;
   -webkit-user-select: none;
@@ -1277,6 +1262,7 @@ html.modal-open, body.modal-open { overflow: hidden; }
 .coui-dock.is-pressed {
   transform: translateZ(0) scale(0.95);
   transform-origin: center;
+  will-change: transform;
   transition: transform 0.12s ease-out;
 }
 .dock-item {
@@ -1311,26 +1297,54 @@ html.modal-open, body.modal-open { overflow: hidden; }
 .sheet-mask {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.34);
   z-index: 50;
   display: flex;
   align-items: flex-end;
   justify-content: center;
   padding: 0;
-  opacity: 0;
   visibility: hidden;
   pointer-events: none;
-  transition: opacity 0.26s ease, visibility 0.26s ease;
+  transition: visibility 0.26s ease;
+}
+.sheet-mask::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: var(--coui-scrim-bg);
+  -webkit-backdrop-filter: blur(4px);
+  backdrop-filter: blur(4px);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.24s ease;
 }
 .csv-detail-mask { z-index: 50; }
 .csv-picker-mask { z-index: 54; }
 .confirm-mask    { z-index: 58; }
 .sheet-mask.open {
-  opacity: 1;
   visibility: visible;
   pointer-events: auto;
 }
+.sheet-mask.open::before {
+  opacity: 1;
+}
+@media (prefers-reduced-transparency: reduce) {
+  .sheet-mask::before { -webkit-backdrop-filter: none; backdrop-filter: none; }
+}
+@supports (transition-behavior: allow-discrete) {
+  .sheet-mask {
+    content-visibility: hidden;
+    transition:
+      visibility 0.26s ease,
+      content-visibility 0.26s allow-discrete;
+  }
+  .sheet-mask.open,
+  .sheet-mask[aria-hidden="false"] {
+    content-visibility: visible;
+  }
+}
 .coui-sheet {
+  position: relative;
+  z-index: 1;
   width: 100%;
   max-width: 520px;
   max-height: 82vh;
@@ -1340,7 +1354,7 @@ html.modal-open, body.modal-open { overflow: hidden; }
   display: flex;
   flex-direction: column;
   box-shadow: 0 -10px 36px rgba(0, 0, 0, 0.14);
-  transform: translate3d(0, 100%, 0);
+  transform: translateY(100%);
   transition: transform 0.24s cubic-bezier(0.4, 0, 0.7, 1);
 }
 .csv-detail-sheet {
@@ -1348,9 +1362,17 @@ html.modal-open, body.modal-open { overflow: hidden; }
   padding: 10px 20px calc(20px + var(--bottom-inset));
 }
 .sheet-mask.open .coui-sheet {
-  transform: translate3d(0, 0, 0);
+  transform: translateY(0);
   transition: transform 0.38s cubic-bezier(0.22, 1, 0.36, 1);
   will-change: transform;
+}
+@starting-style {
+  .sheet-mask.open::before {
+    opacity: 0;
+  }
+  .sheet-mask.open .coui-sheet {
+    transform: translateY(100%);
+  }
 }
 .coui-sheet.dragging {
   transition: none !important;

@@ -516,11 +516,12 @@
     sheet.style.transform = "";
     sheet.classList.remove("dragging");
     mask.setAttribute("aria-hidden", "false");
+    // 解除 content-visibility: hidden 后强制同步结算初始布局，确保首次弹窗有 translateY(100%) 过渡起点
+    void sheet.offsetHeight;
     requestAnimationFrame(function () {
-      requestAnimationFrame(function () {
-        mask.classList.add("open");
-        syncScrollLock();
-      });
+      if (mask.getAttribute("aria-hidden") !== "false") return;
+      mask.classList.add("open");
+      syncScrollLock();
     });
     syncScrollLock();
   }
