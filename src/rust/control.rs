@@ -752,6 +752,9 @@ struct Controller {
     write_fail: bool,
     last_chgtype: i64,
 
+    ufcs_boot: u8,
+    vooc_boot: u8,
+    pps_boot: u8,
     ufcs_last: u8,
     vooc_last: u8,
     pps_last: u8,
@@ -856,6 +859,9 @@ impl Controller {
             zero_ibat_hits: 0,
             write_fail: false,
             last_chgtype: 0,
+            ufcs_boot: ufcs_last,
+            vooc_boot: vooc_last,
+            pps_boot: pps_last,
             ufcs_last,
             vooc_last,
             pps_last,
@@ -898,7 +904,15 @@ impl Controller {
                 }
                 let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
                 if name.starts_with("cvchg-run-") && name.ends_with(".csv") {
-                    let _ = Command::new(&gzip_cmd).arg("-9").arg(&p).status();
+                    // Prune old 1-row unengaged CSVs (header + at most 1 init line) instead of archiving.
+                    let line_count = fs::read_to_string(&p)
+                        .map(|s| s.lines().count())
+                        .unwrap_or(0);
+                    if line_count <= 2 {
+                        let _ = fs::remove_file(&p);
+                    } else {
+                        let _ = Command::new(&gzip_cmd).arg("-9").arg(&p).status();
+                    }
                 }
             }
         }
@@ -1006,8 +1020,12 @@ impl Controller {
             String::new()
         };
 
+        let proto_replug_mask = u8::from(self.cfg.ufcs_enable != self.ufcs_boot)
+            | (u8::from(self.cfg.vooc_enable != self.vooc_boot) << 1)
+            | (u8::from(self.cfg.pps_enable != self.pps_boot) << 2);
+
         let sig = format!(
-            "{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
             phase,
             u8::from(self.engaged),
             u8::from(self.cv_only),
@@ -1016,6 +1034,7 @@ impl Controller {
             pred_v,
             self.timer_reset_count,
             self.drop_count,
+            proto_replug_mask,
             csv_base
         );
         let path = self.env.state_file();
@@ -1023,7 +1042,7 @@ impl Controller {
             return;
         }
         let body = format!(
-            "PHASE={}\nENGAGED={}\nCV_ONLY={}\nTARGET_MA={}\nCEILING_MA={}\nTHERMAL_PRED={}\nTIMER_COUNT={}\nDROP_COUNT={}\nCSV_FILE={}\n",
+            "PHASE={}\nENGAGED={}\nCV_ONLY={}\nTARGET_MA={}\nCEILING_MA={}\nTHERMAL_PRED={}\nTIMER_COUNT={}\nDROP_COUNT={}\nPROTO_REPLUG_MASK={}\nCSV_FILE={}\n",
             phase,
             u8::from(self.engaged),
             u8::from(self.cv_only),
@@ -1032,6 +1051,7 @@ impl Controller {
             pred_v,
             self.timer_reset_count,
             self.drop_count,
+            proto_replug_mask,
             csv_base
         );
         if write_atomic(&path, &body, 0o644, false).is_ok() {

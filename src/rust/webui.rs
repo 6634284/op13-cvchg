@@ -262,6 +262,7 @@ pub fn cmd_status(env: &SysEnv) -> String {
     let mut st_engaged = false;
     let mut st_cv_only = false;
     let mut st_drop_count: i64 = 0;
+    let mut st_proto_replug_mask: u8 = 0;
     let mut dyn_ceil = String::new();
     let mut th_pred = String::new();
     let mut last_target: i64 = 0;
@@ -297,6 +298,11 @@ pub fn cmd_status(env: &SysEnv) -> String {
                         "DROP_COUNT" => {
                             if let Some(n) = parse_u64_strict(v) {
                                 st_drop_count = n as i64;
+                            }
+                        }
+                        "PROTO_REPLUG_MASK" => {
+                            if let Some(n) = parse_u64_strict(v) {
+                                st_proto_replug_mask = n as u8;
                             }
                         }
                         _ => {}
@@ -532,6 +538,7 @@ pub fn cmd_status(env: &SysEnv) -> String {
     out.push_str(&format!("LAST_TARGET_MA={}\n", last_target));
     out.push_str(&format!("TIMER_COUNT={}\n", timer_count));
     out.push_str(&format!("DROP_COUNT={}\n", st_drop_count));
+    out.push_str(&format!("PROTO_REPLUG_MASK={}\n", st_proto_replug_mask));
     out.push_str(&format!("SHELL_INJECT_NODE_OK={}\n", sh_inj_ok));
     out.push_str(&format!("SHELL_INJECT_ACTIVE={}\n", sh_inj_act));
     out.push_str(&format!("PLC_FORCE_BUCK_NODE_OK={}\n", plc_buck_ok));
@@ -1271,6 +1278,30 @@ fn prune_csv_cache_entry(env: &SysEnv, bn: &str) {
     }
 }
 
+fn resolve_active_csv_name(env: &SysEnv) -> String {
+    let pids = find_module_pids_fast(env);
+    if pids.ctl_pid == 0 {
+        return String::new();
+    }
+    if let Some(st) = read_full(&env.state_file()) {
+        for line in st.lines() {
+            if let Some(v) = line.strip_prefix("CSV_FILE=") {
+                let cand = Path::new(v.trim())
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("");
+                if validate_csv_name(cand) {
+                    return cand.to_string();
+                }
+            }
+        }
+    }
+    list_csv_files_sorted(&env.log_dir, true)
+        .first()
+        .map(|(latest, _, _, _)| latest.clone())
+        .unwrap_or_default()
+}
+
 pub fn cmd_csv_delete(env: &SysEnv, bn: &str) -> (i32, String) {
     if !validate_csv_name(bn) {
         return (1, err_out("invalid_filename", None));
@@ -1279,31 +1310,9 @@ pub fn cmd_csv_delete(env: &SysEnv, bn: &str) -> (i32, String) {
     if !path.is_file() {
         return (1, err_out("not_found", None));
     }
-    let pids = find_module_pids_fast(env);
-    if pids.ctl_pid != 0 {
-        let mut active_csv = String::new();
-        if let Some(st) = read_full(&env.state_file()) {
-            for line in st.lines() {
-                if let Some(v) = line.strip_prefix("CSV_FILE=") {
-                    let cand = Path::new(v.trim())
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("");
-                    if validate_csv_name(cand) {
-                        active_csv = cand.to_string();
-                        break;
-                    }
-                }
-            }
-        }
-        if active_csv.is_empty() {
-            if let Some((latest, _, _, _)) = list_csv_files_sorted(&env.log_dir, true).first() {
-                active_csv = latest.clone();
-            }
-        }
-        if !active_csv.is_empty() && active_csv == bn {
-            return (1, err_out("csv_in_use", None));
-        }
+    let active_csv = resolve_active_csv_name(env);
+    if !active_csv.is_empty() && active_csv == bn {
+        return (1, err_out("csv_in_use", None));
     }
 
     if fs::remove_file(&path).is_err() || path.exists() {
@@ -1313,6 +1322,39 @@ pub fn cmd_csv_delete(env: &SysEnv, bn: &str) -> (i32, String) {
         prune_csv_cache_entry(env, bn);
     }
     (0, format!("RESULT=ok\nCODE=ok\nFILE={}\n", bn))
+}
+
+/// Remove inactive CSV / CSV.GZ files containing at most 1 data row (unengaged sessions).
+pub fn cmd_csv_prune_empty(env: &SysEnv) -> (i32, String) {
+    let active_csv = resolve_active_csv_name(env);
+    let files = list_csv_files_sorted(&env.log_dir, false);
+    let mut deleted = 0usize;
+    let mut skipped = 0usize;
+    let mut pruned_gz = false;
+    for (bn, path, _, _) in &files {
+        let rows = count_csv_rows(path);
+        if rows > 1 {
+            continue;
+        }
+        if !active_csv.is_empty() && active_csv == *bn {
+            skipped += 1;
+            continue;
+        }
+        if fs::remove_file(path).is_ok() && !path.exists() {
+            deleted += 1;
+            if bn.ends_with(".gz") {
+                prune_csv_cache_entry(env, bn);
+                pruned_gz = true;
+            }
+        }
+    }
+    if pruned_gz && list_csv_files_sorted(&env.log_dir, false).is_empty() {
+        let _ = fs::remove_file(env.csv_cache_file());
+    }
+    (
+        0,
+        format!("RESULT=ok\nCODE=ok\nDELETED={}\nSKIPPED={}\n", deleted, skipped),
+    )
 }
 
 pub fn cmd_export(env: &SysEnv, kind: &str, arg: Option<&str>) -> (i32, String) {
@@ -1372,6 +1414,7 @@ pub fn dispatch_webui(env: &SysEnv, args: &[String]) -> (i32, String) {
         "logs" => (0, cmd_logs(env, rest.first().map(|s| s.as_str()))),
         "csv_read" => cmd_csv_read(env, rest.first().map(|s| s.as_str()).unwrap_or("")),
         "csv_delete" => cmd_csv_delete(env, rest.first().map(|s| s.as_str()).unwrap_or("")),
+        "csv_prune_empty" => cmd_csv_prune_empty(env),
         "export" => cmd_export(
             env,
             rest.first().map(|s| s.as_str()).unwrap_or(""),

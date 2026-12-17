@@ -602,6 +602,26 @@ mod tests {
         assert!(out.contains("RESULT=ok\n"));
         assert!(!env.log_dir.join(csv_name).exists());
 
+        // Write a 1-row unengaged CSV and a 3-row valid CSV; csv_prune_empty only deletes the 1-row file
+        let empty_csv = "cvchg-run-1735000001.csv";
+        let valid_csv = "cvchg-run-1735000002.csv";
+        fs::write(
+            env.log_dir.join(empty_csv),
+            "epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note\n1735000001.0,init,,,,,,,,start\n",
+        )
+        .unwrap();
+        fs::write(
+            env.log_dir.join(valid_csv),
+            "epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note\n1735000002.0,init,,,,,,,,start\n1735000007.0,50,4200,3000,360,9000,15,3000,\n1735000012.0,50,4205,3000,361,9000,15,3000,\n",
+        )
+        .unwrap();
+        let (rc, out) = dispatch_webui(&env, &["csv_prune_empty".into()]);
+        assert_eq!(rc, 0);
+        assert!(out.contains("DELETED=1\n"));
+        assert!(!env.log_dir.join(empty_csv).exists());
+        assert!(env.log_dir.join(valid_csv).is_file());
+        let _ = fs::remove_file(env.log_dir.join(valid_csv));
+
         // reset_conf restores defaults & releases protocol disables
         let (rc, out) = dispatch_webui(&env, &["reset_conf".into()]);
         assert_eq!(rc, 0);
