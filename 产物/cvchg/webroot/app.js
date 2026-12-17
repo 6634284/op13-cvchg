@@ -9,6 +9,11 @@
 
   function $(id) { return document.getElementById(id); }
 
+  function setText(id, text) {
+    var el = $(id);
+    if (el) el.textContent = text;
+  }
+
   // 安全的 addEventListener：元素缺失只告警不抛错，避免单点缺失阻断后续事件绑定
   function onEl(id, ev, fn, opts) {
     var el = typeof id === "string" ? $(id) : id;
@@ -29,7 +34,7 @@
   };
 
   var PHASE_MAP = {
-    engaged:      { text: "控充接管", cls: "ok" },
+    engaged:      { text: "模块接管", cls: "ok" },
     cv_only:      { text: "CV 只降不升", cls: "ok" },
     terminated:   { text: "满充待拔线", cls: "ok" },
     done_full:    { text: "满充待拔线", cls: "ok" },
@@ -41,8 +46,8 @@
     drop_latched: { text: "掉 5V 熔断", cls: "warn" },
     high_temp:    { text: "高温交还原厂", cls: "warn" },
     bypass:       { text: "系统旁路供电", cls: "warn" },
-    unsupported:  { text: "协议旁路", cls: "offline" },
-    no_cap:       { text: "功率未知旁路", cls: "offline" },
+    unsupported:  { text: "原厂供电 (未接管)", cls: "offline" },
+    no_cap:       { text: "功率未识别 (未接管)", cls: "offline" },
     failsafe:     { text: "FAILSAFE 锁存", cls: "danger" },
     stopped:      { text: "服务已停用", cls: "offline" },
     idle:         { text: "待机", cls: "offline" }
@@ -123,6 +128,41 @@
     ["FAILSAFE_RECOVER_MV",     "inFsRecover",        "FAILSAFE_RECOVER_MV",     1,  4200,  true]
   ];
 
+  // Tab 1 全部配置开关：[confKey, switchId, defaultVal]（随右上角应用统一提交保存）
+  var SWITCH_FIELDS = [
+    ["UFCS_ENABLE",        "ufcsSwitch",        1],
+    ["VOOC_ENABLE",        "voocSwitch",        1],
+    ["PPS_ENABLE",         "ppsSwitch",         1],
+    ["TIMER_RESET_ENABLE", "timerResetSwitch",  1],
+    ["SHELL_TEMP_INJECT",  "shellInjectSwitch", 0],
+    ["BYPASS_FORCE_BUCK",  "bypassBuckSwitch",  0],
+    ["LADDER_HOOK_ENABLE", "ladderSwitch",      0],
+    ["FULL_HOOK_ENABLE",   "fullHookSwitch",    0]
+  ];
+
+  var TR_KEYS = {
+    TIMER_RESET_INTERVAL: 1,
+    TIMER_RESET_SOC: 1,
+    TIMER_RESET_MAX: 1,
+    TIMER_RESET_PULSE_MS: 1,
+    TIMER_RESET_VBAT_MARGIN: 1
+  };
+
+  var PID_KEYS = {
+    KP: 1,
+    KI: 1,
+    KD: 1,
+    TERM_CURR: 1,
+    TERM_SOC: 1,
+    FULL_HOOK_MAX_TEMP: 1,
+    LADDER_MV_MARGIN: 1,
+    RAMP_COARSE_MA: 1,
+    RAMP_COARSE_BELOW_PCT: 1,
+    TERM_COUNT: 1,
+    GAUGE_RATE: 1,
+    VOTABLE_DIV: 1
+  };
+
   var NOTE_EVENT_MAP = {
     BUS_DROP:          "掉 5V 释放",
     HARD_RED:          "硬红线降流",
@@ -135,7 +175,7 @@
     TIMER_DONE:        "Timer Reset 完成",
     TIMER_RESET:       "触发 Timer Reset",
     PROTO_LOST:        "协议掉线重协商",
-    LADDER_DEAD:       "阶梯钩子停写",
+    LADDER_DEAD:       "阶梯钩子停止改写",
     LADDER_NOHOOK:     "阶梯钩子未注册",
     DONE_FULL_RESUME:  "电量回落恢复接管",
     REENGAGE:          "重新接管",
@@ -155,6 +195,11 @@
     hvUnlocked: false,
     logFilter: "all",
     rawLogs: "",
+    reconText: "",
+    reconLoaded: false,
+    filterEmptyCsv: (function () { try { return window.localStorage.getItem("cvchg_filter_empty_csv") !== "0"; } catch (e) { return true; } })(),
+    selectedCsv: "",
+    csvRawLines: [],
     csvLoaded: false,
     csvLoading: false,
     csvPoints: [],
@@ -179,9 +224,9 @@
   var csvLoadGen = 0;
   var mutationQueue = Promise.resolve();
   var pendingMutationCount = 0;
-  var pendingSwitches = {};
   var modalCallback = null;
   var lastNoticeKey = null;
+  var lastTuningCfgKey = null;
   var lastCsvListKey = null;
   var lastNodesKey = "";
   var nodeRowRefs = [];
@@ -439,15 +484,27 @@
     } catch (_e) {}
   }
 
+  // 按 z-index 从顶到底排列的底部弹层注册表（统一滚动锁、防穿透与 Escape 关闭）
+  var SHEET_LAYERS = [
+    { mask: "modalBackdrop",    sheet: "modalSheet",    close: closeModal },
+    { mask: "csvSheet",         sheet: "csvSheetPanel", close: closeCsvSheet },
+    { mask: "reconBackdrop",    sheet: "reconSheet",    close: closeReconSheet },
+    { mask: "logBackdrop",      sheet: "logSheet",      close: closeLogSheet },
+    { mask: "csvModalBackdrop", sheet: "csvModalSheet", close: closeCsvModal }
+  ];
+
   function isMaskOpen(id) {
     var el = $(id);
     return !!(el && el.classList.contains("open"));
   }
 
   function syncScrollLock() {
-    var anyOpen = isMaskOpen("csvModalBackdrop") || isMaskOpen("modalBackdrop") || isMaskOpen("csvSheet");
-    document.documentElement.classList.toggle("modal-open", !!anyOpen);
-    document.body.classList.toggle("modal-open", !!anyOpen);
+    var anyOpen = false;
+    for (var i = 0; i < SHEET_LAYERS.length; i++) {
+      if (isMaskOpen(SHEET_LAYERS[i].mask)) { anyOpen = true; break; }
+    }
+    document.documentElement.classList.toggle("modal-open", anyOpen);
+    document.body.classList.toggle("modal-open", anyOpen);
   }
 
   function openSheetMask(maskId, sheetId) {
@@ -522,16 +579,16 @@
 
   // touchmove guard：任一弹层打开时，起点落在弹层内容区外的拖动直接拦截，防止穿透滚动底层面板
   document.addEventListener("touchmove", function (e) {
-    var open = isMaskOpen("csvModalBackdrop") || isMaskOpen("modalBackdrop") || isMaskOpen("csvSheet");
-    if (!open) return;
-    var csvSheetEl = isMaskOpen("csvModalBackdrop") ? $("csvModalSheet") : null;
-    var dlgEl = isMaskOpen("modalBackdrop") ? $("modalSheet") : null;
-    var pickSheetEl = isMaskOpen("csvSheet") ? $("csvSheetPanel") : null;
+    var anyOpen = false;
+    var inside = false;
     var t = e.target;
-    var inside = (csvSheetEl && csvSheetEl.contains(t)) ||
-      (dlgEl && dlgEl.contains(t)) ||
-      (pickSheetEl && pickSheetEl.contains(t));
-    if (!inside && e.cancelable) e.preventDefault();
+    for (var i = 0; i < SHEET_LAYERS.length; i++) {
+      if (!isMaskOpen(SHEET_LAYERS[i].mask)) continue;
+      anyOpen = true;
+      var sheetEl = $(SHEET_LAYERS[i].sheet);
+      if (sheetEl && sheetEl.contains(t)) { inside = true; break; }
+    }
+    if (anyOpen && !inside && e.cancelable) e.preventDefault();
   }, { passive: false });
 
   function openModal(title, body, onConfirm, isDanger) {
@@ -546,6 +603,11 @@
   function closeModal() {
     modalCallback = null;
     closeSheetMask("modalBackdrop", "modalSheet");
+  }
+
+  function isSwitchOn(id) {
+    var el = $(id);
+    return !!(el && el.classList.contains("on"));
   }
 
   function setSwitch(id, on) {
@@ -570,23 +632,29 @@
     fsEl.max = String(w);
   }
 
-  function updateProtoRowNodeState(pillId, enabled, disActive, disVal, isHt) {
+  function updateProtoRowNodeState(pillId, enabled, disActive, disVal, isHt, replugPending, wiredOnline) {
     var el = $(pillId);
     if (!el) return;
     var forcedOff = (disActive === "1" && disVal === "1");
     el.className = "mini-tag";
-    if (forcedOff) {
+    if (replugPending) {
       el.classList.add("amber");
-      el.textContent = enabled ? "节点仍禁用(待同步)" : "节点已禁用";
+      el.textContent = enabled ? "重插后启用" : "重插后禁用";
+    } else if (!enabled && wiredOnline && !forcedOff) {
+      el.classList.add("amber");
+      el.textContent = "重插后禁用";
+    } else if (forcedOff) {
+      el.classList.add("amber");
+      el.textContent = enabled ? "协议仍禁用(重插生效)" : "协议已禁用";
     } else if (!enabled && isHt) {
       el.classList.add("amber");
-      el.textContent = "高温放行(延迟生效)";
+      el.textContent = "高温启用(延迟生效)";
     } else if (!enabled) {
       el.classList.add("gray");
-      el.textContent = "节点未禁用(待同步)";
+      el.textContent = "等待同步";
     } else {
       el.classList.add("green");
-      el.textContent = "节点已放行";
+      el.textContent = "协议已启用";
     }
   }
 
@@ -608,12 +676,9 @@
     } else if (cfgOn && isHt) {
       el.classList.add("amber");
       el.textContent = "高温已暂关";
-    } else if (cfgOn) {
-      el.classList.add("gray");
-      el.textContent = "待接管启用";
     } else {
       el.classList.add("gray");
-      el.textContent = "未启用";
+      el.textContent = cfgOn ? "等待接管启用" : "未启用";
     }
   }
 
@@ -722,11 +787,11 @@
     if (!d || d.HOOK_LOADED !== "1") return compact ? "未加载" : "模块未加载";
     var p = ((d.PUC_STAT) || "").split(/\s+/);
     if (p.length >= 8) {
-      if (p[3] === "1") return compact ? "已停写 (需重置)" : "已停写（校验失败，需重置）";
+      if (p[3] === "1") return compact ? "已停止改写 (需重置)" : "已停止改写（校验失败，需重置）";
       if (p[2] === "0") return compact ? "未注册" : "未注册（锚点解析失败）";
     }
     if (d.LADDER_HOOK === "1") return compact ? "生效中" : "内核生效中";
-    if (d.CFG_LADDER_HOOK_ENABLE !== "0") return compact ? "待接管启用" : "已配置（待接管启用）";
+    if (d.CFG_LADDER_HOOK_ENABLE !== "0") return compact ? "等待接管启用" : "已配置（等待接管启用）";
     return "未启用";
   }
 
@@ -785,9 +850,9 @@
     var fastProtoOn = d.CFG_UFCS_ENABLE === "1" || d.CFG_PPS_ENABLE === "1";
     if (!isHt && fastProtoOn) {
       if (d.HOOK_LOADED !== "1") {
-        pushNotice("warn", "内核辅助模块未加载，WARM 50°C 扩展/满充票拦截/阶梯改写均不可用。");
+        pushNotice("warn", "内核辅助模块未加载，WARM 50°C 扩展/满充判定拦截/阶梯末档电压改写均不可用。");
       } else if (d.CFG_FULL_HOOK_ENABLE !== "1") {
-        pushNotice("warn", "满充票拦截未开启（FULL_HOOK_ENABLE=0），PPS/UFCS 可能在 4500mV 附近误判满充而掉回 5V。");
+        pushNotice("warn", "满充判定拦截未开启（FULL_HOOK_ENABLE=0），PPS/UFCS 可能在 4500mV 附近误判满充而掉回 5V。");
       }
     }
     if (isHt) {
@@ -819,38 +884,10 @@
     mountNotices(tuningHost);
   }
 
-  function renderStatus(d) {
-    d.CFG_UFCS_ENABLE = d.CFG_UFCS_ENABLE === "0" ? "0" : "1";
-    d.CFG_VOOC_ENABLE = d.CFG_VOOC_ENABLE === "0" ? "0" : "1";
-    d.CFG_PPS_ENABLE  = d.CFG_PPS_ENABLE  === "0" ? "0" : "1";
-    d.CFG_TIMER_RESET_ENABLE = d.CFG_TIMER_RESET_ENABLE === "1" ? "1" : "0";
-    d.CFG_FULL_HOOK_ENABLE   = d.CFG_FULL_HOOK_ENABLE   === "1" ? "1" : "0";
-    d.CFG_LADDER_HOOK_ENABLE = d.CFG_LADDER_HOOK_ENABLE === "0" ? "0" : "1";
-    d.CFG_SHELL_TEMP_INJECT  = d.CFG_SHELL_TEMP_INJECT  === "1" ? "1" : "0";
-    d.CFG_BYPASS_FORCE_BUCK  = d.CFG_BYPASS_FORCE_BUCK  === "1" ? "1" : "0";
-    // 保护在途乐观开关，防止 2.5s 轮询将刚拨动的开关闪回原色
-    var prevStatus = state.status;
-    if (prevStatus) {
-      for (var pKey in pendingSwitches) {
-        if (pendingSwitches.hasOwnProperty(pKey) && pendingSwitches[pKey] > 0 && prevStatus[pKey] !== undefined) {
-          d[pKey] = prevStatus[pKey];
-        }
-      }
-    }
-    var isHt = d.CTL_PHASE === "high_temp" || d.HT_HOLD === "1";
-    var isBypass = d.CTL_PHASE === "bypass" || d.PLC_BYPASS === "1";
-
-    state.status = d;
-    if ($("modelText") && d.DEVICE_MODEL) $("modelText").textContent = d.DEVICE_MODEL;
-    if ($("verText")) $("verText").textContent = d.MOD_VERSION || "—";
-    if ($("topBadge")) $("topBadge").textContent = d.MOD_VERSION ? ("cvchg " + d.MOD_VERSION) : "cvchg";
-    if ($("diagDeviceSub")) {
-      var parts = [];
-      if (d.KMI_KEY && d.KMI_KEY !== "unknown") parts.push(d.KMI_KEY);
-      if (d.PROFILE_MATCH) parts.push(d.PROFILE_MATCH);
-      if (d.CELL_SERIES === "1" || d.CELL_SERIES === "2") parts.push(d.CELL_SERIES + "S");
-      $("diagDeviceSub").textContent = parts.length ? parts.join(" · ") : "Rust 守护进程与 kprobe 拦截计数";
-    }
+  function renderOverviewStatus(d, ctx) {
+    if (d.DEVICE_MODEL) setText("modelText", d.DEVICE_MODEL);
+    setText("verText", d.MOD_VERSION || "—");
+    setText("topBadge", d.MOD_VERSION ? ("cvchg " + d.MOD_VERSION) : "cvchg");
 
     var ph = PHASE_MAP[d.CTL_PHASE] || { text: d.CTL_PHASE || "未知", cls: "offline" };
     var circleCls = ph.cls === "ok" ? "ok"
@@ -858,7 +895,7 @@
         : (ph.cls === "danger" ? "err"
           : (ph.cls === "offline" ? "idle" : "blue")));
     if ($("heroCircle")) $("heroCircle").className = "status-circle " + circleCls;
-    if ($("phaseText")) $("phaseText").textContent = ph.text;
+    setText("phaseText", ph.text);
 
     renderNotices(d);
 
@@ -868,78 +905,82 @@
     var packMw = num(d.PACK_MW, 0);
     var isDischarging = rawIbat > 0 && packMw > 0;
     var pwrW = (isDischarging && packMw >= 50 ? "-" : "") + (packMw / 1000).toFixed(1);
-    $("heroPower").textContent = pwrW;
-    $("heroKicker").textContent = d.WIRED_ONLINE === "1"
+    setText("heroPower", pwrW);
+    setText("heroKicker", d.WIRED_ONLINE === "1"
       ? (isDischarging ? (cellSeries + "S 实时包功率 · 净放电") : (cellSeries + "S 实时包功率"))
-      : (isDischarging ? "未接入电源 · 电池待机放电" : "未接入电源 · 电池待机");
+      : (isDischarging ? "未接入电源 · 电池待机放电" : "未接入电源 · 电池待机"));
 
     var protoName = PROTO_MAP[d.CHARGE_TYPE] || ("type=" + d.CHARGE_TYPE);
-    $("protoChip").textContent = "协议 " + protoName;
-    $("socChip").textContent = "真实SOC " + (d.BATT_SOC || "—") + "%";
-    var hookLoaded0 = d.HOOK_LOADED === "1";
-    if (!hookLoaded0) {
-      $("hookChip").textContent = "钩子 未加载";
-    } else if (isHt) {
-      $("hookChip").textContent = "钩子 高温退回";
-    } else if (isBypass) {
-      $("hookChip").textContent = "钩子 旁路让渡";
+    setText("protoChip", "协议 " + protoName);
+    setText("uiSocVal", d.UI_SOC || "—");
+    setText("realSocVal", d.BATT_SOC || "—");
+
+    var hookText = "自动待机";
+    if (!ctx.hookLoaded) {
+      hookText = "未加载";
+    } else if (ctx.isHt) {
+      hookText = "高温退回";
+    } else if (ctx.isBypass) {
+      hookText = "旁路交还原厂";
     } else {
       var activeHooks = [];
-      if (d.WARM_HOOK === "1") activeHooks.push("WARM");
-      if (d.LADDER_HOOK === "1") activeHooks.push("阶梯");
-      if (d.FULL_HOOK === "1") activeHooks.push("满充(" + fullBlocked(d) + ")");
-      if (d.PDO_HOOK === "1") activeHooks.push("PDO");
+      if (d.WARM_HOOK === "1") activeHooks.push("WARM 改写");
+      if (d.LADDER_HOOK === "1") activeHooks.push("阶梯改写");
+      if (d.FULL_HOOK === "1") activeHooks.push("满充拦截(" + fullBlocked(d) + ")");
+      if (d.PDO_HOOK === "1") activeHooks.push("PDO 自愈");
       if (activeHooks.length === 1 && d.WARM_HOOK === "1") {
-        $("hookChip").textContent = "WARM 50°C";
+        hookText = "WARM 50°C";
       } else if (activeHooks.length > 0) {
-        $("hookChip").textContent = "钩子 " + activeHooks.join("·");
+        hookText = activeHooks.join(" · ");
       } else if (d.CFG_FULL_HOOK_ENABLE === "1" || d.CFG_LADDER_HOOK_ENABLE === "1") {
-        $("hookChip").textContent = "钩子 待接管";
-      } else {
-        $("hookChip").textContent = "钩子 自动待机";
+        hookText = "等待接管";
       }
     }
+    setText("hookVal", hookText);
 
-    var uiSoc = Math.max(0, Math.min(100, num(d.UI_SOC, 0)));
-    $("socRing").style.setProperty("--soc", String(uiSoc));
-    $("socRingVal").textContent = d.UI_SOC || "—";
-
-    $("vbatVal").textContent = d.VBAT_MV || "—";
-    $("ibatVal").textContent = d.IBAT_MA || "—";
+    setText("vbatVal", d.VBAT_MV || "—");
+    setText("ibatVal", d.IBAT_MA || "—");
     var bt = (num(d.BATT_TEMP, 0) / 10).toFixed(1);
     var st = (num(d.SHELL_TEMP, 0) / 10).toFixed(1);
-    $("tempVal").textContent = bt + " / " + st;
+    setText("tempVal", bt + " / " + st);
     var adpW = (num(d.ADAPTER_POWER, 0) / 1000).toFixed(1);
-    $("vbusVal").textContent = d.VBUS_MV || "—";
-    $("vbusUnit").textContent = "mV · " + adpW + "W";
+    setText("vbusVal", d.VBUS_MV || "—");
+    setText("vbusUnit", "mV · " + adpW + "W");
 
     var hasDynCeil = d.DYN_CEILING && num(d.DYN_CEILING, 0) > 0;
     var effCeil = hasDynCeil ? d.DYN_CEILING : "—";
-    $("capVal").textContent = (d.DYN_CAP || "0") + " / " + effCeil;
+    setText("capVal", d.DYN_CAP || "0");
     var trText = (d.TIMER_COUNT || "0") + "/" + valOr(d.CFG_TIMER_RESET_MAX, 8);
-    $("targetVal").textContent = d.LAST_TARGET_MA || "0";
-    $("targetUnit").textContent = "mA · TR " + trText;
+    setText("targetVal", d.LAST_TARGET_MA || "0");
+    setText("targetUnit", "mA · TR " + trText);
 
     // 智能温控（闭环）状态
-    $("curveCeilBadge").textContent = hasDynCeil ? ("当前温限 " + effCeil + " mA") : "当前温限 —";
-    if ($("thermalTemp")) $("thermalTemp").textContent = bt;
-    if ($("thermalTargetVal")) $("thermalTargetVal").textContent = (num(d.CFG_THERMAL_TARGET, 450) / 10).toFixed(1);
-    if ($("thermalCeil")) $("thermalCeil").textContent = effCeil;
+    setText("thermalTargetVal", (num(d.CFG_THERMAL_TARGET, 450) / 10).toFixed(1));
+    setText("thermalCeil", effCeil);
     var thermalActive = hasDynCeil || d.CTL_PHASE === "engaged" || d.CTL_PHASE === "cv_only" || d.CTL_PHASE === "hard_red" || d.CTL_PHASE === "emerg";
     var hasThermalPred = d.THERMAL_PRED !== undefined && d.THERMAL_PRED !== "" && isFinite(Number(d.THERMAL_PRED)) && (thermalActive || num(d.THERMAL_PRED, 0) !== 0);
-    if ($("thermalPred")) $("thermalPred").textContent = hasThermalPred ? (num(d.THERMAL_PRED, 0) / 10).toFixed(1) : "—";
+    setText("thermalPred", hasThermalPred ? (num(d.THERMAL_PRED, 0) / 10).toFixed(1) : "—");
 
-    // Tab 2 协议与实验策略开关（即时生效）
+    // 首页服务状态 & 清节点按钮运行态禁用
+    setText("svcSummary",
+      (ctx.svcUp ? "守护运行中" : "守护未运行") + " · " +
+      (ctx.zwUp ? "控制器接管线程活跃" : (ctx.cwUp ? "Netlink 等待插电" : "控制器空闲")));
+
+    var clearBtn = $("clearNodesBtn");
+    var clearHint = $("clearNodesHint");
+    if (clearBtn) {
+      clearBtn.disabled = ctx.zwUp;
+      clearBtn.title = ctx.zwUp ? "充电中请先停止接管" : "";
+    }
+    if (clearHint) clearHint.hidden = !ctx.zwUp;
+  }
+
+  function renderTuningPills(d, ctx) {
     var ufcsOn = d.CFG_UFCS_ENABLE === "1";
     var voocOn = d.CFG_VOOC_ENABLE === "1";
     var ppsOn  = d.CFG_PPS_ENABLE === "1";
-    setSwitch("ufcsSwitch", ufcsOn);
-    setSwitch("voocSwitch", voocOn);
-    setSwitch("ppsSwitch", ppsOn);
-    setSwitch("timerResetSwitch", d.CFG_TIMER_RESET_ENABLE === "1");
     var shInjOn = d.CFG_SHELL_TEMP_INJECT === "1";
     var shNodeOk = d.SHELL_INJECT_NODE_OK !== "0";
-    setSwitch("shellInjectSwitch", shInjOn);
     if ($("shellInjectSwitch")) $("shellInjectSwitch").disabled = !shNodeOk;
     if ($("shellInjectPill")) {
       var shEl = $("shellInjectPill");
@@ -950,23 +991,23 @@
       } else if (d.SHELL_INJECT_ACTIVE === "1") {
         shEl.classList.add("green");
         shEl.textContent = "注入中 " + (num(d.CFG_SHELL_TEMP_INJECT_VAL, 360) / 10).toFixed(1) + "°C";
-      } else if (shInjOn && isHt) {
+      } else if (shInjOn && ctx.isHt) {
         shEl.classList.add("amber");
         shEl.textContent = "高温已还原";
-      } else if (shInjOn && isBypass) {
+      } else if (shInjOn && ctx.isBypass) {
         shEl.classList.add("amber");
         shEl.textContent = "旁路已还原";
       } else if (shInjOn) {
         shEl.classList.add("gray");
-        shEl.textContent = "待插电启用";
+        shEl.textContent = "等待插电启用";
       } else {
         shEl.classList.add("gray");
         shEl.textContent = "未启用";
       }
     }
+
     var bbOn = d.CFG_BYPASS_FORCE_BUCK === "1";
     var bbNodeOk = d.PLC_FORCE_BUCK_NODE_OK !== "0";
-    setSwitch("bypassBuckSwitch", bbOn);
     if ($("bypassBuckSwitch")) $("bypassBuckSwitch").disabled = !bbNodeOk;
     if ($("bypassBuckPill")) {
       var bbEl = $("bypassBuckPill");
@@ -976,59 +1017,55 @@
         bbEl.textContent = "节点不可用";
       } else if (d.PLC_FORCE_BUCK_ACTIVE === "1") {
         bbEl.classList.add("green");
-        bbEl.textContent = isBypass ? "旁路 Buck 生效" : "内核已就绪";
-      } else if (bbOn && isHt) {
+        bbEl.textContent = ctx.isBypass ? "旁路 Buck 生效" : "内核已就绪";
+      } else if (bbOn && ctx.isHt) {
         bbEl.classList.add("amber");
         bbEl.textContent = "高温已还原";
       } else if (bbOn) {
         bbEl.classList.add("gray");
-        bbEl.textContent = "待服务同步";
+        bbEl.textContent = "等待服务同步";
       } else {
         bbEl.classList.add("gray");
         bbEl.textContent = "未启用";
       }
     }
-    $("ufcsSwitch").disabled = false;
-    $("voocSwitch").disabled = false;
-    $("ppsSwitch").disabled = false;
-    updateProtoRowNodeState("ufcsNodePill", ufcsOn, d.UFCS_DIS_ACTIVE, d.UFCS_DIS_VAL, isHt);
-    updateProtoRowNodeState("voocNodePill", voocOn, d.VOOC_DIS_ACTIVE, d.VOOC_DIS_VAL, isHt);
-    updateProtoRowNodeState("ppsNodePill",  ppsOn,  d.PPS_DIS_ACTIVE,  d.PPS_DIS_VAL,  isHt);
 
-    // Tab 2 内核钩子开关：绑定配置意图 + 独立徽标显示内核实时状态
-    var hookLoaded = d.HOOK_LOADED === "1";
+    if ($("ufcsSwitch")) $("ufcsSwitch").disabled = false;
+    if ($("voocSwitch")) $("voocSwitch").disabled = false;
+    if ($("ppsSwitch")) $("ppsSwitch").disabled = false;
+    var wiredOnline = d.WIRED_ONLINE === "1";
+    var replugMask = num(d.PROTO_REPLUG_MASK, 0);
+    var ufcsConflict = wiredOnline && d.CHARGE_TYPE === "15" && !ufcsOn;
+    var voocConflict = wiredOnline && d.CHARGE_TYPE === "14" && !voocOn;
+    var ppsConflict  = wiredOnline && d.CHARGE_TYPE === "8"  && !ppsOn;
+    updateProtoRowNodeState("ufcsNodePill", ufcsOn, d.UFCS_DIS_ACTIVE, d.UFCS_DIS_VAL, ctx.isHt, ((replugMask & 1) !== 0) || ufcsConflict, wiredOnline);
+    updateProtoRowNodeState("voocNodePill", voocOn, d.VOOC_DIS_ACTIVE, d.VOOC_DIS_VAL, ctx.isHt, ((replugMask & 2) !== 0) || voocConflict, wiredOnline);
+    updateProtoRowNodeState("ppsNodePill",  ppsOn,  d.PPS_DIS_ACTIVE,  d.PPS_DIS_VAL,  ctx.isHt, ((replugMask & 4) !== 0) || ppsConflict,  wiredOnline);
+
+    // 内核钩子开关：绑定配置意图 + 独立徽标显示内核实时状态
     var cfgLadderOn = d.CFG_LADDER_HOOK_ENABLE === "1";
     var cfgFullOn   = d.CFG_FULL_HOOK_ENABLE === "1";
-    setSwitch("ladderSwitch", cfgLadderOn);
-    setSwitch("fullHookSwitch", cfgFullOn);
-    $("ladderSwitch").disabled = !hookLoaded;
-    $("fullHookSwitch").disabled = !hookLoaded;
-    if ($("ladderResetBtn")) $("ladderResetBtn").disabled = !hookLoaded;
-    updateHookNodePill("ladderNodePill", cfgLadderOn, d.LADDER_HOOK === "1", hookLoaded, isHt);
-    updateHookNodePill("fullHookNodePill", cfgFullOn, d.FULL_HOOK === "1", hookLoaded, isHt);
-    updateWarmNodePill("warmNodePill", d, isHt);
-    if ($("ladderResetHint")) $("ladderResetHint").textContent = ladderStateText(d, false);
+    if ($("ladderSwitch")) $("ladderSwitch").disabled = !ctx.hookLoaded;
+    if ($("fullHookSwitch")) $("fullHookSwitch").disabled = !ctx.hookLoaded;
+    if ($("ladderResetBtn")) $("ladderResetBtn").disabled = !ctx.hookLoaded;
+    updateHookNodePill("ladderNodePill", cfgLadderOn, d.LADDER_HOOK === "1", ctx.hookLoaded, ctx.isHt);
+    updateHookNodePill("fullHookNodePill", cfgFullOn, d.FULL_HOOK === "1", ctx.hookLoaded, ctx.isHt);
+    updateWarmNodePill("warmNodePill", d, ctx.isHt);
+    setText("ladderResetHint", ladderStateText(d, false));
+  }
 
-    // Tab 1 服务状态 & 清节点按钮运行态禁用
-    var svcUp = num(d.SVC_PID, 0) > 0;
-    var zwUp = num(d.ZW_PID, 0) > 0;
-    var cwUp = num(d.CW_PID, 0) > 0;
-    $("svcSummary").textContent =
-      (svcUp ? "守护运行中" : "守护未运行") + " · " +
-      (zwUp ? "控制器接管线程活跃" : (cwUp ? "Netlink 等待插电" : "控制器空闲"));
-
-    var clearBtn = $("clearNodesBtn");
-    var clearHint = $("clearNodesHint");
-    if (clearBtn) {
-      clearBtn.disabled = zwUp;
-      clearBtn.title = zwUp ? "充电中请先停止接管" : "";
+  function renderDiagMetrics(d, ctx) {
+    if ($("diagDeviceSub")) {
+      var parts = [];
+      if (d.KMI_KEY && d.KMI_KEY !== "unknown") parts.push(d.KMI_KEY);
+      if (d.PROFILE_MATCH) parts.push(d.PROFILE_MATCH);
+      if (d.CELL_SERIES === "1" || d.CELL_SERIES === "2") parts.push(d.CELL_SERIES + "S");
+      $("diagDeviceSub").textContent = parts.length ? parts.join(" · ") : "Rust 守护进程与 kprobe 拦截计数";
     }
-    if (clearHint) clearHint.hidden = !zwUp;
 
-    // Tab 3 诊断指标（3 进程 + 电池 + 4 内核钩子 + 掉压保护）
-    $("pidSvc").textContent = svcUp ? d.SVC_PID : "未运行";
-    $("pidZw").textContent = zwUp ? d.ZW_PID : "未运行";
-    $("pidCw").textContent = cwUp ? d.CW_PID : "空闲";
+    setText("pidSvc", ctx.svcUp ? d.SVC_PID : "未运行");
+    setText("pidZw", ctx.zwUp ? d.ZW_PID : "未运行");
+    setText("pidCw", ctx.cwUp ? d.CW_PID : "空闲");
 
     var soh = String(d.BATT_SOH || "").trim();
     var hasRm = d.BATT_RM !== undefined && d.BATT_RM !== "" && isFinite(Number(d.BATT_RM)) && Number(d.BATT_RM) >= 0;
@@ -1042,52 +1079,53 @@
     }
 
     var ws = parseWarmStat(d);
-    if (!hookLoaded) {
+    if (!ctx.hookLoaded) {
       renderKvTwoLine($("warmState"), "未加载", "");
     } else if (ws.valid && !ws.uOk && !ws.pOk) {
       renderKvTwoLine($("warmState"), "探针未注册", "见 dmesg");
     } else if (d.WARM_HOOK === "1") {
-      var wMain = (ws.uAct || ws.pAct) ? "生效中 (50.0°C)" : "已开启 · 待捕获";
+      var wMain = (ws.uAct || ws.pAct) ? "生效中 (50.0°C)" : "已开启 · 等待触发";
       var wSub = "";
       if (ws.uAct && ws.pAct) {
-        wSub = "UFCS/PPS · 改写 " + ws.patched;
+        wSub = "UFCS/PPS · 改写 " + ws.patched + " 次";
       } else if (ws.uAct) {
-        wSub = "UFCS" + (ws.uOrig > 0 ? (" 原" + (ws.uOrig / 10).toFixed(1) + "°C") : "") + " · " + ws.patched + "次";
+        wSub = "UFCS" + (ws.uOrig > 0 ? (" 原值 " + (ws.uOrig / 10).toFixed(1) + "°C") : "") + " · 改写 " + ws.patched + " 次";
       } else if (ws.pAct) {
-        wSub = "PPS" + (ws.pOrig > 0 ? (" 原" + (ws.pOrig / 10).toFixed(1) + "°C") : "") + " · " + ws.patched + "次";
+        wSub = "PPS" + (ws.pOrig > 0 ? (" 原值 " + (ws.pOrig / 10).toFixed(1) + "°C") : "") + " · 改写 " + ws.patched + " 次";
       } else {
         wSub = (ws.uOk && ws.pOk ? "UFCS/PPS 就绪" : (ws.uOk ? "UFCS 就绪" : "PPS 就绪"));
       }
       renderKvTwoLine($("warmState"), wMain, wSub);
     } else {
-      var wIdleMain = isHt ? "高温恢复原厂" : "待机 (原厂)";
+      var wIdleMain = ctx.isHt ? "高温恢复原厂" : "待机 (原厂)";
       var origT = ws.uOrig || ws.pOrig;
       var wIdleSub = origT > 0
-        ? ("原值 " + (origT / 10).toFixed(1) + "°C · 改写 " + ws.patched)
-        : ((ws.uOk && ws.pOk ? "UFCS/PPS 就绪" : (ws.uOk ? "UFCS 就绪" : (ws.pOk ? "PPS 就绪" : "就绪"))) + (ws.patched > 0 ? (" · 改写 " + ws.patched) : ""));
+        ? ("原值 " + (origT / 10).toFixed(1) + "°C · 改写 " + ws.patched + " 次")
+        : ((ws.uOk && ws.pOk ? "UFCS/PPS 就绪" : (ws.uOk ? "UFCS 就绪" : (ws.pOk ? "PPS 就绪" : "就绪"))) + (ws.patched > 0 ? (" · 改写 " + ws.patched + " 次") : ""));
       renderKvTwoLine($("warmState"), wIdleMain, wIdleSub);
     }
 
+    var cfgFullOn = d.CFG_FULL_HOOK_ENABLE === "1";
     var fs = parseFullStat(d);
-    if (!hookLoaded) {
+    if (!ctx.hookLoaded) {
       renderKvTwoLine($("fullHookState"), "未加载", "");
     } else if (!fs.kprobeOk) {
       renderKvTwoLine($("fullHookState"), "未注册", "");
     } else {
-      var fMain = d.FULL_HOOK === "1" ? "生效中" : (isHt ? "高温暂关" : (cfgFullOn ? "待接管启用" : "未启用"));
+      var fMain = d.FULL_HOOK === "1" ? "生效中" : (ctx.isHt ? "高温暂关" : (cfgFullOn ? "等待接管启用" : "未启用"));
       renderKvTwoLine($("fullHookState"), fMain, "已拦截 " + fs.blocked + " 次");
     }
 
     renderKvTwoLine(
       $("ladderState"),
       ladderStateText(d, true),
-      hookLoaded ? ("改写 " + (d.PUC_PATCHED || "0") + " · 跳过 " + (d.PUC_SKIPPED || "0")) : ""
+      ctx.hookLoaded ? ("改写 " + (d.PUC_PATCHED || "0") + " · 跳过 " + (d.PUC_SKIPPED || "0")) : ""
     );
 
     if ($("pdoState")) {
       var pds = parsePdoStat(d);
       var isMtk = String(d.SOC_VENDOR || "").toLowerCase() === "mtk";
-      if (!hookLoaded) {
+      if (!ctx.hookLoaded) {
         renderKvTwoLine($("pdoState"), "未加载", "");
       } else if (pds.valid && !pds.ok) {
         if (isMtk) {
@@ -1096,7 +1134,7 @@
           renderKvTwoLine($("pdoState"), "探针未注册", "见 dmesg");
         }
       } else {
-        var pMain = d.PDO_HOOK === "1" ? "生效中" : (isHt ? "高温暂关" : "待 UFCS 接管");
+        var pMain = d.PDO_HOOK === "1" ? "生效中" : (ctx.isHt ? "高温暂关" : "等待 UFCS 接管");
         renderKvTwoLine($("pdoState"), pMain, "命中 " + pds.hits + " · 自愈 " + pds.recovered);
       }
     }
@@ -1105,8 +1143,33 @@
     var maxRe = num(d.CFG_MAX_REENGAGE, 3);
     var dropSub = d.CTL_PHASE === "drop_latched" ? "已熔断（降温/5min 恢复）"
       : (d.CTL_PHASE === "bus_drop" ? "掉 5V 释放中"
-      : (dropCnt > 0 ? "已触发重接管保护" : (zwUp ? "本次会话正常" : "待机")));
+      : (dropCnt > 0 ? "已触发重接管保护" : (ctx.zwUp ? "本次会话正常" : "待机")));
     renderKvTwoLine($("dropState"), dropCnt + " / " + maxRe + " 次", dropSub);
+  }
+
+  function renderStatus(d) {
+    d.CFG_UFCS_ENABLE = d.CFG_UFCS_ENABLE === "0" ? "0" : "1";
+    d.CFG_VOOC_ENABLE = d.CFG_VOOC_ENABLE === "0" ? "0" : "1";
+    d.CFG_PPS_ENABLE  = d.CFG_PPS_ENABLE  === "0" ? "0" : "1";
+    d.CFG_TIMER_RESET_ENABLE = d.CFG_TIMER_RESET_ENABLE === "1" ? "1" : "0";
+    d.CFG_FULL_HOOK_ENABLE   = d.CFG_FULL_HOOK_ENABLE   === "1" ? "1" : "0";
+    d.CFG_LADDER_HOOK_ENABLE = d.CFG_LADDER_HOOK_ENABLE === "0" ? "0" : "1";
+    d.CFG_SHELL_TEMP_INJECT  = d.CFG_SHELL_TEMP_INJECT  === "1" ? "1" : "0";
+    d.CFG_BYPASS_FORCE_BUCK  = d.CFG_BYPASS_FORCE_BUCK  === "1" ? "1" : "0";
+
+    state.status = d;
+    var ctx = {
+      isHt: d.CTL_PHASE === "high_temp" || d.HT_HOLD === "1",
+      isBypass: d.CTL_PHASE === "bypass" || d.PLC_BYPASS === "1",
+      hookLoaded: d.HOOK_LOADED === "1",
+      svcUp: num(d.SVC_PID, 0) > 0,
+      zwUp: num(d.ZW_PID, 0) > 0,
+      cwUp: num(d.CW_PID, 0) > 0
+    };
+
+    renderOverviewStatus(d, ctx);
+    renderTuningPills(d, ctx);
+    renderDiagMetrics(d, ctx);
 
     if (state.tab === "overview" && !state.csvLoaded && !state.csvLoading) {
       triggerLoadDiag(true);
@@ -1115,8 +1178,23 @@
     var activeEl = document.activeElement;
     var editingTuning = !!(activeEl && activeEl.tagName === "INPUT" && $("tab-tuning") && $("tab-tuning").contains(activeEl));
     if (!state.dirty && !editingTuning) {
-      fillTuningForm(d);
+      var cfgKey = tuningCfgSig(d);
+      if (cfgKey !== lastTuningCfgKey || !state.formBaseline) {
+        fillTuningForm(d);
+        lastTuningCfgKey = cfgKey;
+      }
     }
+  }
+
+  function tuningCfgSig(d) {
+    var parts = [];
+    for (var i = 0; i < FORM_FIELDS.length; i++) {
+      parts.push(valOr(d["CFG_" + FORM_FIELDS[i][0]], ""));
+    }
+    for (var s = 0; s < SWITCH_FIELDS.length; s++) {
+      parts.push(valOr(d["CFG_" + SWITCH_FIELDS[s][0]], ""));
+    }
+    return parts.join("|");
   }
 
   function formatFieldValue(intVal, scale) {
@@ -1133,6 +1211,15 @@
       var el = $(inputId);
       if (el) el.value = formatFieldValue(intVal, scale);
     }
+    for (var s = 0; s < SWITCH_FIELDS.length; s++) {
+      var sf = SWITCH_FIELDS[s];
+      var sKey = sf[0], swId = sf[1], sDef = sf[2];
+      var sVal = (d["CFG_" + sKey] !== undefined && d["CFG_" + sKey] !== "")
+        ? (num(d["CFG_" + sKey], sDef) === 1 ? 1 : 0)
+        : sDef;
+      baseline[sKey] = sVal;
+      setSwitch(swId, sVal === 1);
+    }
     state.formBaseline = baseline;
     syncFsRecoverMax(baseline.WARN_ZONE);
     setDirty(false);
@@ -1148,7 +1235,14 @@
         el.value = formatFieldValue(base[f[0]], f[3]);
       }
     }
+    for (var s = 0; s < SWITCH_FIELDS.length; s++) {
+      var sf = SWITCH_FIELDS[s];
+      if (base[sf[0]] !== undefined) {
+        setSwitch(sf[1], base[sf[0]] === 1);
+      }
+    }
     syncFsRecoverMax(base.WARN_ZONE);
+    updateCollapsibleBadges();
   }
 
   function syncBaselineFromPairs(pairs) {
@@ -1171,8 +1265,17 @@
         state.formBaseline[confKey] = Math.round(num(kvMap[confKey], f[4]));
       }
     }
+    for (var s = 0; s < SWITCH_FIELDS.length; s++) {
+      var sf = SWITCH_FIELDS[s];
+      if (kvMap.hasOwnProperty(sf[0])) {
+        state.formBaseline[sf[0]] = num(kvMap[sf[0]], sf[2]) === 1 ? 1 : 0;
+      }
+    }
     if (kvMap.hasOwnProperty("WARN_ZONE")) {
       syncFsRecoverMax(state.formBaseline.WARN_ZONE);
+    }
+    if (state.status) {
+      lastTuningCfgKey = tuningCfgSig(state.status);
     }
   }
 
@@ -1188,6 +1291,7 @@
       }
     }
     syncFsRecoverMax(base.WARN_ZONE);
+    updateCollapsibleBadges();
   }
 
   function isFormDirty() {
@@ -1205,6 +1309,12 @@
       var curInt = Math.round(n * f[3]);
       if (curInt !== base[f[0]]) return true;
     }
+    for (var s = 0; s < SWITCH_FIELDS.length; s++) {
+      var sf = SWITCH_FIELDS[s];
+      if (base[sf[0]] === undefined) continue;
+      var curSw = isSwitchOn(sf[1]) ? 1 : 0;
+      if (curSw !== base[sf[0]]) return true;
+    }
     return false;
   }
 
@@ -1216,12 +1326,12 @@
     var discBtn = $("discardBtn");
     var saveBtn = $("saveConfBtn");
     if (!grp || !saveGrp) return;
-    if (on && saveGrp.offsetWidth > 0) {
-      grp.style.setProperty("--save-shift", (saveGrp.offsetWidth + 6) + "px");
-    }
     if (!on) blurIfInside(saveGrp);
     if (actions) actions.classList.toggle("has-save", on);
     grp.classList.toggle("has-save", on);
+    if (on && saveGrp.offsetWidth > 0) {
+      grp.style.setProperty("--save-shift", (saveGrp.offsetWidth + 6) + "px");
+    }
     saveGrp.setAttribute("aria-hidden", on ? "false" : "true");
     if (discBtn) {
       discBtn.tabIndex = on ? 0 : -1;
@@ -1233,8 +1343,35 @@
     }
   }
 
+  function updateCollapsibleBadges() {
+    var trSum = $("trSummary");
+    if (trSum) {
+      var iv = $("inTrInterval") ? $("inTrInterval").value : "180";
+      var sc = $("inTrSoc") ? $("inTrSoc").value : "80";
+      var mx = $("inTrMax") ? $("inTrMax").value : "8";
+      trSum.textContent = (iv || "180") + "s · ≤" + (sc || "80") + "% · 最多 " + (mx || "8") + " 次";
+    }
+    var base = state.formBaseline;
+    var trDirty = false, pidDirty = false;
+    if (base) {
+      for (var i = 0; i < FORM_FIELDS.length; i++) {
+        var f = FORM_FIELDS[i];
+        var el = $(f[1]);
+        if (!el) continue;
+        var curInt = Math.round(Number(String(el.value || "").trim()) * f[3]);
+        if (!isFinite(curInt) || curInt !== base[f[0]]) {
+          if (TR_KEYS[f[0]]) trDirty = true;
+          else if (PID_KEYS[f[0]]) pidDirty = true;
+        }
+      }
+    }
+    if ($("trDirtyPill")) $("trDirtyPill").hidden = !trDirty;
+    if ($("pidDirtyPill")) $("pidDirtyPill").hidden = !pidDirty;
+  }
+
   function setDirty(on) {
     state.dirty = !!on;
+    updateCollapsibleBadges();
     updateSavePill();
   }
 
@@ -1324,14 +1461,14 @@
     }
 
     var rows = [];
-    if (mmiVal !== null) {
-      rows.push({ name: "mmi_charging_enable", forced: mmiVal === "0", prefix: "当前 ", bold: mmiVal, suffix: "" });
-    }
-    for (var j = 0; j < favs.length; j++) {
-      var n = favs[j];
-      var eff = effMap[n.name] || "NA";
-      rows.push({ name: n.name, forced: n.fa === "1", prefix: "force=", bold: n.fa + ":" + n.fv, suffix: " · eff=" + eff });
-    }
+      if (mmiVal !== null) {
+        rows.push({ name: "mmi_charging_enable", forced: mmiVal === "0", prefix: "当前 ", bold: mmiVal, sub: "" });
+      }
+      for (var j = 0; j < favs.length; j++) {
+        var n = favs[j];
+        var eff = effMap[n.name] || "NA";
+        rows.push({ name: n.name, forced: n.fa === "1", prefix: "force=", bold: n.fa + ":" + n.fv, sub: "eff=" + eff });
+      }
 
     var subEl = $("nodesSubtitle");
     if (subEl && favs.length > 0) {
@@ -1351,7 +1488,7 @@
     var sigParts = [];
     for (var s = 0; s < rows.length; s++) {
       var r = rows[s];
-      sigParts.push(r.name + "|" + (r.forced ? "1" : "0") + "|" + r.prefix + "|" + r.bold + "|" + r.suffix);
+      sigParts.push(r.name + "|" + (r.forced ? "1" : "0") + "|" + r.prefix + "|" + r.bold + "|" + r.sub);
     }
     var sig = sigParts.join(";;");
     if (sig === lastNodesKey && nodeRowRefs.length === rows.length) return;
@@ -1364,6 +1501,8 @@
       for (var k = 0; k < rows.length; k++) {
         var row = document.createElement("div");
         row.className = "node-item";
+        var head = document.createElement("div");
+        head.className = "node-head";
         var left = document.createElement("div");
         left.className = "node-left";
         var nEl = document.createElement("span");
@@ -1377,14 +1516,16 @@
         mEl.className = "node-meta";
         var pNode = document.createTextNode("");
         var bEl = document.createElement("b");
-        var sNode = document.createTextNode("");
         mEl.appendChild(pNode);
         mEl.appendChild(bEl);
-        mEl.appendChild(sNode);
-        row.appendChild(left);
-        row.appendChild(mEl);
+        head.appendChild(left);
+        head.appendChild(mEl);
+        var subLine = document.createElement("div");
+        subLine.className = "node-sub";
+        row.appendChild(head);
+        row.appendChild(subLine);
         frag.appendChild(row);
-        nodeRowRefs.push({ row: row, nEl: nEl, fTag: fTag, pNode: pNode, bEl: bEl, sNode: sNode });
+        nodeRowRefs.push({ row: row, nEl: nEl, fTag: fTag, pNode: pNode, bEl: bEl, subLine: subLine });
       }
       host.replaceChildren(frag);
     }
@@ -1397,7 +1538,8 @@
       ref.fTag.hidden = !item.forced;
       ref.pNode.nodeValue = item.prefix;
       ref.bEl.textContent = item.bold;
-      ref.sNode.nodeValue = item.suffix;
+      ref.subLine.textContent = item.sub;
+      ref.subLine.hidden = !item.sub;
     }
   }
 
@@ -1417,6 +1559,7 @@
       statsHost.replaceChildren(frag);
     }
     if ($("csvSvg")) {
+      $("csvSvg").setAttribute("preserveAspectRatio", "xMidYMid meet");
       var textEl = document.createElementNS("http://www.w3.org/2000/svg", "text");
       textEl.setAttribute("x", "170");
       textEl.setAttribute("y", "78");
@@ -1433,50 +1576,49 @@
     if ($("deleteCsvBtn")) $("deleteCsvBtn").disabled = !hasCsv;
   }
 
-  function renderCsvSelectFromLinesRaw(csvLines, key) {
-    var sel = $("csvSelect");
-    var prevVal = sel.value;
-    if (key === lastCsvListKey && sel.options.length > 0) {
-      updateCsvActionButtons(!!prevVal);
-      return prevVal;
+  function parseCsvListEntries(csvLines) {
+    var all = [], visible = [], empty = [];
+    for (var i = 0; i < csvLines.length; i++) {
+      var parts = csvLines[i].slice(4).split("|");
+      var nm = parts[0];
+      var r = num(parts[1], 0);
+      var item = { name: nm, rows: r };
+      all.push(item);
+      if (r <= 1) empty.push(item);
+      if (!state.filterEmptyCsv || r > 1) visible.push(item);
     }
-    lastCsvListKey = key;
-
-    var frag = document.createDocumentFragment();
-    for (var j = 0; j < csvLines.length; j++) {
-      var parts = csvLines[j].slice(4).split("|");
-      var opt = document.createElement("option");
-      opt.value = parts[0];
-      opt.textContent = parts[0] + " (" + (parts[1] || 0) + " 行)";
-      frag.appendChild(opt);
-    }
-    if (csvLines.length > 0) {
-      sel.replaceChildren(frag);
-      if (prevVal) {
-        for (var k = 0; k < sel.options.length; k++) {
-          if (sel.options[k].value === prevVal) { sel.value = prevVal; break; }
-        }
-      }
-      updateCsvActionButtons(true);
-      return sel.value;
-    }
-    var emptyOpt = document.createElement("option");
-    emptyOpt.value = "";
-    emptyOpt.textContent = "暂无充电 CSV 记录";
-    sel.replaceChildren(emptyOpt);
-    updateCsvActionButtons(false);
-    resetCsvUiEmpty();
-    return "";
+    return { all: all, visible: visible, empty: empty };
   }
 
-  function syncCsvSheet(csvLines, current) {
-    var list = [], i;
-    for (i = 0; i < csvLines.length; i++) list.push(csvLines[i].slice(4).split("|"));
+  function syncCsvSheet(parsed, current) {
+    var list = parsed.visible;
+    var emptyCount = parsed.empty.length;
+
+    var toggleBtn = $("csvFilterToggle");
+    if (toggleBtn) {
+      toggleBtn.classList.toggle("active", !!state.filterEmptyCsv);
+      toggleBtn.setAttribute("aria-pressed", state.filterEmptyCsv ? "true" : "false");
+      toggleBtn.textContent = state.filterEmptyCsv
+        ? (emptyCount > 0 ? ("过滤 1 行空会话 · 已隐藏 " + emptyCount + " 份") : "过滤 1 行空会话")
+        : "过滤 1 行空会话";
+    }
+    var pruneBtn = $("pruneEmptyCsvBtn");
+    if (pruneBtn) {
+      pruneBtn.hidden = emptyCount === 0;
+      if (emptyCount > 0) pruneBtn.textContent = "清理 " + emptyCount + " 份空记录";
+    }
+
     var box = $("csvOptions");
     if (box) {
       var frag = document.createDocumentFragment();
-      for (i = 0; i < list.length; i++) {
-        var nm = list[i][0], rows = list[i][1] || 0;
+      if (!list.length && emptyCount > 0) {
+        var tip = document.createElement("div");
+        tip.className = "csv-empty-tip";
+        tip.textContent = "已自动隐藏 " + emptyCount + " 份未接管 1 行会话；关闭上方过滤可查看，或点击右侧清理";
+        frag.appendChild(tip);
+      }
+      for (var i = 0; i < list.length; i++) {
+        var nm = list[i].name, rows = list[i].rows;
         var rowWrap = document.createElement("div");
         rowWrap.className = "csv-opt-row";
         var btn = document.createElement("button");
@@ -1488,15 +1630,7 @@
         btn.innerHTML = '<span class="coui-radio" aria-hidden="true"></span>' +
           '<span class="csv-opt__text"><span class="csv-opt__title"></span><span class="csv-opt__summary"></span></span>';
         btn.querySelector(".csv-opt__title").textContent = nm;
-        btn.querySelector(".csv-opt__summary").textContent = rows + " 行";
-        btn.addEventListener("click", function () {
-          var v = this.getAttribute("data-v");
-          var sel = $("csvSelect");
-          if (sel) sel.value = v;
-          markCsvSelected();
-          closeCsvSheet();
-          loadCsvData(v);
-        });
+        btn.querySelector(".csv-opt__summary").textContent = rows + " 行" + (rows <= 1 ? " · 未接管空记录" : "");
         var delBtn = document.createElement("button");
         delBtn.type = "button";
         delBtn.className = "csv-opt__del";
@@ -1508,48 +1642,49 @@
           '<path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path>' +
           '<path d="M10 11v6"></path><path d="M14 11v6"></path>' +
           '<path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"></path></svg>';
-        delBtn.addEventListener("click", function (ev) {
-          ev.stopPropagation();
-          var targetFile = this.getAttribute("data-del");
-          requestDeleteCsv(targetFile);
-        });
         rowWrap.appendChild(btn);
         rowWrap.appendChild(delBtn);
         frag.appendChild(rowWrap);
       }
       box.replaceChildren(frag);
     }
-    var lbl = $("csvSelectValue");
-    if (lbl) lbl.textContent = current || "—";
+    setText("csvSelectValue", current || "—");
     var sm = $("csvSelectSummary");
     if (sm) {
       var cur = null;
-      for (i = 0; i < list.length; i++) if (list[i][0] === current) cur = list[i];
-      sm.textContent = cur ? (cur[1] || 0) + " 行 · 共 " + list.length + " 份会话" : "暂无充电会话记录";
+      for (var m = 0; m < list.length; m++) if (list[m].name === current) cur = list[m];
+      if (cur) {
+        sm.textContent = "共 " + list.length + " 份会话" + (state.filterEmptyCsv && emptyCount > 0 ? ("\n已隐藏 " + emptyCount + " 份空会话") : "");
+      } else if (emptyCount > 0) {
+        sm.textContent = "已过滤 " + emptyCount + " 份 1 行空记录 · 点此管理";
+      } else {
+        sm.textContent = "暂无充电会话记录";
+      }
     }
     return current || "";
   }
 
   function markCsvSelected() {
-    var sel = $("csvSelect");
-    var cur = sel ? sel.value : "";
+    var cur = state.selectedCsv || "";
     var box = $("csvOptions");
-    if (!box) return;
-    var opts = box.querySelectorAll(".csv-opt");
-    for (var i = 0; i < opts.length; i++) {
-      opts[i].setAttribute("aria-selected", opts[i].getAttribute("data-v") === cur ? "true" : "false");
+    if (box) {
+      var opts = box.querySelectorAll(".csv-opt");
+      for (var i = 0; i < opts.length; i++) {
+        opts[i].setAttribute("aria-selected", opts[i].getAttribute("data-v") === cur ? "true" : "false");
+      }
     }
-    if ($("csvSelectValue")) $("csvSelectValue").textContent = cur || "—";
+    setText("csvSelectValue", cur || "—");
   }
 
   function openCsvSheet() {
     var layer = $("csvSheet");
-    if (!layer || !$("csvOptions").children.length) { toast("暂无充电会话记录"); return; }
+    if (!layer || !state.csvRawLines.length) { toast("暂无充电会话记录"); return; }
     markCsvSelected();
     if ($("csvSelectTrigger")) $("csvSelectTrigger").setAttribute("aria-expanded", "true");
     openSheetMask("csvSheet", "csvSheetPanel");
     requestAnimationFrame(function () {
-      var cur = $("csvOptions").querySelector('[aria-selected="true"]');
+      var box = $("csvOptions");
+      var cur = box ? box.querySelector('[aria-selected="true"]') : null;
       if (cur && cur.scrollIntoView) cur.scrollIntoView({ block: "center" });
     });
   }
@@ -1564,16 +1699,33 @@
     for (var i = 0; i < lines.length; i++) {
       if (lines[i].indexOf("CSV=") === 0) csvLines.push(lines[i]);
     }
-    var key = csvLines.join("\n");
-    var sel = $("csvSelect");
-    var unchanged = (key === lastCsvListKey && sel && sel.options.length > 0);
-    var v = renderCsvSelectFromLinesRaw(csvLines, key);
-    if (!unchanged) {
-      syncCsvSheet(csvLines, v);
-    } else {
+    state.csvRawLines = csvLines;
+    var filterKey = (state.filterEmptyCsv ? "F1:" : "F0:") + csvLines.join("\n");
+    if (filterKey === lastCsvListKey) {
+      updateCsvActionButtons(!!state.selectedCsv);
       markCsvSelected();
+      return state.selectedCsv;
     }
-    return v;
+    lastCsvListKey = filterKey;
+
+    var parsed = parseCsvListEntries(csvLines);
+    var vis = parsed.visible;
+    if (vis.length > 0) {
+      var keep = false;
+      if (state.selectedCsv) {
+        for (var k = 0; k < vis.length; k++) {
+          if (vis[k].name === state.selectedCsv) { keep = true; break; }
+        }
+      }
+      if (!keep) state.selectedCsv = vis[0].name;
+      updateCsvActionButtons(true);
+    } else {
+      state.selectedCsv = "";
+      updateCsvActionButtons(false);
+      resetCsvUiEmpty(parsed.empty.length ? ("已过滤 " + parsed.empty.length + " 份 1 行空会话") : undefined);
+    }
+    syncCsvSheet(parsed, state.selectedCsv);
+    return state.selectedCsv;
   }
 
   async function loadDiag(includeCsvChart) {
@@ -1602,6 +1754,9 @@
     loadDiag(includeCsvChart).then(function (ok) {
       if (ok && includeCsvChart) state.csvLoaded = true;
       state.csvLoading = false;
+      if (ok && !state.reconLoaded && !reconLoading) {
+        setTimeout(function () { loadRecon(false, true); }, 250);
+      }
     }, function () {
       state.csvLoading = false;
     });
@@ -1646,7 +1801,65 @@
       }
     }
     $("logPre").textContent = filtered.length ? filtered.join("\n") : "(当前过滤条件下无日志)";
+    var meta = $("logEntryMeta");
+    if (meta) {
+      var totalLines = lines.filter(Boolean).length;
+      meta.textContent = totalLines ? (totalLines + " 行") : "cvchg.log";
+    }
   }
+
+  var reconLoading = false;
+  var reconTimer = null;
+  async function loadRecon(force, silent) {
+    if (state.reconLoaded && !force && state.reconText) {
+      var cachedPre = $("reconPre");
+      if (cachedPre && cachedPre.textContent !== state.reconText) cachedPre.textContent = state.reconText;
+      return true;
+    }
+    if (reconLoading) return false;
+    reconLoading = true;
+    var pre = $("reconPre");
+    if (!silent && pre && !state.reconText) pre.textContent = "正在只读采集硬件与内核信息…";
+    try {
+      var res = await execAsync("MODDIR=" + moduleDir + " " + moduleDir + "/bin/cvchg recon");
+      if (res && res.code === 0 && res.out) {
+        state.reconText = String(res.out).trim();
+        state.reconLoaded = true;
+        if (pre) pre.textContent = state.reconText;
+        return true;
+      }
+      var errMsg = (res && (res.err || res.out)) || "未能读取硬件侦察报告（需在 KernelSU WebUI 环境运行）";
+      if (!silent && pre && !state.reconText) pre.textContent = errMsg;
+      if (!silent && hasKsu()) toast("硬件侦察读取失败");
+      return false;
+    } finally {
+      reconLoading = false;
+    }
+  }
+
+  function openReconSheet() {
+    var pre = $("reconPre");
+    if (state.reconLoaded && state.reconText && pre && pre.textContent !== state.reconText) {
+      pre.textContent = state.reconText;
+    }
+    openSheetMask("reconBackdrop", "reconSheet");
+    if (state.reconLoaded && state.reconText) return;
+    if (reconTimer) clearTimeout(reconTimer);
+    reconTimer = setTimeout(function () {
+      reconTimer = null;
+      if (isMaskOpen("reconBackdrop")) loadRecon(false, false);
+    }, 390);
+  }
+  function closeReconSheet() {
+    if (reconTimer) { clearTimeout(reconTimer); reconTimer = null; }
+    closeSheetMask("reconBackdrop", "reconSheet");
+  }
+
+  function openLogSheet() {
+    openSheetMask("logBackdrop", "logSheet");
+    if (!state.rawLogs) loadLogs();
+  }
+  function closeLogSheet() { closeSheetMask("logBackdrop", "logSheet"); }
 
   function pad2(n) {
     return n < 10 ? "0" + n : String(n);
@@ -1815,7 +2028,6 @@
     for (var i = 0; i < spec.length; i++) {
       var wrap = document.createElement("span");
       var em = document.createElement("span");
-      em.className = "ro-k";
       em.textContent = spec[i][1] + " ";
       var b = document.createElement("b");
       wrap.appendChild(em);
@@ -2142,8 +2354,8 @@
       var statsFrag = document.createDocumentFragment();
       var statItems = [
         "点数 " + (kv.ROWS || 0),
-        "峰值 " + (kv.PEAK_W || 0) + "W",
-        "峰温 " + (kv.PEAK_T || 0) + "°C",
+        "峰值功率 " + (kv.PEAK_W || 0) + "W",
+        "峰值温度 " + (kv.PEAK_T || 0) + "°C",
         protoLabel + " · TR " + (kv.TIMER_DONE || 0)
       ];
       for (var sIdx = 0; sIdx < statItems.length; sIdx++) {
@@ -2181,23 +2393,22 @@
             toast(formatCmdError(res, kv, "删除记录失败"));
             return;
           }
-          var sel = $("csvSelect");
-          var curSelected = (sel && sel.value) || (state.csvDetail ? state.csvDetail.file : "");
+          var curSelected = state.selectedCsv || (state.csvDetail ? state.csvDetail.file : "");
           var isCurrent = (filename === curSelected) || !!(state.csvDetail && state.csvDetail.file === filename);
           lastCsvListKey = null;
           if (isCurrent) {
             closeCsvModal();
             closeCsvSheet();
-            if (sel) sel.value = "";
+            state.selectedCsv = "";
             resetCsvUiEmpty();
             updateCsvActionButtons(false);
-            if ($("csvSelectValue")) $("csvSelectValue").textContent = "—";
-            if ($("csvSelectSummary")) $("csvSelectSummary").textContent = "暂无充电会话记录";
+            setText("csvSelectValue", "—");
+            setText("csvSelectSummary", "暂无充电会话记录");
             await loadDiag(true);
           } else {
             var ok = await loadDiag(false);
             if (ok) {
-              var nowSel = sel ? sel.value : "";
+              var nowSel = state.selectedCsv;
               if (!nowSel) {
                 closeCsvModal();
                 closeCsvSheet();
@@ -2216,18 +2427,24 @@
 
   function renderCsvChart(points) {
     var svg = $("csvSvg");
+    if (!svg) return;
     if (!points.length) {
+      svg.setAttribute("preserveAspectRatio", "xMidYMid meet");
       svg.innerHTML = '<text x="170" y="78" text-anchor="middle" fill="var(--coui-text-muted)" font-size="12">该会话暂无有效采样点</text>';
       return;
     }
+    svg.setAttribute("preserveAspectRatio", "none");
     var W = 340, H = 150, padL = 8, padR = 8, padT = 10, padB = 14;
     var pwrs = [], vbats = [], temps = [];
+    var rawMaxP = 0;
     for (var i = 0; i < points.length; i++) {
-      pwrs.push(points[i].power);
+      var p = points[i].power;
+      if (p > rawMaxP) rawMaxP = p;
+      pwrs.push(p);
       vbats.push(points[i].vbat / 1000);
       temps.push(points[i].temp);
     }
-    var maxP = Math.max(10, Math.max.apply(null, pwrs) * 1.1);
+    var maxP = Math.max(10, rawMaxP * 1.1);
     var minV = 3.2, maxV = 4.65;
     var minT = 20, maxT = 60;
 
@@ -2252,20 +2469,9 @@
 
   var TAB_NAMES = ["overview", "tuning", "diag"];
   var TAB_IDS = ["tab-overview", "tab-tuning", "tab-diag"];
-  var TAB_ORDER = { overview: 0, tuning: 1, diag: 2 };
   var curIdx = 0;
 
-  function setDockPillPosition(idx, dragOffsetPx) {
-    var pill = $("dockPill");
-    if (!pill) return;
-    if (typeof dragOffsetPx === "number") {
-      pill.style.transform = "translate3d(" + dragOffsetPx.toFixed(1) + "px, 0, 0) scale(1.06)";
-    } else {
-      pill.style.transform = "translate3d(" + (idx * 100) + "%, 0, 0)";
-    }
-  }
-
-  function applyTab(i, fromScrub) {
+  function applyTab(i) {
     i = Math.max(0, Math.min(TAB_NAMES.length - 1, i));
     curIdx = i;
     var tab = TAB_NAMES[i];
@@ -2284,12 +2490,9 @@
       navs[j].classList.toggle("active", active);
       navs[j].setAttribute("aria-selected", active ? "true" : "false");
     }
-    if (!fromScrub) setDockPillPosition(i);
     state.tab = tab;
     if (tab === "overview") {
-      if (state.csvLoaded) {
-        requestAnimationFrame(function () { try { renderCsvChart(state.csvPoints || []); } catch (e) {} });
-      } else {
+      if (!state.csvLoaded) {
         triggerLoadDiag(true);
       }
     } else if (tab === "diag") {
@@ -2305,12 +2508,7 @@
     }
   }
 
-  function switchTab(tab) {
-    if (TAB_ORDER[tab] === undefined || state.tab === tab) return;
-    applyTab(TAB_ORDER[tab], false);
-  }
-
-  /* OPCamera Pro 同款悬浮底栏：点击弹簧滑动 + 按住拖移跟手胶囊 + 原地淡入淡出 */
+  /* OPCamera Pro 同款悬浮底栏：点击整条 dock 回弹 + 按住拖移切换 + 原地淡入淡出 */
   function initDockScrub() {
     var dock = $("couiDock");
     if (!dock) return;
@@ -2327,15 +2525,13 @@
       var relX = clientX - rect.left - pad;
       var clampedX = Math.max(0, Math.min(innerW - 1, relX));
       var targetIdx = Math.min(2, Math.floor(clampedX / slotW));
-      var pillLeft = Math.max(0, Math.min(innerW - slotW, relX - slotW / 2));
-      return { targetIdx: targetIdx, pillLeft: pillLeft, rect: rect };
+      return { targetIdx: targetIdx, rect: rect };
     }
 
     function updateFromClientX(clientX) {
       var m = getMetrics(clientX);
-      setDockPillPosition(m.targetIdx, m.pillLeft);
       if (m.targetIdx !== curIdx) {
-        applyTab(m.targetIdx, true);
+        applyTab(m.targetIdx);
       }
     }
 
@@ -2343,6 +2539,7 @@
       activePointer = null;
       isDragging = false;
       dock.classList.remove("scrubbing");
+      dock.classList.remove("is-pressed");
     }
 
     dock.addEventListener("pointerdown", function (e) {
@@ -2351,6 +2548,7 @@
       activePointer = e.pointerId;
       startX = e.clientX;
       isDragging = false;
+      dock.classList.add("is-pressed");
       try { dock.setPointerCapture(e.pointerId); } catch (_err) {}
     });
 
@@ -2370,35 +2568,30 @@
       if (isDragging) {
         updateFromClientX(e.clientX);
         resetPointer();
-        setDockPillPosition(curIdx);
       } else {
         var m = getMetrics(e.clientX);
         var insideY = e.clientY >= m.rect.top - 16 && e.clientY <= m.rect.bottom + 16;
         resetPointer();
-        if (insideY) applyTab(m.targetIdx, false);
+        if (insideY) applyTab(m.targetIdx);
       }
     });
 
     dock.addEventListener("pointercancel", function () {
       if (activePointer === null) return;
       resetPointer();
-      setDockPillPosition(curIdx);
     });
     dock.addEventListener("lostpointercapture", function () {
       if (activePointer === null) return;
       resetPointer();
-      setDockPillPosition(curIdx);
     });
 
     var items = document.querySelectorAll(".dock-item");
     for (var i = 0; i < items.length; i++) {
       items[i].addEventListener("click", function () {
         if (Date.now() - lastPointerTs < 350) return;
-        applyTab(Number(this.getAttribute("data-tab")), false);
+        applyTab(Number(this.getAttribute("data-tab")));
       });
     }
-
-    setDockPillPosition(0);
   }
 
   function tryFullscreen() {
@@ -2460,127 +2653,60 @@
       toast("已刷新");
     });
 
-    // Tab 2 开关统一乐观执行：0ms 在队列外立即翻色 + pendingSwitches 防轮询回写 + 队列清空时回读真实状态
-    function submitSwitchToggle(switchId, cfgKey, pairs, prevVal, nextVal, onSuccess) {
-      setSwitch(switchId, nextVal === "1");
-      state.status[cfgKey] = nextVal;
-      pendingSwitches[cfgKey] = (pendingSwitches[cfgKey] || 0) + 1;
-      mutationGen++;
-      enqueueMutation(async function () {
-        var ok = false;
-        try {
-          ok = await applyConfPairs(pairs, {
-            quiet: true,
-            deferStatus: true,
-            keepDirty: true,
-            onRollback: function () {
-              if ((pendingSwitches[cfgKey] || 0) <= 1) {
-                if (state.status) state.status[cfgKey] = prevVal;
-                setSwitch(switchId, prevVal === "1");
-              }
-            }
-          });
-          if (ok && onSuccess) onSuccess(nextVal);
-        } finally {
-          pendingSwitches[cfgKey] = Math.max(0, (pendingSwitches[cfgKey] || 1) - 1);
-          if (pendingMutationCount <= 1) {
-            loadStatus(true);
-          }
+    // Tab 1 开关统一改为“待保存草稿”模式：切换即标记 dirty，随右上角“应用”保存
+    function togglePendingSwitch(switchId) {
+      if (!state.status) return;
+      setSwitch(switchId, !isSwitchOn(switchId));
+      setDirty(isFormDirty());
+    }
+
+    function handleProtoSwitchClick(switchId) {
+      if (!state.status) return;
+      var nextOn = !isSwitchOn(switchId);
+      if (!nextOn) {
+        var uAfter = switchId === "ufcsSwitch" ? false : isSwitchOn("ufcsSwitch");
+        var vAfter = switchId === "voocSwitch" ? false : isSwitchOn("voocSwitch");
+        var pAfter = switchId === "ppsSwitch" ? false : isSwitchOn("ppsSwitch");
+        if (!uAfter && !vAfter && !pAfter) {
+          toast("至少保留一种快充协议，不能同时关闭 UFCS / VOOC / PPS");
+          return;
         }
-      });
-    }
-
-    // Tab 2 协议开关（0ms 乐观更新 + 跨键约束检查 + 串行落盘 + 失败回滚，与表单 dirty 隔离）
-    function handleProtoSwitchClick(cfgKey, switchId) {
-      if (!state.status) return;
-      var curU = state.status.CFG_UFCS_ENABLE === "0" ? "0" : "1";
-      var curV = state.status.CFG_VOOC_ENABLE === "0" ? "0" : "1";
-      var curP = state.status.CFG_PPS_ENABLE === "0" ? "0" : "1";
-      var prevVal = state.status[cfgKey] === "0" ? "0" : "1";
-      var next = prevVal === "1" ? "0" : "1";
-
-      var nextU = cfgKey === "CFG_UFCS_ENABLE" ? next : curU;
-      var nextV = cfgKey === "CFG_VOOC_ENABLE" ? next : curV;
-      var nextP = cfgKey === "CFG_PPS_ENABLE" ? next : curP;
-
-      if (nextU === "0" && nextV === "0" && nextP === "0") {
-        setSwitch(switchId, prevVal === "1");
-        toast("至少保留一种快充协议，不能同时关闭 UFCS / VOOC / PPS");
-        return;
       }
-
-      var confKey = cfgKey.replace(/^CFG_/, "");
-      submitSwitchToggle(switchId, cfgKey, [confKey + "=" + next], prevVal, next);
+      togglePendingSwitch(switchId);
     }
 
-    onEl("ufcsSwitch", "click", function () { handleProtoSwitchClick("CFG_UFCS_ENABLE", "ufcsSwitch"); });
-    onEl("voocSwitch", "click", function () { handleProtoSwitchClick("CFG_VOOC_ENABLE", "voocSwitch"); });
-    onEl("ppsSwitch", "click", function () { handleProtoSwitchClick("CFG_PPS_ENABLE", "ppsSwitch"); });
-
-    onEl("timerResetSwitch", "click", function () {
-      if (!state.status) return;
-      var prevVal = state.status.CFG_TIMER_RESET_ENABLE === "1" ? "1" : "0";
-      var next = prevVal === "1" ? "0" : "1";
-      submitSwitchToggle("timerResetSwitch", "CFG_TIMER_RESET_ENABLE", ["TIMER_RESET_ENABLE=" + next], prevVal, next);
-    });
-
+    onEl("ufcsSwitch", "click", function () { handleProtoSwitchClick("ufcsSwitch"); });
+    onEl("voocSwitch", "click", function () { handleProtoSwitchClick("voocSwitch"); });
+    onEl("ppsSwitch", "click", function () { handleProtoSwitchClick("ppsSwitch"); });
+    onEl("timerResetSwitch", "click", function () { togglePendingSwitch("timerResetSwitch"); });
     onEl("shellInjectSwitch", "click", function () {
       if (!state.status || state.status.SHELL_INJECT_NODE_OK === "0") return;
-      var prevVal = state.status.CFG_SHELL_TEMP_INJECT === "1" ? "1" : "0";
-      var next = prevVal === "1" ? "0" : "1";
-      submitSwitchToggle("shellInjectSwitch", "CFG_SHELL_TEMP_INJECT", ["SHELL_TEMP_INJECT=" + next], prevVal, next);
+      togglePendingSwitch("shellInjectSwitch");
     });
-
     onEl("bypassBuckSwitch", "click", function () {
       if (!state.status || state.status.PLC_FORCE_BUCK_NODE_OK === "0") return;
-      var prevVal = state.status.CFG_BYPASS_FORCE_BUCK === "1" ? "1" : "0";
-      var next = prevVal === "1" ? "0" : "1";
-      submitSwitchToggle("bypassBuckSwitch", "CFG_BYPASS_FORCE_BUCK", ["BYPASS_FORCE_BUCK=" + next], prevVal, next);
+      togglePendingSwitch("bypassBuckSwitch");
     });
-
-    // Tab 2 内核钩子配置开关：写 cvchg.conf，由运行中的 cvchg 控制器热同步，不直接裸写内核节点
-    function enqueueHookToggle(switchId, cfgKey, confKey, extraPairs) {
-      if (!state.status || state.status.HOOK_LOADED !== "1") return;
-      var prevVal = state.status[cfgKey] === "1" ? "1" : "0";
-      var nextVal = prevVal === "1" ? "0" : "1";
-      var pairs = [confKey + "=" + nextVal];
-      if (extraPairs && extraPairs.length) pairs = pairs.concat(extraPairs);
-      submitSwitchToggle(switchId, cfgKey, pairs, prevVal, nextVal);
-    }
     onEl("ladderSwitch", "click", function () {
       if (!state.status || state.status.HOOK_LOADED !== "1") return;
-      var curOn = state.status.CFG_LADDER_HOOK_ENABLE === "1";
-      var curPpsSp = num(state.status.CFG_PPS_SETPOINT, 4550);
+      var curOn = isSwitchOn("ladderSwitch");
+      var curPpsSp = num($("inPpsSetpoint") ? $("inPpsSetpoint").value : "", num(state.status.CFG_PPS_SETPOINT, 4550));
       if (curOn && curPpsSp > 4490) {
-        openModal(
-          "关闭阶梯末档改写",
-          "当前 PPS_SETPOINT 为 " + curPpsSp + "mV（>4490mV）。关闭阶梯钩子将同步把 PPS_SETPOINT 降至 4480mV 以避开三方 PPS 末档掉压门限，是否继续？",
-          function () {
-            if (!state.status || state.status.HOOK_LOADED !== "1") return;
-            var prevVal = state.status.CFG_LADDER_HOOK_ENABLE === "1" ? "1" : "0";
-            if (prevVal === "0") return;
-            submitSwitchToggle(
-              "ladderSwitch",
-              "CFG_LADDER_HOOK_ENABLE",
-              ["LADDER_HOOK_ENABLE=0", "PPS_SETPOINT=4480"],
-              prevVal,
-              "0",
-              function () {
-                if (state.formBaseline) state.formBaseline.PPS_SETPOINT = 4480;
-                if (state.status) state.status.CFG_PPS_SETPOINT = "4480";
-                if ($("inPpsSetpoint")) $("inPpsSetpoint").value = "4480";
-                setDirty(isFormDirty());
-              }
-            );
-          },
-          true
-        );
+        setSwitch("ladderSwitch", false);
+        if (state.hvUnlocked && $("inPpsSetpoint")) {
+          $("inPpsSetpoint").value = "4480";
+          toast("已同步将待保存的 PPS_SETPOINT 降至 4480mV，点击应用生效");
+        } else {
+          toast("关闭阶梯钩子时请同时解锁并将 PPS_SETPOINT 降至 ≤4490mV 后点击应用");
+        }
+        setDirty(isFormDirty());
         return;
       }
-      enqueueHookToggle("ladderSwitch", "CFG_LADDER_HOOK_ENABLE", "LADDER_HOOK_ENABLE");
+      togglePendingSwitch("ladderSwitch");
     });
     onEl("fullHookSwitch", "click", function () {
-      enqueueHookToggle("fullHookSwitch", "CFG_FULL_HOOK_ENABLE", "FULL_HOOK_ENABLE");
+      if (!state.status || state.status.HOOK_LOADED !== "1") return;
+      togglePendingSwitch("fullHookSwitch");
     });
 
     onEl("ladderResetBtn", "click", function () {
@@ -2596,7 +2722,7 @@
             await loadStatus(true);
             return;
           }
-          toast("已清除停写标记，拔插充电器后生效");
+          toast("已清除停止改写标记，重插充电器后生效");
           await loadStatus(true);
         } finally { setBusy(false); }
       });
@@ -2625,7 +2751,7 @@
 
     onEl("stopClearBtn", "click", function () {
       if (state.busy) return;
-      openModal("停用控充并释放节点", "将停止所有后台服务、清零全部强控 votable 节点与内核钩子并恢复 mmi=1，立即退回原厂充电策略（不卸载模块）。", function () {
+      openModal("停用并释放节点", "将停止所有后台服务、清零全部强控 votable 节点与内核钩子并恢复 mmi=1，立即退回原厂充电策略（不卸载模块）。", function () {
         enqueueMutation(async function () {
           setBusy(true);
           mutationGen++;
@@ -2633,11 +2759,11 @@
             var res = await execAsync(sh("stop_and_clear"));
             var kv = parseKV(res.out);
             if (!isCmdOk(res, kv)) {
-              toast(formatCmdError(res, kv, "停用控充失败"));
+              toast(formatCmdError(res, kv, "停用模块接管失败"));
               await loadStatus(true);
               return;
             }
-            toast("已停用控充并释放全部强控节点");
+            toast("已停用模块接管并释放全部强控节点");
             await loadStatus(true);
           } finally { setBusy(false); }
         });
@@ -2680,6 +2806,7 @@
               await loadStatus(true);
               return;
             }
+            lastTuningCfgKey = null;
             setDirty(false);
             if (kv.DEFERRED_HIGH_TEMP === "1") {
               toast("已恢复默认配置；当前处于高温退回原厂状态，降温恢复后自动生效");
@@ -2704,9 +2831,8 @@
     onEl("discardBtn", "click", function () {
       restoreAllFieldsFromBaseline();
       setDirty(false);
-      // 开关类改动即时生效，同步回填本地基线后再异步拉取后端真实状态校验
       loadStatus(true);
-      toast("已撤销未保存修改（开关类改动已即时生效，不受撤销影响）");
+      toast("已撤销未保存修改");
     });
 
     // Tab 2 增量保存：先做完整前端范围与跨键预校验，再仅提交相对 formBaseline 变更的键
@@ -2729,6 +2855,22 @@
         if (base[key] === undefined || val !== base[key]) {
           pairs.push(key + "=" + val);
         }
+      }
+
+      for (var wIdx = 0; wIdx < SWITCH_FIELDS.length; wIdx++) {
+        var sf = SWITCH_FIELDS[wIdx];
+        var sKey = sf[0], swId = sf[1], sDef = sf[2];
+        var sVal = isSwitchOn(swId) ? 1 : 0;
+        vals[sKey] = sVal;
+        var baseSw = base[sKey] !== undefined ? base[sKey] : sDef;
+        if (sVal !== baseSw) {
+          pairs.push(sKey + "=" + sVal);
+        }
+      }
+
+      if (vals.UFCS_ENABLE === 0 && vals.VOOC_ENABLE === 0 && vals.PPS_ENABLE === 0) {
+        toast("至少保留一种快充协议，不能同时关闭 UFCS / VOOC / PPS");
+        return;
       }
 
       // 完整跨键预校验（与 src/rust/config.rs Config::validate 一致）
@@ -2764,7 +2906,7 @@
         toast("解锁电压 FAILSAFE_RECOVER_MV (" + vals.FAILSAFE_RECOVER_MV + "mV) 不能大于慢升区 WARN_ZONE (" + vals.WARN_ZONE + "mV)");
         return;
       }
-      if (state.status.CFG_LADDER_HOOK_ENABLE === "0" && vals.PPS_SETPOINT > 4490) {
+      if (vals.LADDER_HOOK_ENABLE === 0 && vals.PPS_SETPOINT > 4490) {
         toast("阶梯钩子关闭时 PPS_SETPOINT (" + vals.PPS_SETPOINT + "mV) 不能大于 4490mV");
         return;
       }
@@ -2780,10 +2922,11 @@
 
     // 高压区解锁开关：关锁时仅还原高压字段回 formBaseline，保留非高压未保存改动
     onEl("unlockHvSwitch", "click", function () {
+      var hvBox = $("hvFields");
       if (state.hvUnlocked) {
         state.hvUnlocked = false;
         setSwitch("unlockHvSwitch", false);
-        var hvInputs = $("hvFields").querySelectorAll("input");
+        var hvInputs = hvBox ? hvBox.querySelectorAll("input") : [];
         for (var i = 0; i < hvInputs.length; i++) hvInputs[i].disabled = true;
         restoreHvFieldsFromBaseline();
         var stillDirty = isFormDirty();
@@ -2794,14 +2937,27 @@
       openModal("解锁高压保护参数", "修改 SETPOINT / PPS_SETPOINT / HARD_RED / FAILSAFE 直接影响电芯过压保护边界，建议保持默认基线。确认解锁编辑？", function () {
         state.hvUnlocked = true;
         setSwitch("unlockHvSwitch", true);
-        var hvInputs = $("hvFields").querySelectorAll("input");
+        var hvInputs = hvBox ? hvBox.querySelectorAll("input") : [];
         for (var i = 0; i < hvInputs.length; i++) hvInputs[i].disabled = false;
       }, true);
     });
 
     // Tab 1 CSV 选择、详情分析、导出与删除
-    onEl("csvSelect", "change", function () {
-      loadCsvData(this.value);
+    onEl("csvOptions", "click", function (e) {
+      var delBtn = e.target && e.target.closest ? e.target.closest(".csv-opt__del") : null;
+      if (delBtn) {
+        e.stopPropagation();
+        requestDeleteCsv(delBtn.getAttribute("data-del"));
+        return;
+      }
+      var optBtn = e.target && e.target.closest ? e.target.closest(".csv-opt") : null;
+      if (optBtn) {
+        var v = optBtn.getAttribute("data-v");
+        state.selectedCsv = v || "";
+        markCsvSelected();
+        closeCsvSheet();
+        loadCsvData(v);
+      }
     });
     onEl("csvSelectTrigger", "click", openCsvSheet);
     onEl("csvSelectTrigger", "keydown", function (e) {
@@ -2812,6 +2968,66 @@
     });
     onEl("csvSheetCloseBtn", "click", closeCsvSheet);
 
+    onEl("csvFilterToggle", "click", function () {
+      state.filterEmptyCsv = !state.filterEmptyCsv;
+      try { window.localStorage && window.localStorage.setItem("cvchg_filter_empty_csv", state.filterEmptyCsv ? "1" : "0"); } catch (e) {}
+      var prevSel = state.selectedCsv;
+      lastCsvListKey = null;
+      var nextSel = renderCsvSelectFromLines(state.csvRawLines);
+      if (nextSel && nextSel !== prevSel) {
+        loadCsvData(nextSel);
+      }
+    });
+
+    onEl("pruneEmptyCsvBtn", "click", function () {
+      if (state.busy) return;
+      var parsed = parseCsvListEntries(state.csvRawLines);
+      var emptyItems = parsed.empty;
+      if (!emptyItems.length) { toast("暂无 1 行空会话"); return; }
+      openModal(
+        "清理 1 行空会话",
+        "将永久删除 " + emptyItems.length + " 份仅含 1 行的未接管记录（正在运行的当前会话会自动保留）。确认清理？",
+        function () {
+          enqueueMutation(async function () {
+            setBusy(true);
+            try {
+              var deleted = 0, skipped = 0;
+              var res = await execAsync(sh("csv_prune_empty"));
+              var kv = parseKV(res.out);
+              if (isCmdOk(res, kv)) {
+                deleted = num(kv.DELETED, 0);
+                skipped = num(kv.SKIPPED, 0);
+              } else if (kv && kv.CODE === "unknown_cmd") {
+                for (var i = 0; i < emptyItems.length; i++) {
+                  var fn = emptyItems[i].name;
+                  if (!isValidCsvName(fn)) continue;
+                  var r2 = await execAsync(sh("csv_delete '" + fn + "'"));
+                  var k2 = parseKV(r2.out);
+                  if (isCmdOk(r2, k2)) deleted++;
+                  else if (k2 && k2.CODE === "csv_in_use") skipped++;
+                }
+              } else {
+                toast(formatCmdError(res, kv, "清理空会话失败"));
+                return;
+              }
+              lastCsvListKey = null;
+              await loadDiag(true);
+              if (deleted > 0) {
+                toast("已清理 " + deleted + " 份空记录" + (skipped > 0 ? ("（跳过运行中 " + skipped + " 份）") : ""));
+              } else if (skipped > 0) {
+                toast("仅有的空记录正在使用中，已跳过");
+              } else {
+                toast("没有可清理的空记录");
+              }
+            } finally {
+              setBusy(false);
+            }
+          });
+        },
+        true
+      );
+    });
+
     onEl("csvChartTrigger", "click", openCsvModal);
     onEl("csvChartTrigger", "keydown", function (e) {
       if (e.key === "Enter" || e.key === " ") {
@@ -2821,17 +3037,18 @@
     });
     onEl("csvModalClose", "click", closeCsvModal);
     onEl("csvModalDelete", "click", function () {
-      var fn = state.csvDetail ? state.csvDetail.file : $("csvSelect").value;
+      var fn = state.csvDetail ? state.csvDetail.file : state.selectedCsv;
       requestDeleteCsv(fn);
     });
     onEl("deleteCsvBtn", "click", function () {
-      requestDeleteCsv($("csvSelect").value);
+      requestDeleteCsv(state.selectedCsv);
     });
     onEl("csvModalBackdrop", "click", function (e) {
       if (e.target === $("csvModalBackdrop")) closeCsvModal();
     });
 
-    var seriesBtns = $("csvSeriesBar").querySelectorAll(".series-chip");
+    var seriesBar = $("csvSeriesBar");
+    var seriesBtns = seriesBar ? seriesBar.querySelectorAll(".series-chip") : [];
     for (var sbi = 0; sbi < seriesBtns.length; sbi++) {
       seriesBtns[sbi].addEventListener("click", function () {
         var sk = this.getAttribute("data-series");
@@ -2855,26 +3072,28 @@
 
     var dSvg = $("csvDetailSvg");
     function flushScrub() { scrubPending = false; scrubCsvAtClientX(scrubX); }
-    dSvg.addEventListener("pointerdown", function (e) {
-      csvScrubbing = true;
-      if (csvDetailPlot) csvDetailPlot.rect = dSvgRect(dSvg);
-      try { dSvg.setPointerCapture(e.pointerId); } catch (_err) {}
-      scrubX = e.clientX;
-      scrubPending = false;
-      scrubCsvAtClientX(scrubX);
-    });
-    dSvg.addEventListener("pointermove", function (e) {
-      if (!csvScrubbing) return;
-      scrubX = e.clientX;
-      if (scrubPending) return;
-      scrubPending = true;
-      requestAnimationFrame(flushScrub);
-    });
-    dSvg.addEventListener("pointerup", function () {
-      csvScrubbing = false;
-      if (scrubPending) flushScrub();
-    });
-    dSvg.addEventListener("pointercancel", function () { csvScrubbing = false; scrubPending = false; });
+    if (dSvg) {
+      dSvg.addEventListener("pointerdown", function (e) {
+        csvScrubbing = true;
+        if (csvDetailPlot) csvDetailPlot.rect = dSvgRect(dSvg);
+        try { dSvg.setPointerCapture(e.pointerId); } catch (_err) {}
+        scrubX = e.clientX;
+        scrubPending = false;
+        scrubCsvAtClientX(scrubX);
+      });
+      dSvg.addEventListener("pointermove", function (e) {
+        if (!csvScrubbing) return;
+        scrubX = e.clientX;
+        if (scrubPending) return;
+        scrubPending = true;
+        requestAnimationFrame(flushScrub);
+      });
+      dSvg.addEventListener("pointerup", function () {
+        csvScrubbing = false;
+        if (scrubPending) flushScrub();
+      });
+      dSvg.addEventListener("pointercancel", function () { csvScrubbing = false; scrubPending = false; });
+    }
     onEl("csvDetailReadout", "click", function () {
       if (state.csvScrubIdx !== null) {
         state.csvScrubIdx = null;
@@ -2884,16 +3103,19 @@
 
     document.addEventListener("keydown", function (e) {
       if (e.key === "Escape") {
-        // 按 z-index 从顶到底依次关闭：确认弹窗 -> 会话选择器 -> CSV 详情弹窗
-        if (isMaskOpen("modalBackdrop")) { closeModal(); return; }
-        if (isMaskOpen("csvSheet")) { closeCsvSheet(); return; }
-        if (isMaskOpen("csvModalBackdrop")) closeCsvModal();
+        // 按 z-index 从顶到底依次关闭已打开弹层
+        for (var i = 0; i < SHEET_LAYERS.length; i++) {
+          if (isMaskOpen(SHEET_LAYERS[i].mask)) {
+            SHEET_LAYERS[i].close();
+            return;
+          }
+        }
       }
     });
 
     onEl("exportCsvBtn", "click", async function () {
       if (state.busy) return;
-      var bn = $("csvSelect").value;
+      var bn = state.selectedCsv;
       if (!bn) { toast("暂无可导出的 CSV"); return; }
       if (!isValidCsvName(bn)) { toast("无效的记录文件名"); return; }
       setBusy(true);
@@ -2904,9 +3126,51 @@
       } finally { setBusy(false); }
     });
 
-    // Tab 3 诊断与日志事件
+    // Tab 3 诊断与日志事件（含硬件侦察 recon 与日志二级弹窗）
     onEl("reloadNodesBtn", "click", async function () {
       if (await loadNodes()) toast("节点已刷新");
+    });
+
+    onEl("openReconBtn", "click", openReconSheet);
+    onEl("reconCloseBtn", "click", closeReconSheet);
+    onEl("reconBackdrop", "click", function (e) {
+      if (e.target === $("reconBackdrop")) closeReconSheet();
+    });
+    onEl("reloadReconBtn", "click", async function () {
+      if (state.busy || reconLoading) return;
+      setBusy(true);
+      try {
+        if (await loadRecon(true, false)) toast("硬件侦察已更新");
+      } finally { setBusy(false); }
+    });
+    onEl("copyReconBtn", "click", async function () {
+      if (!state.reconText) { toast("暂无可复制的报告"); return; }
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(state.reconText);
+          toast("已复制脱敏侦察报告");
+          return;
+        }
+      } catch (e) {}
+      try {
+        var ta = document.createElement("textarea");
+        ta.value = state.reconText;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        document.body.removeChild(ta);
+        toast("已复制脱敏侦察报告");
+      } catch (e2) {
+        toast("复制失败，请长按文本选取");
+      }
+    });
+
+    onEl("openLogBtn", "click", openLogSheet);
+    onEl("logCloseBtn", "click", closeLogSheet);
+    onEl("logBackdrop", "click", function (e) {
+      if (e.target === $("logBackdrop")) closeLogSheet();
     });
 
     onEl("reloadLogBtn", "click", async function () {
@@ -2923,7 +3187,8 @@
       } finally { setBusy(false); }
     });
 
-    var fBtns = $("logFilters").querySelectorAll(".chip-btn");
+    var logFilters = $("logFilters");
+    var fBtns = logFilters ? logFilters.querySelectorAll(".chip-btn") : [];
     for (var fi = 0; fi < fBtns.length; fi++) {
       fBtns[fi].addEventListener("click", function () {
         for (var x = 0; x < fBtns.length; x++) fBtns[x].classList.remove("active");
@@ -2950,6 +3215,8 @@
     bindSheetDragDismiss("modalDragZone", "modalSheet", "modalBackdrop", closeModal);
     bindSheetDragDismiss("csvSheetDragZone", "csvSheetPanel", "csvSheet", closeCsvSheet);
     bindSheetDragDismiss("csvModalDragZone", "csvModalSheet", "csvModalBackdrop", closeCsvModal);
+    bindSheetDragDismiss("reconDragZone", "reconSheet", "reconBackdrop", closeReconSheet);
+    bindSheetDragDismiss("logDragZone", "logSheet", "logBackdrop", closeLogSheet);
   }
 
   document.addEventListener("pointerdown", function once() {

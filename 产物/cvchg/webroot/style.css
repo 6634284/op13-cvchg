@@ -1,7 +1,7 @@
 /* ColorOS COUI Design System — unified with op13-battery-unlock (uvctl) */
 :root {
   color-scheme: light dark;
-  --coui-bg: #f3f4f6;
+  --coui-bg: #f4f6f5;
   --coui-card: #ffffff;
   --coui-card-2: #eef0f3;
   --coui-card-press: #e7e9ed;
@@ -25,16 +25,26 @@
 
   --coui-switch-off: #d6d9df;
   /* 清透液态毛玻璃（底栏、顶栏按钮、保存胶囊统一质感） */
-  --coui-dock-bg: linear-gradient(180deg, rgba(255, 255, 255, 0.50) 0%, rgba(255, 255, 255, 0.34) 100%);
-  --coui-dock-border: rgba(255, 255, 255, 0.80);
-  --coui-dock-shadow: 0 10px 30px rgba(0, 0, 0, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.94), inset 0 -0.5px 0 rgba(0, 0, 0, 0.04);
-  --coui-dock-pill: rgba(0, 0, 0, 0.055);
-  --coui-dock-pill-drag: rgba(255, 255, 255, 0.64);
-  --coui-dock-pill-drag-shadow: 0 4px 16px rgba(0, 0, 0, 0.10), inset 0 1px 0 rgba(255, 255, 255, 0.96);
+  --coui-dock-bg: linear-gradient(180deg, rgba(255, 255, 255, 0.42) 0%, rgba(255, 255, 255, 0.28) 50%, rgba(255, 255, 255, 0.38) 100%);
+  --coui-dock-border: transparent;
+  --coui-dock-shadow:
+    0 0 24px rgba(0, 0, 0, 0.18),
+    inset 0 0 6px rgba(255, 255, 255, 0.28),
+    inset 0 -5px 9px -3px rgba(255, 255, 255, 0.42),
+    inset 0 1px 2px rgba(255, 255, 255, 0.65);
+  --coui-dock-rim: linear-gradient(180deg, rgba(255, 255, 255, 0.92) 0%, rgba(255, 255, 255, 0.42) 14%, rgba(255, 255, 255, 0.18) 34%, rgba(255, 255, 255, 0.16) 64%, rgba(255, 255, 255, 0.48) 86%, rgba(255, 255, 255, 0.88) 100%);
+  --coui-dock-rim-width: 1.25px;
+  --coui-dock-rim-inset: -1px;
+  --coui-dock-blur: blur(5px) saturate(180%);
+  --coui-dock-glass-fallback: #f4f6f5;
 
-  --coui-btn-glass-shadow: 0 4px 16px rgba(0, 0, 0, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.85);
+  --coui-btn-glass-shadow:
+    0 0 24px rgba(0, 0, 0, 0.18),
+    inset 0 0 6px rgba(255, 255, 255, 0.26),
+    inset 0 -5px 8px -3px rgba(255, 255, 255, 0.40),
+    inset 0 1px 2px rgba(255, 255, 255, 0.65);
 
-  --coui-card-shadow: 0 2px 14px rgba(0, 0, 0, 0.032);
+  --coui-card-shadow: 0 1px 10px rgba(0, 0, 0, 0.028);
   --coui-radius: 24px;
   --top-inset: max(env(safe-area-inset-top, 0px), var(--window-inset-top, 0px));
   --bottom-inset: max(env(safe-area-inset-bottom, 0px), var(--window-inset-bottom, 0px));
@@ -62,13 +72,24 @@
     --coui-curr: #38c6d9;
     --coui-soc: #9d8aff;
     --coui-switch-off: #3a3b40;
-    --coui-dock-bg: linear-gradient(180deg, rgba(46, 46, 54, 0.48) 0%, rgba(24, 24, 30, 0.36) 100%);
-    --coui-dock-border: rgba(255, 255, 255, 0.16);
-    --coui-dock-shadow: 0 12px 34px rgba(0, 0, 0, 0.50), inset 0 1px 0 rgba(255, 255, 255, 0.15);
-    --coui-dock-pill: rgba(255, 255, 255, 0.11);
-    --coui-dock-pill-drag: rgba(255, 255, 255, 0.20);
-    --coui-dock-pill-drag-shadow: 0 4px 16px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.24);
-    --coui-btn-glass-shadow: 0 6px 18px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+    --coui-dock-bg: linear-gradient(180deg, rgba(52, 52, 56, 0.32) 0%, rgba(40, 40, 44, 0.28) 50%, rgba(48, 48, 52, 0.32) 100%);
+    --coui-dock-border: transparent;
+    --coui-dock-shadow:
+      0 8px 24px rgba(0, 0, 0, 0.50),
+      inset 0 0 6px rgba(255, 255, 255, 0.04),
+      inset 0 -5px 9px -3px rgba(255, 255, 255, 0.085),
+      inset 0 1px 2px rgba(255, 255, 255, 0.09);
+    --coui-dock-rim: linear-gradient(180deg, rgba(255, 255, 255, 0.22) 0%, rgba(255, 255, 255, 0.08) 12%, rgba(255, 255, 255, 0.03) 28%, rgba(255, 255, 255, 0.03) 64%, rgba(255, 255, 255, 0.09) 84%, rgba(255, 255, 255, 0.22) 100%);
+    --coui-dock-rim-width: 1.25px;
+    --coui-dock-rim-inset: -1px;
+    --coui-dock-blur: blur(5px) saturate(160%) brightness(0.76);
+    --coui-dock-text-sec: rgba(255, 255, 255, 0.72);
+    --coui-dock-glass-fallback: #1c1c1e;
+    --coui-btn-glass-shadow:
+      0 6px 18px rgba(0, 0, 0, 0.45),
+      inset 0 0 6px rgba(255, 255, 255, 0.04),
+      inset 0 -5px 8px -3px rgba(255, 255, 255, 0.085),
+      inset 0 1px 2px rgba(255, 255, 255, 0.09);
     --coui-card-shadow: none;
   }
 }
@@ -94,13 +115,24 @@
   --coui-curr: #38c6d9;
   --coui-soc: #9d8aff;
   --coui-switch-off: #3a3b40;
-  --coui-dock-bg: linear-gradient(180deg, rgba(46, 46, 54, 0.48) 0%, rgba(24, 24, 30, 0.36) 100%);
-  --coui-dock-border: rgba(255, 255, 255, 0.16);
-  --coui-dock-shadow: 0 12px 34px rgba(0, 0, 0, 0.50), inset 0 1px 0 rgba(255, 255, 255, 0.15);
-  --coui-dock-pill: rgba(255, 255, 255, 0.11);
-  --coui-dock-pill-drag: rgba(255, 255, 255, 0.20);
-  --coui-dock-pill-drag-shadow: 0 4px 16px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.24);
-  --coui-btn-glass-shadow: 0 6px 18px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  --coui-dock-bg: linear-gradient(180deg, rgba(52, 52, 56, 0.32) 0%, rgba(40, 40, 44, 0.28) 50%, rgba(48, 48, 52, 0.32) 100%);
+  --coui-dock-border: transparent;
+  --coui-dock-shadow:
+    0 8px 24px rgba(0, 0, 0, 0.50),
+    inset 0 0 6px rgba(255, 255, 255, 0.04),
+    inset 0 -5px 9px -3px rgba(255, 255, 255, 0.085),
+    inset 0 1px 2px rgba(255, 255, 255, 0.09);
+  --coui-dock-rim: linear-gradient(180deg, rgba(255, 255, 255, 0.22) 0%, rgba(255, 255, 255, 0.08) 12%, rgba(255, 255, 255, 0.03) 28%, rgba(255, 255, 255, 0.03) 64%, rgba(255, 255, 255, 0.09) 84%, rgba(255, 255, 255, 0.22) 100%);
+  --coui-dock-rim-width: 1.25px;
+  --coui-dock-rim-inset: -1px;
+  --coui-dock-blur: blur(5px) saturate(160%) brightness(0.76);
+  --coui-dock-text-sec: rgba(255, 255, 255, 0.72);
+  --coui-dock-glass-fallback: #1c1c1e;
+  --coui-btn-glass-shadow:
+    0 6px 18px rgba(0, 0, 0, 0.45),
+    inset 0 0 6px rgba(255, 255, 255, 0.04),
+    inset 0 -5px 8px -3px rgba(255, 255, 255, 0.085),
+    inset 0 1px 2px rgba(255, 255, 255, 0.09);
   --coui-card-shadow: none;
 }
 
@@ -162,6 +194,89 @@ html.modal-open, body.modal-open { overflow: hidden; }
   position: relative;
 }
 
+/* ColorOS 同款顶部/底部多层轻度递进高斯模糊（从红线与底部对称位置起，柔和渐进不遮文字、防跳变） */
+.edge-blur {
+  position: fixed;
+  left: 0;
+  right: 0;
+  margin-left: auto;
+  margin-right: auto;
+  max-width: 520px;
+  pointer-events: none;
+  z-index: 20;
+  transform: translateZ(0);
+}
+.edge-blur i {
+  position: absolute;
+  inset: 0;
+  display: block;
+  pointer-events: none;
+}
+.edge-blur-top {
+  top: 0;
+  height: calc(64px + var(--top-inset));
+}
+.edge-blur-bottom {
+  bottom: 0;
+  height: calc(86px + var(--bottom-inset));
+}
+/* 顶部 4 层递进（1px -> 1.8px -> 2.8px -> 4px，收在顶部大字上方） */
+.edge-blur-top .eb-1 {
+  -webkit-backdrop-filter: blur(1px);
+  backdrop-filter: blur(1px);
+  -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 32%, transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 0%, #000 32%, transparent 100%);
+}
+.edge-blur-top .eb-2 {
+  -webkit-backdrop-filter: blur(1.8px);
+  backdrop-filter: blur(1.8px);
+  -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 26%, transparent 82%);
+  mask-image: linear-gradient(to bottom, #000 0%, #000 26%, transparent 82%);
+}
+.edge-blur-top .eb-3 {
+  -webkit-backdrop-filter: blur(2.8px);
+  backdrop-filter: blur(2.8px);
+  -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 22%, transparent 64%);
+  mask-image: linear-gradient(to bottom, #000 0%, #000 22%, transparent 64%);
+}
+.edge-blur-top .eb-4 {
+  -webkit-backdrop-filter: blur(4px);
+  backdrop-filter: blur(4px);
+  -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 18%, transparent 46%);
+  mask-image: linear-gradient(to bottom, #000 0%, #000 18%, transparent 46%);
+}
+/* 底部 4 层对称递进 */
+.edge-blur-bottom .eb-1 {
+  -webkit-backdrop-filter: blur(1px);
+  backdrop-filter: blur(1px);
+  -webkit-mask-image: linear-gradient(to top, #000 0%, #000 32%, transparent 100%);
+  mask-image: linear-gradient(to top, #000 0%, #000 32%, transparent 100%);
+}
+.edge-blur-bottom .eb-2 {
+  -webkit-backdrop-filter: blur(1.8px);
+  backdrop-filter: blur(1.8px);
+  -webkit-mask-image: linear-gradient(to top, #000 0%, #000 26%, transparent 82%);
+  mask-image: linear-gradient(to top, #000 0%, #000 26%, transparent 82%);
+}
+.edge-blur-bottom .eb-3 {
+  -webkit-backdrop-filter: blur(2.8px);
+  backdrop-filter: blur(2.8px);
+  -webkit-mask-image: linear-gradient(to top, #000 0%, #000 22%, transparent 64%);
+  mask-image: linear-gradient(to top, #000 0%, #000 22%, transparent 64%);
+}
+.edge-blur-bottom .eb-4 {
+  -webkit-backdrop-filter: blur(4px);
+  backdrop-filter: blur(4px);
+  -webkit-mask-image: linear-gradient(to top, #000 0%, #000 18%, transparent 46%);
+  mask-image: linear-gradient(to top, #000 0%, #000 18%, transparent 46%);
+}
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .edge-blur { display: none; }
+}
+@media (prefers-reduced-transparency: reduce) {
+  .edge-blur { display: none; }
+}
+
 /* 顶部极简动作栏（全三页悬浮常驻） */
 .top-actions {
   position: absolute;
@@ -184,10 +299,10 @@ html.modal-open, body.modal-open { overflow: hidden; }
   font-size: 12px;
   font-weight: 600;
   letter-spacing: 0.03em;
-  color: var(--coui-text-sec);
+  color: var(--coui-dock-text-sec, var(--coui-text-sec));
   background: var(--coui-dock-bg);
-  -webkit-backdrop-filter: blur(18px) saturate(180%);
-  backdrop-filter: blur(18px) saturate(180%);
+  -webkit-backdrop-filter: var(--coui-dock-blur);
+  backdrop-filter: var(--coui-dock-blur);
   border: 1px solid var(--coui-dock-border);
   box-shadow: var(--coui-btn-glass-shadow);
   padding: 5px 11px;
@@ -224,12 +339,14 @@ html.modal-open, body.modal-open { overflow: hidden; }
   border-radius: 999px;
   border: 1px solid var(--coui-dock-border);
   background: var(--coui-dock-bg);
-  -webkit-backdrop-filter: blur(18px) saturate(180%);
-  backdrop-filter: blur(18px) saturate(180%);
+  -webkit-backdrop-filter: var(--coui-dock-blur);
+  backdrop-filter: var(--coui-dock-blur);
   box-shadow: var(--coui-btn-glass-shadow);
   color: var(--coui-text);
   display: grid;
   place-items: center;
+  position: relative;
+  isolation: isolate;
   cursor: pointer;
   flex-shrink: 0;
   padding: 0;
@@ -237,8 +354,8 @@ html.modal-open, body.modal-open { overflow: hidden; }
 }
 .coui-icon-btn.refresh-btn { margin-left: 6px; }
 .coui-icon-btn:active { transform: scale(0.92); }
-.coui-icon-btn:disabled { opacity: 0.45; cursor: default; }
-.coui-icon-btn svg { width: 19px; height: 19px; }
+.coui-icon-btn:disabled { color: var(--coui-text-muted); cursor: default; }
+.coui-icon-btn svg { width: 19px; height: 19px; position: relative; z-index: 2; }
 .coui-discard-btn svg { width: 17px; height: 17px; }
 
 .ico-sun { display: none; }
@@ -256,25 +373,14 @@ html.modal-open, body.modal-open { overflow: hidden; }
   right: 0;
   top: 0;
   height: 36px;
-  display: inline-flex;
+  display: none;
   align-items: center;
   gap: 6px;
-  opacity: 0;
   pointer-events: none;
-  transform-origin: right center;
-  transform: translate3d(8px, 0, 0) scale(0.84);
-  transition:
-    transform 0.22s cubic-bezier(0.4, 0, 0.6, 1),
-    opacity 0.16s ease;
-  will-change: transform, opacity;
 }
 .top-btn-group.has-save .top-save-group {
-  opacity: 1;
+  display: inline-flex;
   pointer-events: auto;
-  transform: translate3d(0, 0, 0) scale(1);
-  transition:
-    transform 0.34s cubic-bezier(0.22, 1.14, 0.36, 1) 0.03s,
-    opacity 0.22s ease 0.03s;
 }
 .coui-save-pill {
   height: 36px;
@@ -282,10 +388,10 @@ html.modal-open, body.modal-open { overflow: hidden; }
   border-radius: 999px;
   border: 1px solid var(--coui-dock-border);
   background: var(--coui-dock-bg);
-  -webkit-backdrop-filter: blur(18px) saturate(180%);
-  backdrop-filter: blur(18px) saturate(180%);
+  -webkit-backdrop-filter: var(--coui-dock-blur);
+  backdrop-filter: var(--coui-dock-blur);
   box-shadow: var(--coui-btn-glass-shadow);
-  color: var(--coui-primary);
+  color: var(--coui-text);
   font-size: 13.5px;
   font-weight: 600;
   letter-spacing: 0.01em;
@@ -293,11 +399,15 @@ html.modal-open, body.modal-open { overflow: hidden; }
   align-items: center;
   gap: 5px;
   white-space: nowrap;
+  position: relative;
+  isolation: isolate;
   cursor: pointer;
   transition: transform 0.12s;
 }
 .coui-save-pill:active { transform: scale(0.93); }
-.coui-save-pill:disabled { opacity: 0.55; cursor: default; }
+.coui-save-pill:disabled { color: var(--coui-text-muted); cursor: default; }
+.coui-save-pill svg,
+.coui-save-pill span { position: relative; z-index: 2; }
 .coui-save-pill svg { width: 15px; height: 15px; flex-shrink: 0; }
 
 /* 全屏原地交叉淡入淡出页面容器（内容在清透悬浮底栏后方完整滚动穿透） */
@@ -324,19 +434,19 @@ html.modal-open, body.modal-open { overflow: hidden; }
   pointer-events: auto;
 }
 
-/* OPCamera Pro 同款大号左对齐展示标题 */
+/* ColorOS COUI 大号左对齐展示标题与节标题 */
 .page-title {
-  margin: 4px 4px 18px;
+  margin: 8px 4px 16px;
   font-size: 31px;
   line-height: 1.18;
-  font-weight: 600;
-  letter-spacing: -0.02em;
+  font-weight: 500;
+  letter-spacing: -0.015em;
   color: var(--coui-text);
 }
 
 .section-label {
   display: block;
-  margin: 18px 8px 8px;
+  margin: 18px 16px 10px;
   font-size: 13px;
   font-weight: 500;
   color: var(--coui-text-sec);
@@ -346,9 +456,14 @@ html.modal-open, body.modal-open { overflow: hidden; }
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  margin: 18px 8px 8px;
+  margin: 18px 16px 10px;
 }
 .section-head .section-label { margin: 0; }
+.section-note {
+  font-size: 12px;
+  color: var(--coui-text-muted);
+  text-align: right;
+}
 .head-btns { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
 
 .coui-text-btn {
@@ -381,7 +496,7 @@ html.modal-open, body.modal-open { overflow: hidden; }
   align-items: flex-start;
   gap: 8px;
   padding: 13px 16px;
-  border-radius: 18px;
+  border-radius: 20px;
   font-size: 13px;
   line-height: 1.5;
   font-weight: 500;
@@ -406,12 +521,12 @@ html.modal-open, body.modal-open { overflow: hidden; }
 }
 .notice-ico span { color: var(--coui-card); }
 
-/* COUI 24px 纯白无描边卡片 */
+/* COUI 20px 纯白/暗色无描边卡片 */
 .coui-card {
   background: var(--coui-card);
   border-radius: var(--coui-radius);
   box-shadow: var(--coui-card-shadow);
-  margin-bottom: 14px;
+  margin-bottom: 12px;
   overflow: hidden;
 }
 .coui-card[hidden] { display: none; }
@@ -459,41 +574,7 @@ html.modal-open, body.modal-open { overflow: hidden; }
   margin-top: 3px;
   font-size: 13px;
   color: var(--coui-text-sec);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.soc-ring {
-  width: 58px;
-  height: 58px;
-  border-radius: 999px;
-  flex-shrink: 0;
-  background: conic-gradient(var(--coui-primary) calc(var(--soc, 0) * 1%), var(--coui-card-2) 0);
-  display: grid;
-  place-items: center;
-  transition: background 0.3s ease;
-}
-.soc-ring-inner {
-  width: 46px;
-  height: 46px;
-  border-radius: 999px;
-  background: var(--coui-card);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-}
-.soc-ring-inner b {
-  font-size: 15px;
-  font-weight: 600;
-  line-height: 1.05;
-  color: var(--coui-text);
-  font-variant-numeric: tabular-nums;
-}
-.soc-ring-inner small {
-  font-size: 9.5px;
-  color: var(--coui-text-muted);
+  overflow-wrap: anywhere;
 }
 
 .coui-divider {
@@ -527,52 +608,42 @@ html.modal-open, body.modal-open { overflow: hidden; }
   font-weight: 500;
   color: var(--coui-text-sec);
 }
-.hero-tags {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-  gap: 6px;
-}
 
 /* 双列 KPI 卡 */
 .kpi-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 12px;
-  margin-bottom: 14px;
+  margin-bottom: 12px;
 }
 .kpi-card { margin-bottom: 0; padding: 18px 18px 16px; }
 .kpi-label { font-size: 13px; color: var(--coui-text-sec); }
 .kpi-val {
   margin: 6px 0 5px;
-  font-size: 23px;
+  font-size: clamp(17.5px, 4.7vw, 20.5px);
   font-weight: 600;
-  line-height: 1.15;
+  line-height: 1.2;
   color: var(--coui-text);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 .kpi-val small { font-size: 13.5px; font-weight: 500; color: var(--coui-text-sec); }
 .kpi-foot {
   font-size: 12.5px;
   color: var(--coui-text-sec);
   font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
 }
 
-/* 极简键值信息卡（无横线） */
-.kv-card { padding: 10px 20px; }
+/* COUI 极简键值信息卡（非可点击展示，无内部分隔横线） */
+.kv-card { padding: 12px 20px; }
 .kv-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  padding: 11px 0;
-  font-size: 14.5px;
+  gap: 12px;
+  padding: 10px 0;
+  font-size: 15px;
 }
 .kv-k { color: var(--coui-text-sec); flex-shrink: 0; }
 .kv-v {
@@ -588,40 +659,6 @@ html.modal-open, body.modal-open { overflow: hidden; }
   flex-wrap: wrap;
 }
 .kv-unit { font-size: 12px; font-weight: 500; color: var(--coui-text-sec); }
-
-/* 智能温控 4 格指标卡 */
-.thermal-card { padding: 18px 20px; }
-.metric-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
-}
-.metric-cell {
-  background: var(--coui-card-2);
-  border-radius: 16px;
-  padding: 12px 14px;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 0;
-}
-.metric-k { font-size: 12px; color: var(--coui-text-sec); }
-.metric-v {
-  font-size: 18px;
-  font-weight: 600;
-  color: var(--coui-text);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.metric-v small { font-size: 12px; font-weight: 500; color: var(--coui-text-sec); }
-.card-caption {
-  margin: 12px 2px 0;
-  font-size: 12.5px;
-  line-height: 1.45;
-  color: var(--coui-text-sec);
-}
 
 /* Mini Tags */
 .mini-tag {
@@ -641,30 +678,53 @@ html.modal-open, body.modal-open { overflow: hidden; }
 .mini-tag.red   { background: var(--coui-red-tint); color: var(--coui-red); }
 .mini-tag.gray  { background: var(--coui-card-2); color: var(--coui-text-sec); }
 
-/* 列表与菜单行 */
-.list-card { padding: 4px 0; }
+/* 列表与菜单行（舒展 COUI 间距） */
+.list-card { padding: 6px 0; }
 .list-sep {
   height: 1px;
   background: var(--coui-divider);
-  margin: 0 20px;
+  margin: 0 22px;
 }
 .menu-row {
   width: 100%;
   border: none;
   background: transparent;
-  padding: 15px 20px;
+  padding: 17px 22px;
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 14px;
   cursor: pointer;
   text-align: left;
 }
-.menu-row:active { background: var(--coui-card-2); }
+.menu-row:active:not(:disabled) { background: var(--coui-card-2); }
+.menu-row:disabled { opacity: 0.45; cursor: not-allowed; }
 .menu-ico { width: 24px; height: 24px; display: grid; place-items: center; flex-shrink: 0; }
-.menu-ico svg { width: 21px; height: 21px; }
+.menu-ico svg { width: 20px; height: 20px; }
 .ico-blue { color: var(--coui-primary); }
-.menu-label { font-size: 15px; font-weight: 500; color: var(--coui-text); }
-.menu-meta { font-size: 12.5px; color: var(--coui-text-muted); font-variant-numeric: tabular-nums; }
+.ico-green { color: var(--coui-green); }
+.ico-amber { color: var(--coui-amber); }
+.ico-red { color: var(--coui-red); }
+.ico-muted { color: var(--coui-text-sec); }
+.menu-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.menu-label {
+  font-size: 15px;
+  font-weight: 500;
+  color: var(--coui-text);
+  white-space: nowrap;
+}
+.menu-sub {
+  margin-top: 2px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--coui-amber);
+}
+.menu-sub[hidden] { display: none; }
+.menu-meta { font-size: 12.5px; color: var(--coui-text-muted); font-variant-numeric: tabular-nums; flex-shrink: 0; }
 .menu-chevron { font-size: 20px; color: var(--coui-text-muted); line-height: 1; flex-shrink: 0; }
 
 /* CSV 曲线卡 */
@@ -672,42 +732,36 @@ html.modal-open, body.modal-open { overflow: hidden; }
 .csv-picker-text {
   display: flex;
   flex-direction: column;
-  flex: 1;
-  min-width: 0;
+  flex: 0 1 auto;
+  min-width: 78px;
 }
 .csv-picker-sub {
   margin-top: 2px;
   font-size: 12px;
   color: var(--coui-text-sec);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
 }
 .csv-picker-val {
-  max-width: 128px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  flex: 1;
+  min-width: 0;
+  text-align: right;
+  overflow-wrap: anywhere;
+  line-height: 1.3;
 }
-.csv-body { padding: 14px 20px 0; }
+.csv-body { padding: 12px 22px 0; }
 .csv-stats {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 6px;
-  margin-bottom: 12px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px 12px;
+  padding: 2px 14px 10px;
 }
 .csv-stats span {
-  background: var(--coui-card-2);
-  border-radius: 12px;
-  padding: 7px 6px;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 500;
-  text-align: center;
   color: var(--coui-text-sec);
   font-variant-numeric: tabular-nums;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 .csv-chart-wrap {
   background: var(--coui-card-2);
@@ -724,7 +778,8 @@ html.modal-open, body.modal-open { overflow: hidden; }
 }
 .csv-chart-wrap svg {
   width: 100%;
-  height: 146px;
+  height: auto;
+  aspect-ratio: 340 / 150;
   display: block;
 }
 .chart-legend {
@@ -754,46 +809,12 @@ html.modal-open, body.modal-open { overflow: hidden; }
 .lg-curr { background: var(--coui-curr); }
 .lg-soc  { background: var(--coui-soc); }
 
-/* 运维按钮卡 */
-.ops-card { padding: 18px 20px 20px; }
-.ops-summary {
-  font-size: 13px;
-  color: var(--coui-text-sec);
-  margin-bottom: 14px;
+.ops-list-card { padding: 6px 0; }
+.ops-list-card .list-sep,
+.icon-list-card .list-sep,
+.csv-card > .list-sep {
+  margin-left: 60px;
 }
-.action-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
-}
-.coui-action-btn {
-  border: none;
-  border-radius: 18px;
-  padding: 13px 12px;
-  font-size: 14px;
-  font-weight: 600;
-  cursor: pointer;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 2px;
-  transition: transform 0.12s, background 0.12s, opacity 0.14s;
-}
-.coui-action-btn:active:not(:disabled) { transform: scale(0.96); }
-.coui-action-btn:disabled { opacity: 0.45; cursor: not-allowed; }
-.coui-action-btn.tint { background: var(--coui-primary-tint); color: var(--coui-primary); }
-.coui-action-btn.danger { background: var(--coui-red-tint); color: var(--coui-red); }
-.coui-action-btn.neutral { background: var(--coui-card-2); color: var(--coui-text); }
-.coui-action-btn.neutral:active:not(:disabled) { background: var(--coui-card-press); }
-.coui-action-btn .btn-hint {
-  display: block;
-  font-size: 10.5px;
-  font-weight: 500;
-  color: var(--coui-text-sec);
-  line-height: 1.2;
-}
-.coui-action-btn .btn-hint[hidden] { display: none; }
 
 /* COUI Pill Buttons */
 .coui-pill-btn {
@@ -891,52 +912,110 @@ html.modal-open, body.modal-open { overflow: hidden; }
 .coui-switch-btn.danger-on.on { background: var(--coui-red); }
 .coui-switch-btn:disabled { opacity: 0.45; cursor: not-allowed; }
 
-/* 表单卡片（Tab 1 调参） */
-.form-card { padding: 18px 20px 20px; }
-.card-inset-form { padding: 14px 20px 18px; }
-.card-desc {
-  margin: 0 0 14px;
-  font-size: 12.5px;
-  line-height: 1.48;
-  color: var(--coui-text-sec);
-}
-.form-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+/* COUI 行式表单项（Tab 1 参数调优：左标题+说明，右紧致输入胶囊） */
+.field-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   gap: 12px;
+  padding: 15px 22px;
+  cursor: text;
 }
-.field {
+.field-text {
+  flex: 1;
+  min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  min-width: 0;
+  gap: 3px;
 }
-.field span {
-  font-size: 12px;
-  color: var(--coui-text-sec);
+.field-title {
+  font-size: 15px;
+  font-weight: 500;
+  color: var(--coui-text);
   line-height: 1.35;
 }
-.field input {
-  width: 100%;
-  padding: 11px 14px;
-  border-radius: 16px;
-  border: 1.5px solid transparent;
+.field-sub {
+  font-size: 12px;
+  line-height: 1.42;
+  color: var(--coui-text-sec);
+  overflow-wrap: anywhere;
+}
+.field-input {
+  flex-shrink: 0;
+  width: 114px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
   background: var(--coui-card-2);
+  border: 1.5px solid transparent;
+  border-radius: 14px;
+  padding: 7px 10px;
+  transition: border-color 0.16s ease, background 0.16s ease;
+}
+.field-input:focus-within {
+  border-color: var(--coui-primary);
+  background: var(--coui-card);
+}
+.field-input input {
+  flex: 1;
+  min-width: 0;
+  width: 100%;
+  border: none;
+  background: transparent;
   color: var(--coui-text);
   font-size: 15px;
   font-weight: 600;
   font-family: inherit;
   font-variant-numeric: tabular-nums;
+  text-align: center;
   outline: none;
-  transition: border-color 0.16s ease, background 0.16s ease;
+  padding: 0;
 }
-.field input:focus {
-  border-color: var(--coui-primary);
-  background: var(--coui-card);
-}
-.field input:disabled {
+.field-input input:disabled {
   opacity: 0.46;
   cursor: not-allowed;
+}
+.field-input em {
+  font-style: normal;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--coui-text-muted);
+}
+
+/* 增强策略内嵌子折叠项 */
+.sub-disclosure > summary { list-style: none; cursor: pointer; }
+.sub-disclosure > summary::-webkit-details-marker { display: none; }
+.sub-disclosure-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 15px 22px;
+}
+.sub-disclosure-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.sub-disclosure[open] .accordion-chev {
+  transform: rotate(180deg);
+  color: var(--coui-primary);
+}
+.sub-disclosure-body {
+  padding-bottom: 2px;
+}
+.accordion-rows {
+  padding: 4px 0;
+}
+
+.card-desc {
+  margin: 0 0 14px;
+  font-size: 12.5px;
+  line-height: 1.48;
+  color: var(--coui-text-sec);
 }
 
 /* 折叠进阶参数卡 */
@@ -961,46 +1040,46 @@ html.modal-open, body.modal-open { overflow: hidden; }
   color: var(--coui-text-sec);
   display: grid;
   place-items: center;
-  font-size: 13px;
   flex-shrink: 0;
   transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), color 0.18s;
 }
+.accordion-chev svg { width: 15px; height: 15px; display: block; }
 .collapsible[open] .accordion-chev {
   transform: rotate(180deg);
   color: var(--coui-primary);
 }
-.accordion-body { padding: 16px 20px 20px; }
 
 .danger-card {
   box-shadow: var(--coui-card-shadow), inset 0 0 0 1px rgba(234, 52, 71, 0.22);
 }
 
-/* 诊断与日志 Tab 2 */
-.diag-card { padding: 18px 20px 20px; }
+/* 诊断与日志 Tab 2（非可点击展示卡去横线，对齐参考图舒展间距） */
+.diag-card { padding: 20px 22px 22px; }
+.diag-card .card-desc { margin: 0 0 16px; }
 .kv-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
+  gap: 18px 18px;
 }
 .kv-cell {
-  background: var(--coui-card-2);
-  border-radius: 16px;
-  padding: 11px 14px;
+  background: transparent;
+  padding: 0;
   min-width: 0;
-  overflow: hidden;
 }
-.kv-cell.kv-span { grid-column: 1 / -1; }
+.kv-cell.kv-span {
+  grid-column: 1 / -1;
+}
 .kv-cell span {
   display: block;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--coui-text-sec);
 }
 .kv-cell b {
   display: block;
-  margin-top: 3px;
-  font-size: 14px;
+  margin-top: 5px;
+  font-size: 14.5px;
   font-weight: 600;
-  line-height: 1.32;
+  line-height: 1.35;
   color: var(--coui-text);
   font-variant-numeric: tabular-nums;
   overflow-wrap: break-word;
@@ -1008,42 +1087,47 @@ html.modal-open, body.modal-open { overflow: hidden; }
 .kv-cell b .kv-sub,
 .kv-cell small {
   display: block;
-  margin-top: 2px;
+  margin-top: 3px;
   font-size: 11.5px;
   font-weight: 500;
-  line-height: 1.3;
+  line-height: 1.35;
   color: var(--coui-text-sec);
   font-variant-numeric: tabular-nums;
   overflow-wrap: break-word;
 }
 
-/* 节点列表卡（对齐 uvctl .vot-card） */
+/* 节点列表卡（COUI 双行列表项，彻底消除左右截断） */
 .vot-card { padding: 4px 20px; }
 .vot-empty { padding: 16px 0; color: var(--coui-text-sec); font-size: 13.5px; text-align: center; }
 .node-item {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
+  flex-direction: column;
+  gap: 4px;
   padding: 13px 0;
   border-bottom: 1px solid var(--coui-divider);
 }
 .node-item:last-child { border-bottom: none; }
+.node-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
 .node-left {
   flex: 1;
   min-width: 0;
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
 }
 .node-name {
-  font-size: 13px;
+  font-size: 13.5px;
   font-weight: 600;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   color: var(--coui-text);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 .node-meta {
   flex-shrink: 0;
@@ -1054,13 +1138,24 @@ html.modal-open, body.modal-open { overflow: hidden; }
 }
 .node-meta b { color: var(--coui-text); font-weight: 600; }
 .node-item.forced .node-meta b { color: var(--coui-primary); }
+.node-sub {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--coui-text-sec);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.node-sub[hidden] { display: none; }
 
-/* 日志卡 */
-.log-card { padding: 16px 20px 20px; }
+/* 日志过滤 COUI 胶囊分段器（对齐 ColorOS 电池“今天 | 过去7天”） */
 .log-filters {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 4px;
+  padding: 3px;
+  border-radius: 999px;
+  background: var(--coui-card-2);
   margin-bottom: 12px;
 }
 .chip-btn {
@@ -1074,10 +1169,48 @@ html.modal-open, body.modal-open { overflow: hidden; }
   cursor: pointer;
   transition: transform 0.12s, background 0.14s, color 0.14s;
 }
-.chip-btn:active { transform: scale(0.95); }
+.log-filters .chip-btn {
+  background: transparent;
+  padding: 7px 8px;
+  font-weight: 500;
+}
+.chip-btn:active { transform: scale(0.96); }
 .chip-btn.active {
   background: var(--coui-primary-tint);
   color: var(--coui-primary);
+}
+.log-filters .chip-btn.active {
+  background: var(--coui-card);
+  color: var(--coui-text);
+  font-weight: 600;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08);
+}
+:root[data-theme="dark"] .log-filters .chip-btn.active {
+  background: var(--coui-card-press);
+  box-shadow: none;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .log-filters .chip-btn.active {
+    background: var(--coui-card-press);
+    box-shadow: none;
+  }
+}
+.sheet-log-pre {
+  max-height: 56vh;
+  white-space: pre-wrap;
+  word-break: break-word;
+  contain: layout style;
+}
+.sheet-sub-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.sheet-inline-btn {
+  padding: 2px 8px;
+  font-size: 12px;
 }
 .log-pre {
   margin: 0;
@@ -1094,53 +1227,64 @@ html.modal-open, body.modal-open { overflow: hidden; }
   word-break: break-all;
 }
 
-/* COUI 高透液态毛玻璃悬浮底栏 + 滑动胶囊指示器（1:1 对标 uvctl） */
+/* COUI 悬浮底栏（单层 backdrop-filter 模糊 + 固定层优化 + 整条 dock 点击回弹） */
 .coui-dock {
   position: fixed;
-  left: 50%;
-  transform: translateX(-50%);
+  left: 0;
+  right: 0;
+  margin-left: auto;
+  margin-right: auto;
   bottom: calc(14px + var(--bottom-inset));
-  width: min(calc(100% - 32px), 488px);
-  height: 64px;
+  width: min(calc(100% - 56px), 420px);
+  height: 58px;
   padding: 5px;
   border-radius: 999px;
   background: var(--coui-dock-bg);
   border: 1px solid var(--coui-dock-border);
-  -webkit-backdrop-filter: blur(18px) saturate(190%);
-  backdrop-filter: blur(18px) saturate(190%);
+  -webkit-backdrop-filter: var(--coui-dock-blur);
+  backdrop-filter: var(--coui-dock-blur);
   box-shadow: var(--coui-dock-shadow);
   display: grid;
   grid-template-columns: repeat(3, 1fr);
   align-items: center;
   z-index: 30;
+  contain: layout style;
+  transform: translateZ(0);
+  will-change: transform;
   touch-action: none;
   user-select: none;
   -webkit-user-select: none;
+  transition: transform 0.55s cubic-bezier(0.22, 1.35, 0.36, 1);
 }
-.dock-pill {
+.top-badge { position: relative; }
+.top-badge::before,
+.coui-icon-btn::before,
+.coui-save-pill::before,
+.coui-dock::before {
+  content: "";
   position: absolute;
-  top: 5px;
-  left: 5px;
-  width: calc((100% - 10px) / 3);
-  height: calc(100% - 10px);
-  border-radius: 999px;
-  background: var(--coui-dock-pill);
+  inset: var(--coui-dock-rim-inset);
+  border-radius: inherit;
   pointer-events: none;
-  z-index: 0;
-  transition: transform 0.30s cubic-bezier(0.22, 1.15, 0.36, 1), background 0.16s, box-shadow 0.16s;
-  will-change: transform;
+  z-index: 1;
+  padding: var(--coui-dock-rim-width);
+  background: var(--coui-dock-rim);
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  mask-composite: exclude;
 }
-.coui-dock.scrubbing .dock-pill {
-  transition: background 0.12s, box-shadow 0.12s;
-  background: var(--coui-dock-pill-drag);
-  box-shadow: var(--coui-dock-pill-drag-shadow);
+.coui-dock.is-pressed {
+  transform: translateZ(0) scale(0.95);
+  transform-origin: center;
+  transition: transform 0.12s ease-out;
 }
 .dock-item {
   position: relative;
-  z-index: 1;
+  z-index: 2;
   border: none;
   background: transparent;
-  color: var(--coui-text-sec);
+  color: var(--coui-dock-text-sec, var(--coui-text-sec));
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -1156,6 +1300,12 @@ html.modal-open, body.modal-open { overflow: hidden; }
 .dock-item.active { color: var(--coui-text); }
 .dock-item.active span { font-weight: 600; }
 .coui-dock.scrubbing .dock-item.active { transform: scale(1.06); }
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .coui-dock { background: var(--coui-dock-glass-fallback); }
+}
+@media (prefers-reduced-transparency: reduce) {
+  .coui-dock { -webkit-backdrop-filter: none; backdrop-filter: none; background: var(--coui-dock-glass-fallback); }
+}
 
 /* COUI 底部全宽丝滑滑出弹窗（z-index 分层：详情 50 < 选择器 54 < 确认 58 < busybar 65 < toast 70） */
 .sheet-mask {
@@ -1185,14 +1335,13 @@ html.modal-open, body.modal-open { overflow: hidden; }
   max-width: 520px;
   max-height: 82vh;
   background: var(--coui-card);
-  border-radius: 32px 32px 0 0;
+  border-radius: 30px 30px 0 0;
   padding: 10px 24px calc(22px + var(--bottom-inset));
   display: flex;
   flex-direction: column;
   box-shadow: 0 -10px 36px rgba(0, 0, 0, 0.14);
   transform: translate3d(0, 100%, 0);
   transition: transform 0.24s cubic-bezier(0.4, 0, 0.7, 1);
-  will-change: transform;
 }
 .csv-detail-sheet {
   max-height: 88vh;
@@ -1201,8 +1350,12 @@ html.modal-open, body.modal-open { overflow: hidden; }
 .sheet-mask.open .coui-sheet {
   transform: translate3d(0, 0, 0);
   transition: transform 0.38s cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: transform;
 }
-.coui-sheet.dragging { transition: none !important; }
+.coui-sheet.dragging {
+  transition: none !important;
+  will-change: transform;
+}
 .sheet-drag-zone {
   padding: 2px 0 14px;
   touch-action: none;
@@ -1239,16 +1392,18 @@ html.modal-open, body.modal-open { overflow: hidden; }
 .sheet-body p:last-child { margin-bottom: 0; }
 .sheet-actions {
   display: flex;
-  gap: 12px;
+  gap: 10px;
   margin-top: 18px;
   flex-shrink: 0;
 }
 .sheet-actions button {
   flex: 1;
+  min-width: 0;
   height: 46px;
-  padding: 0 16px;
-  font-size: 15px;
+  padding: 0 12px;
+  font-size: 14.5px;
   font-weight: 600;
+  white-space: nowrap;
   border-radius: 999px;
 }
 .coui-sheet-cancel {
@@ -1263,7 +1418,22 @@ html.modal-open, body.modal-open { overflow: hidden; }
   transform: scale(0.97);
 }
 
-/* CSV 选择器行（COUI Radio + 删除） */
+/* CSV 选择器行（COUI 过滤清理条 + Radio + 删除） */
+.csv-sheet-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 0 12px;
+  border-bottom: 1px solid var(--coui-divider);
+  margin-bottom: 2px;
+}
+.csv-empty-tip {
+  padding: 20px 8px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--coui-text-sec);
+}
 .csv-options {
   display: flex;
   flex-direction: column;
@@ -1310,9 +1480,7 @@ html.modal-open, body.modal-open { overflow: hidden; }
   font-size: 14.5px;
   font-weight: 600;
   color: var(--coui-text);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 .csv-opt[aria-selected="true"] .csv-opt__title { color: var(--coui-primary); }
 .csv-opt__summary { margin-top: 2px; font-size: 12px; color: var(--coui-text-sec); }
@@ -1461,12 +1629,9 @@ html.modal-open, body.modal-open { overflow: hidden; }
 .coui-toast[hidden] { display: none; }
 
 @media (max-width: 380px) {
-  .form-grid { grid-template-columns: 1fr; }
-  .csv-stats { grid-template-columns: repeat(2, 1fr); }
   .hero-num { font-size: 34px; }
-  .kpi-val { font-size: 20px; }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .dock-pill, .coui-sheet, .tab-panel, .top-icon-pair, .top-save-group { transition-duration: 0.01ms !important; }
+  .coui-dock, .coui-sheet, .tab-panel, .top-icon-pair, .top-save-group { transition-duration: 0.01ms !important; }
 }
