@@ -1235,4 +1235,55 @@ mod tests {
         assert!(!pid3.ir_drop_hold);
         assert_eq!(c1.target_current, 4000); // full +500mA coarse ramp preserved
     }
+
+    #[test]
+    fn test_timer_reset_clears_ir_drop_and_resyncs_gauge() {
+        let cfg = Config::default();
+        let eff = compute_eff_thresholds(&cfg, 15); // sp=4560, warn=4500
+
+        // Session already touched eff.warn (4505mV), then throttled to 4450mV/7200mA and ran TIMER_RESET.
+        let mut g = GaugeTracker {
+            engage_ms: 1000,
+            ..GaugeTracker::default()
+        };
+        g.update(4505, 9000, 10_000);
+        g.update(4450, 7200, 11_000);
+        assert!(g.seen_fresh);
+        assert!(!g.slow_mode);
+
+        let mut pid = PidState {
+            integral: 200,
+            last_error: eff.setpoint - 4450,
+            seen_warn_vbat: true,
+            ir_drop_hold: true,
+            ..PidState::default()
+        };
+
+        // 6s later, TIMER_RESET finishes at vbat=4005mV, ibat=0mA (re-negotiated to 8.16V).
+        let now_end = 17_000;
+        g.resync_baseline(4005, 0, now_end);
+        pid.reset_after_timer_reset(&eff, 4005, now_end);
+
+        assert!(g.seen_fresh);
+        assert!(!g.stale);
+        assert!(!g.slow_mode);
+        assert!(!pid.seen_warn_vbat);
+        assert!(!pid.ir_drop_hold);
+        assert_eq!(pid.last_error, eff.setpoint - 4005);
+
+        // Next loop tick (1s later): vbat climbs 4005 -> 4042, ibat 0 -> 1279.
+        // Must NOT trigger false slow_mode or false ir_drop_hold, and coarse ramp remains available.
+        g.update(4042, 1279, now_end + 1000);
+        assert!(!g.slow_mode);
+        assert_eq!(g.dv_mv, 37);
+        assert_eq!(g.di_ma, 1279);
+        let out = pid.step(
+            &cfg, &eff, &g, 15, 4042, 1279, 54, false, true, false, 9100, 9100, 1000, 0, 6500,
+            -1,
+        );
+        assert!(!pid.ir_drop_hold);
+        assert_eq!(out.adjust, 1);
+        assert_eq!(out.target_current, 7000); // full +500mA coarse ramp intact
+        assert!(out.should_write);
+    }
 }

@@ -343,6 +343,19 @@ impl GaugeTracker {
         self.engage_ms = 0;
     }
 
+    /// Re-anchor baseline after an intentional interruption (e.g. TIMER_RESET)
+    /// without clearing `seen_fresh` or triggering false `slow_mode` / IR-drop deltas.
+    pub fn resync_baseline(&mut self, vbat_mv: i64, ibat_ma: i64, now_t: u64) {
+        self.last_vbat = vbat_mv;
+        self.last_ibat = ibat_ma;
+        self.change_ms = now_t;
+        self.dv_mv = 0;
+        self.di_ma = 0;
+        self.dt_ms = 1000;
+        self.fresh = false;
+        self.stale = false;
+    }
+
     pub fn update(&mut self, vbat_mv: i64, ibat_ma: i64, now_t: u64) {
         if self.change_ms == 0 {
             self.last_vbat = vbat_mv;
@@ -402,6 +415,14 @@ pub struct PidState {
 }
 
 impl PidState {
+    /// Re-sync IR-drop tracking and error baseline after an intentional TIMER_RESET pulse.
+    pub fn reset_after_timer_reset(&mut self, eff: &EffThresholds, vbat_mv: i64, now_t: u64) {
+        self.last_error = eff.setpoint - vbat_mv;
+        self.last_ms = now_t;
+        self.seen_warn_vbat = vbat_mv >= eff.warn;
+        self.ir_drop_hold = false;
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn step(
         &mut self,
@@ -1898,6 +1919,10 @@ impl Controller {
         self.adapter_peak_ibat = 0;
         self.throttle_hits = 0;
         self.thermal.reset_window(self.batt.batt_temp, now_end);
+        self.gauge
+            .resync_baseline(self.batt.vbat_mv, self.batt.ibat_ma, now_end);
+        self.pid
+            .reset_after_timer_reset(&self.eff, self.batt.vbat_mv, now_end);
 
         let ramp_tag = if renego_ok && self.batt.wired_vbus_mv < 8000 {
             " (ramping)"
