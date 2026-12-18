@@ -317,6 +317,7 @@ pub struct GaugeTracker {
     pub last_ibat: i64,
     pub change_ms: u64,
     pub dv_mv: i64,
+    pub di_ma: i64,
     pub dt_ms: u64,
     pub fresh: bool,
     pub seen_fresh: bool,
@@ -332,6 +333,7 @@ impl GaugeTracker {
         self.last_ibat = -1;
         self.change_ms = 0;
         self.dv_mv = 0;
+        self.di_ma = 0;
         self.dt_ms = 1000;
         self.fresh = false;
         self.seen_fresh = false;
@@ -347,6 +349,7 @@ impl GaugeTracker {
             self.last_ibat = ibat_ma;
             self.change_ms = now_t;
             self.dv_mv = 0;
+            self.di_ma = 0;
             self.dt_ms = 1000;
             self.fresh = false;
             self.seen_fresh = false;
@@ -357,6 +360,7 @@ impl GaugeTracker {
         if vbat_mv != self.last_vbat || ibat_ma != self.last_ibat {
             let dt = now_t.saturating_sub(self.change_ms).clamp(100, 60_000);
             self.dv_mv = vbat_mv - self.last_vbat;
+            self.di_ma = ibat_ma - self.last_ibat;
             self.dt_ms = dt;
             self.last_vbat = vbat_mv;
             self.last_ibat = ibat_ma;
@@ -393,6 +397,8 @@ pub struct PidState {
     pub last_ms: u64,
     pub warn_tick: i64,
     pub freeze_raise: bool,
+    pub seen_warn_vbat: bool,
+    pub ir_drop_hold: bool,
 }
 
 impl PidState {
@@ -407,6 +413,7 @@ impl PidState {
         ibat_ma: i64,
         soc: i64,
         discharging: bool,
+        v_high_ok: bool,
         cv_only: bool,
         cap_current: i64,
         ceiling: i64,
@@ -418,14 +425,28 @@ impl PidState {
         let dt_ms = dt_ms.max(1);
         let error = eff.setpoint - vbat_mv;
 
+        // Track whether this session has reached the high-voltage knee (eff.warn).
+        // If voltage subsequently collapses below eff.warn on a transient VBUS sag or
+        // sudden single-frame IR drop (dv <= -60mV with di <= -400mA), pause coarse
+        // +500mA steps and re-enable KD braking until vbat climbs back to eff.warn.
+        if vbat_mv >= eff.warn {
+            self.seen_warn_vbat = true;
+            self.ir_drop_hold = false;
+        } else if self.seen_warn_vbat
+            && (!v_high_ok || (gauge.fresh && gauge.dv_mv <= -60 && gauge.di_ma <= -400))
+        {
+            self.ir_drop_hold = true;
+        }
+
         let pps_db = chgtype == 8
             && !discharging
+            && v_high_ok
             && gauge.seen_fresh
             && vbat_mv < eff.stop
             && target_current < ibat_ma + 220
             && (!gauge.slow_mode || vbat_mv < eff.warn);
 
-        if error > 0 && !self.freeze_raise && (!gauge.stale || pps_db) {
+        if error > 0 && !self.freeze_raise && v_high_ok && (!gauge.stale || pps_db) {
             self.integral += error * dt_ms / 1000;
         } else if error < 0 {
             if self.integral > 0 {
@@ -450,8 +471,9 @@ impl PidState {
 
         // Below WARN_ZONE (including one-step upward extrapolation), ignore negative KD
         // braking caused by normal battery IR voltage rise during initial ramp.
+        // Keep full KD braking active during IR-drop collapse recovery.
         let suppress_neg_deriv =
-            vbat_mv < eff.warn && vbat_mv + gauge.dv_mv.max(0) < eff.warn;
+            !self.ir_drop_hold && vbat_mv < eff.warn && vbat_mv + gauge.dv_mv.max(0) < eff.warn;
         let eff_deriv = if suppress_neg_deriv && deriv < 0 {
             0
         } else {
@@ -479,6 +501,9 @@ impl PidState {
             adjust = 0;
         }
         if adjust > 0 {
+            if !v_high_ok {
+                adjust = 0;
+            }
             if vbat_mv >= eff.stop {
                 adjust = 0;
             }
@@ -524,7 +549,7 @@ impl PidState {
             && !gauge.slow_mode
             && !pps_low_v_fast
             && vbat_mv < eff.warn;
-        let pps_hyst = if chgtype == 8 && vbat_mv < eff.warn && !gauge.slow_mode {
+        let pps_hyst = if chgtype == 8 && vbat_mv < eff.warn && !gauge.slow_mode && !self.ir_drop_hold {
             150
         } else {
             0
@@ -555,6 +580,7 @@ impl PidState {
             let mut coarse_step = cfg.ramp_coarse_ma;
             if adjust > 0
                 && coarse_step > 0
+                && !self.ir_drop_hold
                 && gauge.seen_fresh
                 && !gauge.stale
                 && cap_current > 0
@@ -1530,6 +1556,8 @@ impl Controller {
         self.pid.freeze_raise = false;
         self.pid.integral = 0;
         self.pid.last_error = 0;
+        self.pid.seen_warn_vbat = false;
+        self.pid.ir_drop_hold = false;
         self.failsafe_hits = 0;
         self.failsafe_since_ms = 0;
         self.failsafe_last_hit_ms = 0;
@@ -2281,7 +2309,7 @@ impl Controller {
                     continue;
                 }
                 if self.engaged {
-                    self.release_all("full");
+                    self.release_and_sync_proto("full");
                     self.proto_lost_hits += 1;
                     log_line(&format!(
                         "PROTO_LOST type={} vbat={} ibat={} usb_online=1 hits={} -> wait re-negotiate (not exit)",
@@ -2734,6 +2762,8 @@ impl Controller {
                 self.set_initial_target(now);
                 self.pid.integral = 0;
                 self.pid.last_error = 0;
+                self.pid.seen_warn_vbat = false;
+                self.pid.ir_drop_hold = false;
                 let now_eng = now_ms();
                 self.pid.last_ms = now_eng;
                 self.last_written_ma = -1;
@@ -2802,6 +2832,9 @@ impl Controller {
             }
 
             self.set_cv_only();
+            if self.batt.vbat_mv >= self.eff.warn {
+                self.pid.seen_warn_vbat = true;
+            }
             self.rearm_active_forces(now);
             if self.cv_only && self.batt.ibat_ma <= 10 {
                 self.zero_ibat_hits += 1;
@@ -3050,6 +3083,7 @@ impl Controller {
                 continue;
             }
 
+            let v_high = self.v_high_ok();
             let pps_env = compute_pps_envelope(
                 &self.eff,
                 &self.gauge,
@@ -3058,9 +3092,10 @@ impl Controller {
                 self.batt.ibat_ma,
                 self.batt.ui_soc,
                 self.batt.discharging,
-                self.v_high_ok(),
+                v_high,
             );
 
+            let was_ir_hold = self.pid.ir_drop_hold;
             let out = self.pid.step(
                 &self.cfg,
                 &self.eff,
@@ -3070,6 +3105,7 @@ impl Controller {
                 self.batt.ibat_ma,
                 self.batt.ui_soc,
                 self.batt.discharging,
+                v_high,
                 self.cv_only,
                 self.cap_current,
                 self.ceiling,
@@ -3078,6 +3114,17 @@ impl Controller {
                 self.target_current,
                 self.last_written_ma,
             );
+            if !was_ir_hold && self.pid.ir_drop_hold {
+                log_line(&format!(
+                    "IR_DROP_HOLD vbat={} dv={} ibat={} di={} vbus={} -> coarse paused until >= {}",
+                    self.batt.vbat_mv,
+                    self.gauge.dv_mv,
+                    self.batt.ibat_ma,
+                    self.gauge.di_ma,
+                    self.batt.wired_vbus_mv,
+                    self.eff.warn
+                ));
+            }
             self.target_current = out.target_current;
             if out.should_write && !self.write_current(self.target_current, false) {
                 continue;

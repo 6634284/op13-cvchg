@@ -473,8 +473,8 @@ mod tests {
 
         let mut pid = PidState::default();
         let out = pid.step(
-            &cfg, &eff_pps, &g, 8, 4548, 3200, 80, false, false, 5000, 5000, 1000, env_ma, 3500,
-            3500,
+            &cfg, &eff_pps, &g, 8, 4548, 3200, 80, false, true, false, 5000, 5000, 1000, env_ma,
+            3500, 3500,
         );
         assert!(out.target_current <= env_ma);
         assert!(out.should_write);
@@ -984,7 +984,8 @@ mod tests {
             ..PidState::default()
         };
         let out = pid.step(
-            &cfg, &eff, &g, 15, 4108, 2793, 48, false, false, 9100, 9100, 1006, 0, 3108, 3108,
+            &cfg, &eff, &g, 15, 4108, 2793, 48, false, true, false, 9100, 9100, 1006, 0, 3108,
+            3108,
         );
         assert_eq!(out.adjust, 1);
         assert_eq!(out.target_current, 3608);
@@ -995,7 +996,8 @@ mod tests {
         g.update(4454, 8124, 3006);
         pid.last_error = eff.setpoint - 4448;
         let out_mid = pid.step(
-            &cfg, &eff, &g, 15, 4454, 8124, 49, false, false, 9100, 9100, 1000, 0, 8108, 8108,
+            &cfg, &eff, &g, 15, 4454, 8124, 49, false, true, false, 9100, 9100, 1000, 0, 8108,
+            8108,
         );
         assert_eq!(out_mid.adjust, 1);
         assert_eq!(out_mid.target_current, 8358);
@@ -1007,7 +1009,8 @@ mod tests {
         g.dv_mv = 45;
         pid.last_error = eff.setpoint - 4415;
         let out_brake = pid.step(
-            &cfg, &eff, &g, 15, 4460, 8400, 50, false, false, 9100, 9100, 1000, 0, 8600, 8600,
+            &cfg, &eff, &g, 15, 4460, 8400, 50, false, true, false, 9100, 9100, 1000, 0, 8600,
+            8600,
         );
         assert_eq!(out_brake.adjust, 0);
         assert_eq!(out_brake.target_current, 8600);
@@ -1018,12 +1021,13 @@ mod tests {
         g33.update(4079, 2476, 3000);
         let mut pid33 = PidState::default();
         let o1 = pid33.step(
-            &cfg, &eff, &g33, 15, 4079, 2476, 47, false, false, 3000, 3000, 1000, 0, 2476, 2476,
+            &cfg, &eff, &g33, 15, 4079, 2476, 47, false, true, false, 3000, 3000, 1000, 0, 2476,
+            2476,
         );
         assert_eq!(o1.target_current, 2976);
         let o2 = pid33.step(
-            &cfg, &eff, &g33, 15, 4082, 2600, 47, false, false, 3000, 3000, 1000, 0, o1.target_current,
-            o1.target_current,
+            &cfg, &eff, &g33, 15, 4082, 2600, 47, false, true, false, 3000, 3000, 1000, 0,
+            o1.target_current, o1.target_current,
         );
         assert_eq!(o2.target_current, 3000);
     }
@@ -1041,7 +1045,8 @@ mod tests {
         let env1 = compute_pps_envelope(&eff, &g, 8, 3978, 1376, 43, false, true);
         assert_eq!(env1, 2376);
         let o1 = pid.step(
-            &cfg, &eff, &g, 8, 3978, 1376, 43, false, false, 5000, 5000, 1000, env1, 1500, 1500,
+            &cfg, &eff, &g, 8, 3978, 1376, 43, false, true, false, 5000, 5000, 1000, env1, 1500,
+            1500,
         );
         assert_eq!(o1.target_current, 2376);
         assert!(o1.should_write);
@@ -1051,7 +1056,8 @@ mod tests {
         let env_jit = compute_pps_envelope(&eff, &g, 8, 3978, 1340, 43, false, true);
         assert_eq!(env_jit, 2340);
         let o_jit = pid.step(
-            &cfg, &eff, &g, 8, 3978, 1340, 43, false, false, 5000, 5000, 1000, env_jit, 2376, 2376,
+            &cfg, &eff, &g, 8, 3978, 1340, 43, false, true, false, 5000, 5000, 1000, env_jit,
+            2376, 2376,
         );
         assert_eq!(o_jit.target_current, 2376);
         assert!(!o_jit.should_write);
@@ -1060,8 +1066,8 @@ mod tests {
         g.update(4015, 1850, 5000);
         let env_climb = compute_pps_envelope(&eff, &g, 8, 4015, 1850, 44, false, true);
         let o_hold = pid.step(
-            &cfg, &eff, &g, 8, 4015, 1850, 44, false, false, 5000, 5000, 1000, env_climb, 2376,
-            2376,
+            &cfg, &eff, &g, 8, 4015, 1850, 44, false, true, false, 5000, 5000, 1000, env_climb,
+            2376, 2376,
         );
         assert_eq!(o_hold.target_current, 2376);
         assert!(!o_hold.should_write);
@@ -1071,16 +1077,16 @@ mod tests {
         let env_next = compute_pps_envelope(&eff, &g, 8, 4026, 1950, 44, false, true);
         assert_eq!(env_next, 2950);
         let o_next = pid.step(
-            &cfg, &eff, &g, 8, 4026, 1950, 44, false, false, 5000, 5000, 1000, env_next, 2376,
-            2376,
+            &cfg, &eff, &g, 8, 4026, 1950, 44, false, true, false, 5000, 5000, 1000, env_next,
+            2376, 2376,
         );
         assert_eq!(o_next.target_current, 2950);
         assert!(o_next.should_write);
 
         // Thermal ceiling drop during hold MUST immediately clamp and write (never delayed by hold).
         let o_th = pid.step(
-            &cfg, &eff, &g, 8, 4026, 1950, 44, false, false, 5000, 2200, 1000, env_next, 2950,
-            2950,
+            &cfg, &eff, &g, 8, 4026, 1950, 44, false, true, false, 5000, 2200, 1000, env_next,
+            2950, 2950,
         );
         assert_eq!(o_th.target_current, 2200);
         assert!(o_th.should_write);
@@ -1106,8 +1112,8 @@ mod tests {
         assert_eq!(env_warn, 2950);
         let mut pid = PidState::default();
         let o_warn = pid.step(
-            &cfg, &eff, &g, 8, 4498, 2700, 70, false, false, 5000, 5000, 1000, env_warn, 3050,
-            3050,
+            &cfg, &eff, &g, 8, 4498, 2700, 70, false, true, false, 5000, 5000, 1000, env_warn,
+            3050, 3050,
         );
         assert_eq!(o_warn.target_current, 2950);
         assert!(o_warn.should_write);
@@ -1117,10 +1123,116 @@ mod tests {
         let env_slow = compute_pps_envelope(&eff, &g, 8, 4100, 2000, 45, false, true);
         assert_eq!(env_slow, 2300);
         let o_slow = pid.step(
-            &cfg, &eff, &g, 8, 4100, 2000, 45, false, false, 5000, 5000, 1000, env_slow, 2400,
-            2400,
+            &cfg, &eff, &g, 8, 4100, 2000, 45, false, true, false, 5000, 5000, 1000, env_slow,
+            2400, 2400,
         );
         assert_eq!(o_slow.target_current, 2300);
         assert!(o_slow.should_write);
+    }
+
+    #[test]
+    fn test_v_high_gate_and_ir_drop_collapse_guard() {
+        let cfg = Config::default();
+        let eff = compute_eff_thresholds(&cfg, 15); // sp=4560, warn=4500
+
+        // Case 1 (GT7 Pro #1): Steady at 4554mV (>= warn), then transient 5V sag + 0mA drop.
+        let mut g = GaugeTracker::default();
+        g.update(4554, 2766, 1000);
+        g.update(4554, 2780, 2000);
+        let mut pid = PidState {
+            integral: 200,
+            last_error: eff.setpoint - 4554,
+            ..PidState::default()
+        };
+        let o0 = pid.step(
+            &cfg, &eff, &g, 15, 4554, 2780, 57, false, true, false, 10909, 10909, 200, 0, 2955,
+            2955,
+        );
+        assert!(pid.seen_warn_vbat);
+        assert!(!pid.ir_drop_hold);
+        assert_eq!(o0.target_current, 2955);
+
+        // VBUS drops to 5173mV (v_high_ok=false), vbat=4242, ibat=0: MUST NOT raise and MUST latch ir_drop_hold.
+        g.update(4242, 0, 2200);
+        assert_eq!(g.dv_mv, -312);
+        assert_eq!(g.di_ma, -2780);
+        let o1 = pid.step(
+            &cfg, &eff, &g, 15, 4242, 0, 57, false, false, false, 10909, 10909, 200, 0, 2955, 2955,
+        );
+        assert_eq!(o1.adjust, 0);
+        assert_eq!(o1.target_current, 2955);
+        assert!(pid.ir_drop_hold);
+
+        // Next tick: VBUS back > 6500mV (v_high_ok=true), vbat=4157, ibat=296: coarse +500mA MUST be paused (only +1%).
+        g.update(4157, 296, 3200);
+        let o2 = pid.step(
+            &cfg, &eff, &g, 15, 4157, 296, 57, false, true, false, 10909, 10909, 1000, 0, 2955,
+            2955,
+        );
+        assert_eq!(o2.adjust, 1);
+        assert_eq!(o2.target_current, 2984);
+        assert!(pid.ir_drop_hold);
+
+        // Recovery rebound: vbat jumps 4157 -> 4285 (+128mV) while ir_drop_hold=true: KD braking MUST hold adj=0.
+        g.update(4285, 680, 4200);
+        let o3 = pid.step(
+            &cfg, &eff, &g, 15, 4285, 680, 57, false, true, false, 10909, 10909, 1000, 0,
+            o2.target_current, o2.target_current,
+        );
+        assert_eq!(o3.adjust, 0);
+        assert_eq!(o3.target_current, 2984);
+
+        // Once vbat climbs back to >= eff.warn (4528mV), ir_drop_hold MUST clear cleanly.
+        g.update(4528, 2550, 5200);
+        let _ = pid.step(
+            &cfg, &eff, &g, 15, 4528, 2550, 57, false, true, false, 10909, 10909, 1000, 0,
+            o3.target_current, o3.target_current,
+        );
+        assert!(!pid.ir_drop_hold);
+
+        // Case 2 (OP13 / GT7 Pro #2): High-VBUS IR collapse without VBUS sag (4544 -> 4395, 2661 -> 1709).
+        let mut g2 = GaugeTracker::default();
+        g2.update(4544, 2661, 1000);
+        g2.update(4544, 2661, 1200);
+        let mut pid2 = PidState {
+            integral: 200,
+            last_error: eff.setpoint - 4544,
+            seen_warn_vbat: true,
+            ..PidState::default()
+        };
+        g2.update(4395, 1709, 1400);
+        assert_eq!(g2.dv_mv, -149);
+        assert_eq!(g2.di_ma, -952);
+        let r1 = pid2.step(
+            &cfg, &eff, &g2, 15, 4395, 1709, 70, false, true, false, 9100, 9100, 200, 0, 2833,
+            2833,
+        );
+        assert!(pid2.ir_drop_hold);
+        assert_eq!(r1.target_current, 2861); // +1%, NOT +500mA (3333)
+        // Same-frame tick 1s later: still held out of coarse mode.
+        g2.update(4395, 1709, 2400);
+        let r2 = pid2.step(
+            &cfg, &eff, &g2, 15, 4395, 1709, 70, false, true, false, 9100, 9100, 1000, 0,
+            r1.target_current, r1.target_current,
+        );
+        assert!(pid2.ir_drop_hold);
+        assert_eq!(r2.target_current, 2889); // +1%, NOT +500mA (3833)
+
+        // Case 3 (Cold-plug regression check): Never reached eff.warn yet -> even if vbat dips, coarse stays intact.
+        let mut g3 = GaugeTracker::default();
+        g3.update(4180, 3500, 1000);
+        g3.update(4110, 2800, 2000); // dv=-70, di=-700, but seen_warn_vbat=false!
+        let mut pid3 = PidState {
+            integral: 200,
+            last_error: eff.setpoint - 4180,
+            ..PidState::default()
+        };
+        let c1 = pid3.step(
+            &cfg, &eff, &g3, 15, 4110, 2800, 45, false, true, false, 9100, 9100, 1000, 0, 3500,
+            3500,
+        );
+        assert!(!pid3.seen_warn_vbat);
+        assert!(!pid3.ir_drop_hold);
+        assert_eq!(c1.target_current, 4000); // full +500mA coarse ramp preserved
     }
 }
