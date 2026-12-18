@@ -147,6 +147,18 @@ pub fn high_v_mv(chgtype: i64) -> i64 {
     }
 }
 
+/// Convert cell-side charging current (`ibat_ma`, or its single-frame delta) into the
+/// 11V bus-current (IBUS) scale used by `UFCS_CURR` / `PPS_CURR` votables.
+/// On 2S packs (`VBUS ~ 2*Vbat`, 1:1 CP), `Ibus ~= Ibat`.
+/// On 1S packs under high-voltage 2:1 CP (`v_high_ok == true`), `Ibat ~= 2*Ibus`.
+pub fn ibat_to_ibus_ma(ibat_ma: i64, cell_series: u8, v_high_ok: bool) -> i64 {
+    if cell_series == 1 && v_high_ok {
+        ibat_ma / 2
+    } else {
+        ibat_ma
+    }
+}
+
 /// Critically damped Velocity-PI thermal closed-loop outer controller.
 #[derive(Clone, Debug, Default)]
 pub struct ThermalState {
@@ -430,8 +442,9 @@ impl PidState {
         eff: &EffThresholds,
         gauge: &GaugeTracker,
         chgtype: i64,
+        cell_series: u8,
         vbat_mv: i64,
-        ibat_ma: i64,
+        ibat_ibus_ma: i64,
         soc: i64,
         discharging: bool,
         v_high_ok: bool,
@@ -448,13 +461,14 @@ impl PidState {
 
         // Track whether this session has reached the high-voltage knee (eff.warn).
         // If voltage subsequently collapses below eff.warn on a transient VBUS sag or
-        // sudden single-frame IR drop (dv <= -60mV with di <= -400mA), pause coarse
-        // +500mA steps and re-enable KD braking until vbat climbs back to eff.warn.
+        // sudden single-frame IR drop (dv <= -60mV with IBUS-scaled di <= -400mA), pause
+        // coarse +500mA steps and re-enable KD braking until vbat climbs back to eff.warn.
+        let di_ibus = ibat_to_ibus_ma(gauge.di_ma, cell_series, v_high_ok);
         if vbat_mv >= eff.warn {
             self.seen_warn_vbat = true;
             self.ir_drop_hold = false;
         } else if self.seen_warn_vbat
-            && (!v_high_ok || (gauge.fresh && gauge.dv_mv <= -60 && gauge.di_ma <= -400))
+            && (!v_high_ok || (gauge.fresh && gauge.dv_mv <= -60 && di_ibus <= -400))
         {
             self.ir_drop_hold = true;
         }
@@ -464,7 +478,7 @@ impl PidState {
             && v_high_ok
             && gauge.seen_fresh
             && vbat_mv < eff.stop
-            && target_current < ibat_ma + 220
+            && target_current < ibat_ibus_ma + 220
             && (!gauge.slow_mode || vbat_mv < eff.warn);
 
         if error > 0 && !self.freeze_raise && v_high_ok && (!gauge.stale || pps_db) {
@@ -576,9 +590,9 @@ impl PidState {
             0
         };
         let pps_hold_floor = if pps_low_v_fast {
-            ibat_ma + 450
+            ibat_ibus_ma + 450
         } else if pps_mid_v_hold {
-            ibat_ma + 250
+            ibat_ibus_ma + 250
         } else {
             i64::MAX
         };
@@ -1270,6 +1284,10 @@ impl Controller {
         self.batt.wired_vbus_mv > high_v_mv(self.batt.charge_type)
     }
 
+    fn ibat_ibus_ma(&self) -> i64 {
+        ibat_to_ibus_ma(self.batt.ibat_ma, self.dev.cell_series, self.v_high_ok())
+    }
+
     fn apply_protocol_switches(&self) {
         let _ = sync_protocol_disables(
             &self.env,
@@ -1735,11 +1753,12 @@ impl Controller {
         if self.batt.ui_soc >= self.cfg.soc_cv_only || self.batt.vbat_mv >= self.eff.vbat_cv_only {
             self.cv_only = true;
             if self.engaged {
+                let ibat_ibus = self.ibat_ibus_ma();
                 if !self.batt.discharging
-                    && self.batt.ibat_ma > 0
-                    && self.target_current > self.batt.ibat_ma
+                    && ibat_ibus > 0
+                    && self.target_current > ibat_ibus
                 {
-                    self.target_current = self.batt.ibat_ma;
+                    self.target_current = ibat_ibus;
                 }
                 if self.target_current > self.cap_current {
                     self.target_current = self.cap_current;
@@ -1763,6 +1782,8 @@ impl Controller {
     }
 
     fn run_thermal_step(&mut self, now_t: u64) -> i64 {
+        let v_high = self.v_high_ok();
+        let ibat_ibus = ibat_to_ibus_ma(self.batt.ibat_ma, self.dev.cell_series, v_high);
         let ceil = self.thermal.step(
             self.batt.batt_temp,
             self.cap_current,
@@ -1771,8 +1792,8 @@ impl Controller {
             now_t,
             self.cv_only,
             self.batt.discharging,
-            self.v_high_ok(),
-            self.batt.ibat_ma,
+            v_high,
+            ibat_ibus,
         );
         self.write_thermal_file();
         ceil
@@ -1782,15 +1803,17 @@ impl Controller {
         let ceiling_init = self.run_thermal_step(now_t);
         self.ceiling = ceiling_init;
         let hi_v = high_v_mv(self.batt.charge_type);
-        if self.batt.wired_vbus_mv >= hi_v && !self.batt.discharging && self.batt.ibat_ma > 0 {
-            self.target_current = self.batt.ibat_ma;
+        let high_bus = self.batt.wired_vbus_mv >= hi_v;
+        let ibat_ibus = ibat_to_ibus_ma(self.batt.ibat_ma, self.dev.cell_series, high_bus);
+        if high_bus && !self.batt.discharging && ibat_ibus > 0 {
+            self.target_current = ibat_ibus;
         } else {
             self.target_current = 0;
         }
         if !self.cv_only {
             if self.batt.charge_type == 8 {
                 if self.batt.vbat_mv >= 4300 || self.batt.ui_soc >= 75 {
-                    let pps_init = (self.batt.ibat_ma + 500).clamp(1200, 2000);
+                    let pps_init = (ibat_ibus + 500).clamp(1200, 2000);
                     if self.target_current < pps_init {
                         self.target_current = pps_init;
                     }
@@ -2396,10 +2419,11 @@ impl Controller {
             }
 
             if self.engaged && self.batt.vbat_mv >= self.cfg.failsafe {
+                let ibat_ibus = self.ibat_ibus_ma();
                 if self.batt.charge_type == 8 {
                     if self.failsafe_hits == 0 || self.gauge.fresh {
-                        let fs_tgt = if !self.batt.discharging && self.batt.ibat_ma > 0 {
-                            (self.batt.ibat_ma - 600).max(300)
+                        let fs_tgt = if !self.batt.discharging && ibat_ibus > 0 {
+                            (ibat_ibus - 600).max(300)
                         } else {
                             self.cfg.derate_floor_ma.max(300)
                         };
@@ -2409,8 +2433,8 @@ impl Controller {
                     }
                 } else {
                     let mut fs_tgt = self.cfg.derate_floor_ma;
-                    if !self.batt.discharging && self.batt.ibat_ma > 600 {
-                        fs_tgt = fs_tgt.min(self.batt.ibat_ma - 600);
+                    if !self.batt.discharging && ibat_ibus > 600 {
+                        fs_tgt = fs_tgt.min(ibat_ibus - 600);
                     }
                     fs_tgt = fs_tgt.max(300);
                     if self.target_current > fs_tgt {
@@ -2874,13 +2898,14 @@ impl Controller {
                 self.zero_ibat_hits = 0;
             }
 
+            let ibat_ibus = self.ibat_ibus_ma();
             if self.engaged
                 && self.batt.charge_type == 15
                 && !self.batt.discharging
                 && self.v_high_ok()
-                && self.batt.ibat_ma > self.adapter_peak_ibat
+                && ibat_ibus > self.adapter_peak_ibat
             {
-                self.adapter_peak_ibat = self.batt.ibat_ma;
+                self.adapter_peak_ibat = ibat_ibus;
             }
 
             // On-demand UFCS Timer Reset + 180min fallback
@@ -2911,10 +2936,10 @@ impl Controller {
                 } else if tr_elapsed >= tr_min_ms
                     && self.target_current >= 5800
                     && self.ceiling >= 5800
-                    && self.batt.ibat_ma >= 2000
-                    && self.target_current - self.batt.ibat_ma >= 1200
+                    && ibat_ibus >= 2000
+                    && self.target_current - ibat_ibus >= 1200
                     && self.adapter_peak_ibat >= self.target_current - 800
-                    && self.adapter_peak_ibat - self.batt.ibat_ma >= 1000
+                    && self.adapter_peak_ibat - ibat_ibus >= 1000
                 {
                     self.throttle_hits += 1;
                     if self.throttle_hits >= 3 {
@@ -2940,18 +2965,15 @@ impl Controller {
             // HARD_RED emergency current cut
             if self.batt.vbat_mv >= self.eff.hard_red {
                 let mut red_base = self.target_current;
-                if !self.batt.discharging
-                    && self.batt.ibat_ma > 0
-                    && red_base > self.batt.ibat_ma
-                {
-                    red_base = self.batt.ibat_ma;
+                if !self.batt.discharging && ibat_ibus > 0 && red_base > ibat_ibus {
+                    red_base = ibat_ibus;
                 }
                 let mut next_curr = red_base * (100 - MAX_STEP_EMERG_PCT) / 100;
                 if self.batt.charge_type == 8
                     && !self.batt.discharging
-                    && self.batt.ibat_ma > 550
+                    && ibat_ibus > 550
                 {
-                    next_curr = next_curr.min(self.batt.ibat_ma - 250);
+                    next_curr = next_curr.min(ibat_ibus - 250);
                 } else if self.batt.charge_type == 15 && self.last_written_ma >= 350 {
                     next_curr = next_curr.min(self.last_written_ma - 50);
                 }
@@ -3076,16 +3098,16 @@ impl Controller {
                 let exceed = self.batt.vbat_mv - self.eff.volt_max;
                 let step_pct = (1 + exceed / 3).clamp(1, 8);
                 let mut em_base = self.target_current;
-                if !self.batt.discharging && self.batt.ibat_ma > 0 && em_base > self.batt.ibat_ma {
-                    em_base = self.batt.ibat_ma;
+                if !self.batt.discharging && ibat_ibus > 0 && em_base > ibat_ibus {
+                    em_base = ibat_ibus;
                 }
                 let mut next_curr = em_base * (100 - step_pct) / 100;
                 if self.batt.charge_type == 8
                     && !self.batt.discharging
-                    && self.batt.ibat_ma > 550
+                    && ibat_ibus > 550
                     && exceed >= 3
                 {
-                    next_curr = next_curr.min(self.batt.ibat_ma - 250);
+                    next_curr = next_curr.min(ibat_ibus - 250);
                 } else if self.batt.charge_type == 15 && self.last_written_ma >= 350 {
                     next_curr = next_curr.min(self.last_written_ma - 50);
                 }
@@ -3114,7 +3136,7 @@ impl Controller {
                 &self.gauge,
                 self.batt.charge_type,
                 self.batt.vbat_mv,
-                self.batt.ibat_ma,
+                ibat_ibus,
                 self.batt.ui_soc,
                 self.batt.discharging,
                 v_high,
@@ -3126,8 +3148,9 @@ impl Controller {
                 &self.eff,
                 &self.gauge,
                 self.batt.charge_type,
+                self.dev.cell_series,
                 self.batt.vbat_mv,
-                self.batt.ibat_ma,
+                ibat_ibus,
                 self.batt.ui_soc,
                 self.batt.discharging,
                 v_high,
