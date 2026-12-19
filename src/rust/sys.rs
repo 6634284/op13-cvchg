@@ -8,8 +8,7 @@ use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -33,7 +32,66 @@ pub const VOT_NODES: &[&str] = &[
 pub const STOCK_HANDOVER_NODES: &[&str] = &["VOOC_CURR", "WIRED_FCC", "WIRED_ICL"];
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-static LOCAL_TZ_OFFSET: OnceLock<i64> = OnceLock::new();
+const TZ_UNSET: i64 = i64::MIN;
+const TZ_REPROBE_INTERVAL_SECS: u64 = 600;
+static LOCAL_TZ_OFFSET: AtomicI64 = AtomicI64::new(TZ_UNSET);
+static LOCAL_TZ_LOCKED: AtomicBool = AtomicBool::new(false);
+static LOCAL_TZ_LAST_PROBE_SECS: AtomicU64 = AtomicU64::new(0);
+
+const BATT_DIR_CANDIDATES: &[&str] = &[
+    "/sys/devices/virtual/oplus_chg/battery",
+    "/sys/class/oplus_chg/battery",
+    "/sys/devices/platform/oplus_chg/battery",
+];
+const ADP_FILE_CANDIDATES: &[&str] = &[
+    "/sys/devices/virtual/oplus_chg/common/adapter_power",
+    "/sys/class/oplus_chg/common/adapter_power",
+];
+const CPA_FILE_CANDIDATES: &[&str] = &[
+    "/sys/class/oplus_chg/common/cpa_power",
+    "/sys/devices/virtual/oplus_chg/common/cpa_power",
+];
+const USB_ONLINE_CANDIDATES: &[&str] = &[
+    "/sys/class/power_supply/usb/online",
+    "/sys/class/oplus_chg/usb/online",
+];
+const PLC_FILE_CANDIDATES: &[&str] = &[
+    "/sys/class/oplus_chg/common/plc",
+    "/sys/devices/virtual/oplus_chg/common/plc",
+];
+const DT_ROOT_CANDIDATES: &[&str] = &["/sys/firmware/devicetree/base", "/proc/device-tree"];
+
+/// Tracks which candidate-probed paths were explicitly overridden via environment variables,
+/// so `SysEnv::reprobe_candidates()` only re-scans non-overridden fields.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SysEnvOverrides {
+    pub batt_dir: bool,
+    pub adp_file: bool,
+    pub cpa_file: bool,
+    pub mmi_file: bool,
+    pub head_file: bool,
+    pub content_file: bool,
+    pub usb_online_file: bool,
+    pub plc_file: bool,
+    pub dt_root: bool,
+}
+
+impl SysEnvOverrides {
+    #[cfg(test)]
+    pub const fn all() -> Self {
+        Self {
+            batt_dir: true,
+            adp_file: true,
+            cpa_file: true,
+            mmi_file: true,
+            head_file: true,
+            content_file: true,
+            usb_online_file: true,
+            plc_file: true,
+            dt_root: true,
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct SysEnv {
@@ -41,7 +99,6 @@ pub struct SysEnv {
     pub conf_path: PathBuf,
     pub log_dir: PathBuf,
     pub vot_dir: PathBuf,
-    #[allow(dead_code)]
     pub batt_dir: PathBuf,
     pub adp_file: PathBuf,
     pub cpa_file: PathBuf,
@@ -58,6 +115,7 @@ pub struct SysEnv {
     pub dt_root: PathBuf,
     pub osrelease_file: PathBuf,
     pub dry_run: bool,
+    pub env_overrides: SysEnvOverrides,
 }
 
 pub fn normalize_dir(p: PathBuf) -> PathBuf {
@@ -119,68 +177,38 @@ impl SysEnv {
             .unwrap_or_else(|| mod_dir.join("logs"));
 
         let vot_dir = env_path("VOT", "/proc/oplus-votable");
-        let batt_dir = env_path_candidates(
-            "BATTDIR",
-            &[
-                "/sys/devices/virtual/oplus_chg/battery",
-                "/sys/class/oplus_chg/battery",
-                "/sys/devices/platform/oplus_chg/battery",
-            ],
-        );
-        let adp_file = env_path_candidates(
-            "ADP",
-            &[
-                "/sys/devices/virtual/oplus_chg/common/adapter_power",
-                "/sys/class/oplus_chg/common/adapter_power",
-            ],
-        );
-        let cpa_file = env_path_candidates(
-            "CPA",
-            &[
-                "/sys/class/oplus_chg/common/cpa_power",
-                "/sys/devices/virtual/oplus_chg/common/cpa_power",
-            ],
-        );
-        let mmi_file = std::env::var("MMI")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| batt_dir.join("mmi_charging_enable"));
-        let head_file = std::env::var("HEADFILE")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| batt_dir.join("battery_log_head"));
-        let content_file = std::env::var("CONTENTFILE")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| batt_dir.join("battery_log_content"));
+        let (batt_dir, batt_dir_ov) = env_path_candidates_tracked("BATTDIR", BATT_DIR_CANDIDATES);
+        let (adp_file, adp_file_ov) = env_path_candidates_tracked("ADP", ADP_FILE_CANDIDATES);
+        let (cpa_file, cpa_file_ov) = env_path_candidates_tracked("CPA", CPA_FILE_CANDIDATES);
+        let (mmi_file, mmi_file_ov) =
+            env_path_or_default_tracked("MMI", || batt_dir.join("mmi_charging_enable"));
+        let (head_file, head_file_ov) =
+            env_path_or_default_tracked("HEADFILE", || batt_dir.join("battery_log_head"));
+        let (content_file, content_file_ov) =
+            env_path_or_default_tracked("CONTENTFILE", || batt_dir.join("battery_log_content"));
         let cvchg_param_dir = env_path("CVCHG_PARAM_DIR", "/sys/module/cvchg/parameters");
-        let usb_online_file = env_path_candidates(
-            "USB_ONLINE_FILE",
-            &[
-                "/sys/class/power_supply/usb/online",
-                "/sys/class/oplus_chg/usb/online",
-            ],
-        );
-        let plc_file = env_path_candidates(
-            "PLC_FILE",
-            &[
-                "/sys/class/oplus_chg/common/plc",
-                "/sys/devices/virtual/oplus_chg/common/plc",
-            ],
-        );
+        let (usb_online_file, usb_online_ov) =
+            env_path_candidates_tracked("USB_ONLINE_FILE", USB_ONLINE_CANDIDATES);
+        let (plc_file, plc_file_ov) = env_path_candidates_tracked("PLC_FILE", PLC_FILE_CANDIDATES);
         let thermal_root = env_path("THERMAL_ROOT", "/sys/class/thermal");
         let proc_modules = env_path("PROC_MODULES", "/proc/modules");
         let export_dir = env_path("EXPORT_DIR", "/sdcard/Download/cvchg");
         let ps_batt_dir = env_path("PS_BATT_DIR", "/sys/class/power_supply/battery");
-        let dt_root = env_path_candidates(
-            "DT_ROOT",
-            &["/sys/firmware/devicetree/base", "/proc/device-tree"],
-        );
+        let (dt_root, dt_root_ov) = env_path_candidates_tracked("DT_ROOT", DT_ROOT_CANDIDATES);
         let osrelease_file = env_path("OSRELEASE_FILE", "/proc/sys/kernel/osrelease");
         let dry_run = std::env::var("DRY_RUN").ok().as_deref() == Some("1");
+
+        let env_overrides = SysEnvOverrides {
+            batt_dir: batt_dir_ov,
+            adp_file: adp_file_ov,
+            cpa_file: cpa_file_ov,
+            mmi_file: mmi_file_ov,
+            head_file: head_file_ov,
+            content_file: content_file_ov,
+            usb_online_file: usb_online_ov,
+            plc_file: plc_file_ov,
+            dt_root: dt_root_ov,
+        };
 
         Self {
             mod_dir,
@@ -203,6 +231,71 @@ impl SysEnv {
             dt_root,
             osrelease_file,
             dry_run,
+            env_overrides,
+        }
+    }
+
+    /// Re-scan candidate sysfs/devicetree paths for fields that were NOT explicitly overridden
+    /// via environment variables. Prevents early-boot startup from permanently locking onto
+    /// `candidates[0]` before kernel drivers finish creating alternate sysfs paths.
+    pub fn reprobe_candidates(&mut self) {
+        self.reprobe_candidates_from(
+            BATT_DIR_CANDIDATES,
+            ADP_FILE_CANDIDATES,
+            CPA_FILE_CANDIDATES,
+            USB_ONLINE_CANDIDATES,
+            PLC_FILE_CANDIDATES,
+            DT_ROOT_CANDIDATES,
+        );
+    }
+
+    pub fn reprobe_candidates_from<P: AsRef<Path>>(
+        &mut self,
+        batt_cands: &[P],
+        adp_cands: &[P],
+        cpa_cands: &[P],
+        usb_cands: &[P],
+        plc_cands: &[P],
+        dt_cands: &[P],
+    ) {
+        if !self.env_overrides.batt_dir {
+            if let Some(p) = first_existing_candidate(batt_cands) {
+                self.batt_dir = p;
+            }
+        }
+        if !self.env_overrides.mmi_file {
+            self.mmi_file = self.batt_dir.join("mmi_charging_enable");
+        }
+        if !self.env_overrides.head_file {
+            self.head_file = self.batt_dir.join("battery_log_head");
+        }
+        if !self.env_overrides.content_file {
+            self.content_file = self.batt_dir.join("battery_log_content");
+        }
+        if !self.env_overrides.adp_file {
+            if let Some(p) = first_existing_candidate(adp_cands) {
+                self.adp_file = p;
+            }
+        }
+        if !self.env_overrides.cpa_file {
+            if let Some(p) = first_existing_candidate(cpa_cands) {
+                self.cpa_file = p;
+            }
+        }
+        if !self.env_overrides.usb_online_file {
+            if let Some(p) = first_existing_candidate(usb_cands) {
+                self.usb_online_file = p;
+            }
+        }
+        if !self.env_overrides.plc_file {
+            if let Some(p) = first_existing_candidate(plc_cands) {
+                self.plc_file = p;
+            }
+        }
+        if !self.env_overrides.dt_root {
+            if let Some(p) = first_existing_candidate(dt_cands) {
+                self.dt_root = p;
+            }
         }
     }
 
@@ -298,20 +391,40 @@ impl SysEnv {
     }
 }
 
-fn env_path_candidates(key: &str, candidates: &[&str]) -> PathBuf {
+fn first_existing_candidate<P: AsRef<Path>>(candidates: &[P]) -> Option<PathBuf> {
+    for cand in candidates {
+        let p = cand.as_ref();
+        if p.exists() {
+            return Some(p.to_path_buf());
+        }
+    }
+    None
+}
+
+fn env_path_candidates_tracked(key: &str, candidates: &[&str]) -> (PathBuf, bool) {
     if let Ok(v) = std::env::var(key) {
         let t = v.trim();
         if !t.is_empty() {
-            return PathBuf::from(t);
+            return (PathBuf::from(t), true);
         }
     }
-    for &cand in candidates {
-        let p = Path::new(cand);
-        if p.exists() {
-            return p.to_path_buf();
+    if let Some(p) = first_existing_candidate(candidates) {
+        return (p, false);
+    }
+    (
+        PathBuf::from(candidates.first().copied().unwrap_or("")),
+        false,
+    )
+}
+
+fn env_path_or_default_tracked<F: FnOnce() -> PathBuf>(key: &str, default_fn: F) -> (PathBuf, bool) {
+    if let Ok(v) = std::env::var(key) {
+        let t = v.trim();
+        if !t.is_empty() {
+            return (PathBuf::from(t), true);
         }
     }
-    PathBuf::from(candidates.first().copied().unwrap_or(""))
+    (default_fn(), false)
 }
 
 fn env_path(key: &str, default: &str) -> PathBuf {
@@ -513,9 +626,43 @@ fn probe_libc_gmtoff(_now_secs: i64) -> Option<i64> {
     None
 }
 
+/// Probe local timezone offset once. Returns `(offset_secs, lock_permanently)`.
+/// Does NOT lock permanently when returning `0` without `TZ` or `/etc/localtime` so early-boot
+/// Android services that run before `persist.sys.timezone` is ready can refresh after boot.
+fn probe_local_tz_offset(now: i64) -> (i64, bool) {
+    let has_tz_env = std::env::var("TZ")
+        .ok()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let has_etc_localtime = Path::new("/etc/localtime").exists();
+    if let Some(off) = probe_libc_gmtoff(now) {
+        if off != 0 || has_tz_env || has_etc_localtime {
+            return (off, true);
+        }
+    }
+    // Android static musl fallback: query system `date +%z`
+    if let Ok(out) = Command::new(find_cmd("date")).arg("+%z").output() {
+        if out.status.success() {
+            if let Some(off) = parse_tz_offset_hhmm(&String::from_utf8_lossy(&out.stdout)) {
+                return (off, off != 0 || has_tz_env || has_etc_localtime);
+            }
+        }
+    }
+    (0, false)
+}
+
+/// Force an immediate timezone re-probe if an earlier boot probe returned unlocked UTC (`0`).
+pub fn refresh_local_tz_offset() -> i64 {
+    if !LOCAL_TZ_LOCKED.load(Ordering::Acquire) {
+        LOCAL_TZ_LAST_PROBE_SECS.store(0, Ordering::Release);
+    }
+    local_tz_offset_secs()
+}
+
 /// Detect local timezone offset in seconds east of UTC (cached per process).
 /// On desktop Linux uses `localtime_r`; on Android static musl (no `/etc/localtime`)
-/// falls back once to `date +%z` so logs & exported filenames match local phone time.
+/// falls back to `date +%z`. If early boot reads `0` without `TZ`/`/etc/localtime`,
+/// allows re-probing after `boot_completed` or every 10 minutes instead of locking UTC forever.
 pub fn local_tz_offset_secs() -> i64 {
     if let Ok(v) = std::env::var("CVCHG_TZ_OFFSET_SECS") {
         if let Some(n) = parse_i64_strict(&v) {
@@ -524,28 +671,22 @@ pub fn local_tz_offset_secs() -> i64 {
             }
         }
     }
-    *LOCAL_TZ_OFFSET.get_or_init(|| {
-        let now = epoch_secs() as i64;
-        let has_tz_env = std::env::var("TZ")
-            .ok()
-            .map(|s| !s.trim().is_empty())
-            .unwrap_or(false);
-        let has_etc_localtime = Path::new("/etc/localtime").exists();
-        if let Some(off) = probe_libc_gmtoff(now) {
-            if off != 0 || has_tz_env || has_etc_localtime {
-                return off;
-            }
-        }
-        // Android static musl fallback: query system `date +%z` once per process
-        if let Ok(out) = Command::new(find_cmd("date")).arg("+%z").output() {
-            if out.status.success() {
-                if let Some(off) = parse_tz_offset_hhmm(&String::from_utf8_lossy(&out.stdout)) {
-                    return off;
-                }
-            }
-        }
-        0
-    })
+    if LOCAL_TZ_LOCKED.load(Ordering::Acquire) {
+        return LOCAL_TZ_OFFSET.load(Ordering::Relaxed);
+    }
+    let now_u64 = epoch_secs();
+    let cached = LOCAL_TZ_OFFSET.load(Ordering::Relaxed);
+    let last_probe = LOCAL_TZ_LAST_PROBE_SECS.load(Ordering::Acquire);
+    if cached != TZ_UNSET && now_u64.saturating_sub(last_probe) < TZ_REPROBE_INTERVAL_SECS {
+        return cached;
+    }
+    let (off, lock) = probe_local_tz_offset(now_u64 as i64);
+    LOCAL_TZ_OFFSET.store(off, Ordering::Relaxed);
+    LOCAL_TZ_LAST_PROBE_SECS.store(now_u64, Ordering::Release);
+    if lock {
+        LOCAL_TZ_LOCKED.store(true, Ordering::Release);
+    }
+    off
 }
 
 pub fn unix_to_civil_with_offset(secs: u64, offset_secs: i64) -> (i64, u32, u32, u32, u32, u32) {
@@ -1258,6 +1399,7 @@ pub fn ht_hold_is_active(env: &SysEnv, temp: Option<i64>, max_t: i64, res_t: i64
 }
 
 /// Cached device model lookup (avoids forking `getprop` on every 2.5s WebUI poll).
+/// Returns `"UNKNOWN"` on lookup failure and NEVER writes a dirty fallback into `.device_model`.
 pub fn get_device_model(env: &SysEnv) -> String {
     if let Ok(m) = std::env::var("CVCHG_DEVICE_MODEL") {
         let t = m.trim();
@@ -1267,7 +1409,7 @@ pub fn get_device_model(env: &SysEnv) -> String {
     }
     let cache = env.device_model_cache_file();
     if let Some(cached) = read_trimmed(&cache) {
-        if !cached.is_empty() && cached.len() <= 64 {
+        if !cached.is_empty() && cached.len() <= 64 && !cached.eq_ignore_ascii_case("UNKNOWN") {
             return cached;
         }
     }
@@ -1275,13 +1417,15 @@ pub fn get_device_model(env: &SysEnv) -> String {
         .arg("ro.product.model")
         .output()
     {
-        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !s.is_empty() && s.len() <= 64 {
-            let _ = write_atomic(&cache, &format!("{}\n", s), 0o644, false);
-            return s;
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() && s.len() <= 64 && !s.eq_ignore_ascii_case("UNKNOWN") {
+                let _ = write_atomic(&cache, &format!("{}\n", s), 0o644, false);
+                return s;
+            }
         }
     }
-    "PJZ110".to_string()
+    "UNKNOWN".to_string()
 }
 
 fn check_pid_file_role(pid_file: &Path, mod_dir: &str, expected_role: &str, my_pid: u32) -> u32 {

@@ -10,8 +10,9 @@ use std::process::Command;
 
 use crate::sys::{
     cvchg_loaded, find_cmd, find_shell_back_tz, get_device_model, parse_i64_strict,
-    read_battery_log, read_full, read_trimmed, write_atomic, SysEnv, VOT_NODES,
+    read_battery_log, read_full, read_trimmed, write_atomic, SysEnv, UFCS_CAP_MAX, VOT_NODES,
 };
+use crate::units::{BusMa, CellMv, CellSeries, Temp01C};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SocVendor {
@@ -70,6 +71,100 @@ impl SocVendor {
     }
 }
 
+/// Degradation contract when a protocol's `*_DISABLE` votable node is absent.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProtoDisableMode {
+    /// `*_DISABLE` votable exists: module can toggle protocol disable state.
+    Controllable,
+    /// `*_DISABLE` votable is missing: protocol follows stock kernel only; disable writes are skipped.
+    StockOnlySkip,
+}
+
+/// Runtime-probed hardware/sysfs capabilities (single source of truth for platform gates & optional nodes).
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlatformCaps {
+    pub has_ufcs_curr: bool,
+    pub has_pps_curr: bool,
+    pub has_ufcs_disable: bool,
+    pub has_vooc_disable: bool,
+    pub has_pps_disable: bool,
+    pub has_fv_max: bool,
+    pub has_cool_down: bool,
+    pub has_gauge_update: bool,
+    pub has_chg_disable: bool,
+    pub has_plc_force_buck: bool,
+    pub has_shell_back_tz: bool,
+}
+
+#[allow(dead_code)]
+impl PlatformCaps {
+    pub fn probe(env: &SysEnv) -> Self {
+        let vot_exists = |name: &str| env.vot_dir.join(name).is_dir();
+        Self {
+            has_ufcs_curr: vot_exists("UFCS_CURR"),
+            has_pps_curr: vot_exists("PPS_CURR"),
+            has_ufcs_disable: vot_exists("UFCS_DISABLE"),
+            has_vooc_disable: vot_exists("VOOC_DISABLE"),
+            has_pps_disable: vot_exists("PPS_DISABLE"),
+            has_fv_max: vot_exists("FV_MAX"),
+            has_cool_down: vot_exists("COOL_DOWN"),
+            has_gauge_update: vot_exists("GAUGE_UPDATE"),
+            has_chg_disable: vot_exists("CHG_DISABLE"),
+            has_plc_force_buck: vot_exists("PLC_FORCE_BUCK"),
+            has_shell_back_tz: find_shell_back_tz(env).is_some(),
+        }
+    }
+
+    /// Core Oplus votables required to safely run (fail-closed: CHG_DISABLE is required for FAILSAFE latch).
+    pub const fn is_supported(&self) -> bool {
+        (self.has_ufcs_curr || self.has_pps_curr)
+            && self.has_fv_max
+            && self.has_cool_down
+            && self.has_chg_disable
+    }
+
+    pub const fn supports_proto(&self, chgtype: i64) -> bool {
+        match chgtype {
+            15 => self.has_ufcs_curr,
+            8 => self.has_pps_curr,
+            _ => false,
+        }
+    }
+
+    pub fn disable_mode_for(&self, node: &str) -> ProtoDisableMode {
+        let avail = match node {
+            "UFCS_DISABLE" => self.has_ufcs_disable,
+            "VOOC_DISABLE" => self.has_vooc_disable,
+            "PPS_DISABLE" => self.has_pps_disable,
+            _ => false,
+        };
+        if avail {
+            ProtoDisableMode::Controllable
+        } else {
+            ProtoDisableMode::StockOnlySkip
+        }
+    }
+
+    pub fn check_support(&self, vot_dir: &Path) -> Result<(), String> {
+        if !vot_dir.is_dir() {
+            return Err(format!("oplus votable dir missing: {}", vot_dir.display()));
+        }
+        if !self.is_supported() {
+            return Err(format!(
+                "incomplete oplus votables under {} (proto={} fv={} cool={} chg_dis={})",
+                vot_dir.display(),
+                self.has_ufcs_curr || self.has_pps_curr,
+                self.has_fv_max,
+                self.has_cool_down,
+                self.has_chg_disable
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Real-hardware calibrated device profile.
 /// Only devices verified on physical hardware belong here; all other Oplus-stack devices
 /// automatically fall back to runtime sysfs/battery_log topology + factory FV calibration.
@@ -83,14 +178,37 @@ pub struct DeviceProfile {
     pub setpoint_mv: i64,
     pub pps_setpoint_mv: i64,
     pub pps_no_ladder_clamp_mv: i64,
+    pub ufcs_no_ladder_clamp_mv: i64,
     pub volt_max_mv: i64,
     pub hard_red_mv: i64,
     pub failsafe_mv: i64,
     pub cap_max_ma: i64,
     pub pps_cap_max_ma: i64,
-    pub current_scale_num: i64,
-    pub current_scale_den: i64,
+    /// Stock DTBO OVER_HIGH threshold (0.1°C): `500` on MT6993 (Dimensity 9500), `510` otherwise.
+    pub over_high_temp_01c: i64,
     pub calibrated: bool,
+}
+
+#[allow(dead_code)]
+impl DeviceProfile {
+    /// Kernel `warm_hook` adaptive target temperature (mirrors `cvchg.c`: `v_hi > 500 ? 500 : v_hi - 5`).
+    pub const fn warm_target_temp_01c(&self) -> i64 {
+        if self.over_high_temp_01c > 500 {
+            500
+        } else {
+            self.over_high_temp_01c - 5
+        }
+    }
+
+    /// Default userspace high-temp handover threshold (`min(500, warm_target_temp)`).
+    pub const fn default_engage_max_temp_01c(&self) -> i64 {
+        let wt = self.warm_target_temp_01c();
+        if wt < 500 {
+            wt
+        } else {
+            500
+        }
+    }
 }
 
 /// Helper macro to keep DTBO-calibrated profile definitions compact and readable.
@@ -101,6 +219,32 @@ macro_rules! dev_profile {
         vmax: $vmax:expr, hred: $hred:expr, fs: $fs:expr, pps_cap: $pps_cap:expr,
         cal: $cal:expr
     ) => {
+        dev_profile!(
+            $model, $name, $soc, $series,
+            fv: $fv, sp: $sp, pps_sp: $pps_sp, pps_clamp: $pps_clamp,
+            ufcs_clamp: $pps_clamp, vmax: $vmax, hred: $hred, fs: $fs,
+            pps_cap: $pps_cap, over_high: 510, cal: $cal
+        )
+    };
+    (
+        $model:expr, $name:expr, $soc:expr, $series:expr,
+        fv: $fv:expr, sp: $sp:expr, pps_sp: $pps_sp:expr, pps_clamp: $pps_clamp:expr,
+        vmax: $vmax:expr, hred: $hred:expr, fs: $fs:expr, pps_cap: $pps_cap:expr,
+        over_high: $over_high:expr, cal: $cal:expr
+    ) => {
+        dev_profile!(
+            $model, $name, $soc, $series,
+            fv: $fv, sp: $sp, pps_sp: $pps_sp, pps_clamp: $pps_clamp,
+            ufcs_clamp: $pps_clamp, vmax: $vmax, hred: $hred, fs: $fs,
+            pps_cap: $pps_cap, over_high: $over_high, cal: $cal
+        )
+    };
+    (
+        $model:expr, $name:expr, $soc:expr, $series:expr,
+        fv: $fv:expr, sp: $sp:expr, pps_sp: $pps_sp:expr, pps_clamp: $pps_clamp:expr,
+        ufcs_clamp: $ufcs_clamp:expr, vmax: $vmax:expr, hred: $hred:expr, fs: $fs:expr,
+        pps_cap: $pps_cap:expr, over_high: $over_high:expr, cal: $cal:expr
+    ) => {
         DeviceProfile {
             model: $model,
             display_name: $name,
@@ -110,13 +254,13 @@ macro_rules! dev_profile {
             setpoint_mv: $sp,
             pps_setpoint_mv: $pps_sp,
             pps_no_ladder_clamp_mv: $pps_clamp,
+            ufcs_no_ladder_clamp_mv: $ufcs_clamp,
             volt_max_mv: $vmax,
             hard_red_mv: $hred,
             failsafe_mv: $fs,
-            cap_max_ma: 13700,
+            cap_max_ma: UFCS_CAP_MAX,
             pps_cap_max_ma: $pps_cap,
-            current_scale_num: 1,
-            current_scale_den: 1,
+            over_high_temp_01c: $over_high,
             calibrated: $cal,
         }
     };
@@ -125,7 +269,7 @@ macro_rules! dev_profile {
 /// Hardware-calibrated Oplus device profiles backed by DTBO (`oplus,batt_num`, `ufcs_full_*`,
 /// `pps_full_*`, `pps_charge_third_strategy`) and `oplus_chg_v2.ko` 4-hook verification
 /// (32 Qualcomm + 22 MediaTek Dimensity 9300–9600 = 54 audited hardware models, 59 SKUs total).
-/// Both Qualcomm and MediaTek Oplus models use 11V-bus IBUS scaling (`current_scale = 1/1`) on 1S & 2S.
+/// All 54 audited Qualcomm and MediaTek Oplus models vote in 11V-bus IBUS mA (1:1).
 pub const BUILTIN_PROFILES: &[DeviceProfile] = &[
     // ---- Android 15 / Linux 6.6 — Qualcomm SM8750 (Sun) ----
     dev_profile!("PJZ110",  "OnePlus 13",              SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, pps_cap: 5000, cal: true),
@@ -174,11 +318,11 @@ pub const BUILTIN_PROFILES: &[DeviceProfile] = &[
     dev_profile!("RMX5200", "realme GT8 Pro",          SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, pps_cap: 5000, cal: true),
 
     // ---- Android 16/17 / Linux 6.12 — MediaTek MT6993 (Dimensity 9500 / 9500+) ----
-    dev_profile!("PLG110",  "OPPO Find X9 Pro",        SocVendor::Mtk,  1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4480, vmax: 4555, hred: 4560, fs: 4565, pps_cap: 5000, cal: true),
-    dev_profile!("PLG120",  "OPPO Find X9 Pro Sat",    SocVendor::Mtk,  1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4480, vmax: 4555, hred: 4560, fs: 4565, pps_cap: 5000, cal: true),
-    dev_profile!("PLJ110",  "OPPO Find X9",            SocVendor::Mtk,  1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4480, vmax: 4555, hred: 4560, fs: 4565, pps_cap: 5000, cal: true),
-    dev_profile!("PME110",  "OPPO Find X9s Pro",       SocVendor::Mtk,  1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4530, vmax: 4555, hred: 4560, fs: 4565, pps_cap: 5000, cal: true),
-    dev_profile!("PMB110",  "OnePlus Ace 6 Ultra",     SocVendor::Mtk,  2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4550, vmax: 4565, hred: 4570, fs: 4575, pps_cap: 5000, cal: true),
+    dev_profile!("PLG110",  "OPPO Find X9 Pro",        SocVendor::Mtk,  1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4480, vmax: 4555, hred: 4560, fs: 4565, pps_cap: 5000, over_high: 500, cal: true),
+    dev_profile!("PLG120",  "OPPO Find X9 Pro Sat",    SocVendor::Mtk,  1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4480, vmax: 4555, hred: 4560, fs: 4565, pps_cap: 5000, over_high: 500, cal: true),
+    dev_profile!("PLJ110",  "OPPO Find X9",            SocVendor::Mtk,  1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4480, vmax: 4555, hred: 4560, fs: 4565, pps_cap: 5000, over_high: 500, cal: true),
+    dev_profile!("PME110",  "OPPO Find X9s Pro",       SocVendor::Mtk,  1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4530, vmax: 4555, hred: 4560, fs: 4565, pps_cap: 5000, over_high: 500, cal: true),
+    dev_profile!("PMB110",  "OnePlus Ace 6 Ultra",     SocVendor::Mtk,  2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4550, vmax: 4565, hred: 4570, fs: 4575, pps_cap: 5000, over_high: 500, cal: true),
     dev_profile!("PMW110",  "OPPO Find X10",           SocVendor::Mtk,  1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4530, vmax: 4555, hred: 4560, fs: 4565, pps_cap: 5000, cal: true),
 
     // ---- Android 17 / Linux 6.18 — Qualcomm Art & MediaTek MT6995 (Dimensity 9600) ----
@@ -201,15 +345,181 @@ pub const BUILTIN_PROFILES: &[DeviceProfile] = &[
     dev_profile!("PLF110",  "OnePlus Ace 5 Racing",    SocVendor::Mtk,  1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4470, vmax: 4555, hred: 4560, fs: 4565, pps_cap: 3000, cal: true),
 ];
 
+/// Exact or separator-bounded variant match (e.g. `PJZ110`, `PJZ110-CN`, `CPH2653_EEA`).
+/// Rejects unbounded alphanumeric prefix collisions such as `PJZ1100` or `PJZ110A`.
 pub fn lookup_profile(model: &str) -> Option<&'static DeviceProfile> {
     let m = model.trim();
     if m.is_empty() {
         return None;
     }
     let up = m.to_ascii_uppercase();
-    BUILTIN_PROFILES
-        .iter()
-        .find(|p| up == p.model || up.starts_with(p.model))
+    BUILTIN_PROFILES.iter().find(|p| {
+        if up == p.model {
+            return true;
+        }
+        if let Some(rest) = up.strip_prefix(p.model) {
+            return matches!(
+                rest.as_bytes().first().copied(),
+                Some(b'-' | b'_' | b' ' | b'/' | b'(')
+            );
+        }
+        false
+    })
+}
+
+/// Single source of truth for per-device voltage, current, topology & thermal policy.
+/// Derived from `BUILTIN_PROFILES` when matched, or conservative runtime factory FV / DT guardrails
+/// for unknown Oplus devices (never blindly assumes 4560 mV).
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevicePolicy {
+    pub model: String,
+    pub soc_vendor: SocVendor,
+    pub cell_series: CellSeries,
+    pub cell_series_source: &'static str,
+    pub kmi_key: String,
+    pub profile: Option<&'static DeviceProfile>,
+    pub profile_label: String,
+    pub factory_fv: Option<CellMv>,
+    pub fv_default: CellMv,
+    pub setpoint: CellMv,
+    pub pps_setpoint: CellMv,
+    pub pps_no_ladder_clamp: CellMv,
+    pub ufcs_no_ladder_clamp: CellMv,
+    pub warn_zone: CellMv,
+    pub stop_zone: CellMv,
+    pub volt_max: CellMv,
+    pub hard_red: CellMv,
+    pub failsafe: CellMv,
+    pub failsafe_recover: CellMv,
+    pub cap_max: BusMa,
+    pub pps_cap_max: BusMa,
+    pub over_high_temp: Temp01C,
+    pub warm_target_temp: Temp01C,
+}
+
+#[allow(dead_code)]
+impl DevicePolicy {
+    pub fn from_resolved(dev: &ResolvedDevice) -> Self {
+        let cell_series = CellSeries::from_u8(dev.cell_series).unwrap_or(CellSeries::S2);
+        let factory_fv = dev.factory_fv_mv.map(CellMv);
+
+        if let Some(p) = dev.profile {
+            let sp = p.setpoint_mv;
+            let warn = (sp - 60).max(4200);
+            let stop = (sp - 30).max(warn + 1);
+            let fs_rec = 4200.min(warn);
+            return Self {
+                model: dev.model.clone(),
+                soc_vendor: dev.soc_vendor,
+                cell_series,
+                cell_series_source: dev.cell_series_source,
+                kmi_key: dev.kmi_key.clone(),
+                profile: Some(p),
+                profile_label: dev.profile_label.clone(),
+                factory_fv,
+                fv_default: CellMv(p.fv_default_mv),
+                setpoint: CellMv(sp),
+                pps_setpoint: CellMv(p.pps_setpoint_mv),
+                pps_no_ladder_clamp: CellMv(p.pps_no_ladder_clamp_mv),
+                ufcs_no_ladder_clamp: CellMv(p.ufcs_no_ladder_clamp_mv),
+                warn_zone: CellMv(warn),
+                stop_zone: CellMv(stop),
+                volt_max: CellMv(p.volt_max_mv),
+                hard_red: CellMv(p.hard_red_mv),
+                failsafe: CellMv(p.failsafe_mv),
+                failsafe_recover: CellMv(fs_rec),
+                cap_max: BusMa(p.cap_max_ma),
+                pps_cap_max: BusMa(p.pps_cap_max_ma),
+                over_high_temp: Temp01C(p.over_high_temp_01c),
+                warm_target_temp: Temp01C(p.warm_target_temp_01c()),
+            };
+        }
+
+        // Unknown device: conservative fallback (factory FV clamped to 4350..4560, or 4450 mV if absent).
+        let fv = dev
+            .factory_fv_mv
+            .map(|v| v.clamp(4350, 4560))
+            .unwrap_or(4450);
+        let sp = fv;
+        let pps_sp = (sp - 10).max(4300);
+        let pps_clamp = (fv - 20).clamp(4350, 4480).min(pps_sp);
+        let warn = (sp - 60).max(4200);
+        let stop = (sp - 30).max(warn + 1);
+        let vmax = (sp + 5).min(4585);
+        let hred = (sp + 10).min(4595);
+        let fs = (sp + 15).min(4600);
+        let fs_rec = 4200.min(warn);
+
+        Self {
+            model: dev.model.clone(),
+            soc_vendor: dev.soc_vendor,
+            cell_series,
+            cell_series_source: dev.cell_series_source,
+            kmi_key: dev.kmi_key.clone(),
+            profile: None,
+            profile_label: dev.profile_label.clone(),
+            factory_fv,
+            fv_default: CellMv(fv),
+            setpoint: CellMv(sp),
+            pps_setpoint: CellMv(pps_sp),
+            pps_no_ladder_clamp: CellMv(pps_clamp),
+            ufcs_no_ladder_clamp: CellMv(pps_clamp),
+            warn_zone: CellMv(warn),
+            stop_zone: CellMv(stop),
+            volt_max: CellMv(vmax),
+            hard_red: CellMv(hred),
+            failsafe: CellMv(fs),
+            failsafe_recover: CellMv(fs_rec),
+            cap_max: BusMa(UFCS_CAP_MAX),
+            pps_cap_max: BusMa(5000),
+            over_high_temp: Temp01C(510),
+            warm_target_temp: Temp01C(500),
+        }
+    }
+
+    pub fn resolve(env: &SysEnv, cell_series_override: u8) -> Self {
+        let dev = resolve_device(env, cell_series_override);
+        Self::from_resolved(&dev)
+    }
+
+    /// Default userspace high-temp handover threshold (`min(500, warm_target_temp)`):
+    /// automatically `495` (49.5°C) on MT6993 `OVER_HIGH=500` devices, `500` (50.0°C) otherwise.
+    pub const fn default_engage_max_temp_01c(&self) -> Temp01C {
+        if self.warm_target_temp.0 < 500 {
+            self.warm_target_temp
+        } else {
+            Temp01C(500)
+        }
+    }
+
+    /// Default userspace high-temp resume threshold (2.0°C hysteresis below engage max).
+    pub const fn default_engage_resume_temp_01c(&self) -> Temp01C {
+        Temp01C(self.default_engage_max_temp_01c().0 - 20)
+    }
+
+    pub const fn no_ladder_clamp_for_proto(&self, chgtype: i64) -> CellMv {
+        match chgtype {
+            15 => self.ufcs_no_ladder_clamp,
+            _ => self.pps_no_ladder_clamp,
+        }
+    }
+
+    /// Verify strict cross-device voltage protection hierarchy:
+    /// `FAILSAFE_RECOVER <= WARN_ZONE < STOP_ZONE < SETPOINT <= VOLT_MAX < HARD_RED < FAILSAFE`,
+    /// `FV_DEFAULT >= SETPOINT`, and `PPS_NO_LADDER_CLAMP <= PPS_SETPOINT <= SETPOINT`.
+    pub const fn is_valid_voltage_hierarchy(&self) -> bool {
+        self.failsafe_recover.0 <= self.warn_zone.0
+            && self.warn_zone.0 < self.stop_zone.0
+            && self.stop_zone.0 < self.setpoint.0
+            && self.setpoint.0 <= self.volt_max.0
+            && self.volt_max.0 < self.hard_red.0
+            && self.hard_red.0 < self.failsafe.0
+            && self.fv_default.0 >= self.setpoint.0
+            && self.pps_no_ladder_clamp.0 <= self.pps_setpoint.0
+            && self.pps_setpoint.0 <= self.setpoint.0
+            && self.ufcs_no_ladder_clamp.0 <= self.setpoint.0
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -575,12 +885,8 @@ pub fn resolve_device(env: &SysEnv, cell_series_override: u8) -> ResolvedDevice 
         4480
     };
 
-    let (current_scale_num, current_scale_den) = match profile {
-        Some(p) if p.current_scale_num > 0 && p.current_scale_den > 0 => {
-            (p.current_scale_num, p.current_scale_den)
-        }
-        _ => (1, 1),
-    };
+    // All 54 audited QCOM/MTK models use 11V-bus IBUS 1:1 scaling; kept on ResolvedDevice for Phase 1a compatibility.
+    let (current_scale_num, current_scale_den) = (1, 1);
 
     ResolvedDevice {
         model,
@@ -599,26 +905,7 @@ pub fn resolve_device(env: &SysEnv, cell_series_override: u8) -> ResolvedDevice 
 
 /// Fail-closed platform check: verify core Oplus votables exist before daemon takes over.
 pub fn check_platform_support(env: &SysEnv) -> Result<(), String> {
-    if !env.vot_dir.is_dir() {
-        return Err(format!(
-            "oplus votable dir missing: {}",
-            env.vot_dir.display()
-        ));
-    }
-    let has_proto =
-        env.vot_dir.join("UFCS_CURR").is_dir() || env.vot_dir.join("PPS_CURR").is_dir();
-    let has_fv = env.vot_dir.join("FV_MAX").is_dir();
-    let has_cool = env.vot_dir.join("COOL_DOWN").is_dir();
-    if !has_proto || !has_fv || !has_cool {
-        return Err(format!(
-            "incomplete oplus votables under {} (proto={} fv={} cool={})",
-            env.vot_dir.display(),
-            has_proto,
-            has_fv,
-            has_cool
-        ));
-    }
-    Ok(())
+    PlatformCaps::probe(env).check_support(&env.vot_dir)
 }
 
 // ============================================================================

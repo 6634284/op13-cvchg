@@ -9,6 +9,7 @@ mod netlink;
 mod power;
 mod service;
 mod sys;
+mod units;
 mod webui;
 
 use std::process::ExitCode;
@@ -107,16 +108,19 @@ mod tests {
     use crate::device::{
         check_platform_support, find_elf64_defined_symbols, lookup_profile, parse_kmi_key,
         parse_ko_modversions, probe_cell_series_from_dt, probe_cell_series_from_ps,
-        resolve_device, run_recon, select_ko_for_kernel, KoSelection, SocVendor,
+        resolve_device, run_recon, select_ko_for_kernel, DevicePolicy, KoSelection, PlatformCaps,
+        ProtoDisableMode, SocVendor,
     };
     use crate::netlink::uevent_is_power_supply;
     use crate::power::{cap_for_proto_with_imax, cap_from_power};
     use crate::service::{cgroup_needs_detach, ko_guard_signature, should_skip_insmod};
     use crate::sys::{
-        classify_module_argv, clear_all_forces, find_shell_back_tz, has_other_service_in_tree,
-        is_valid_cell_vbat_mv, normalize_dir, parse_tz_offset_hhmm, plc_bypass_status,
-        read_battery_log, set_disable_node, unix_to_civil_with_offset, SysEnv, VOT_NODES,
+        classify_module_argv, clear_all_forces, find_shell_back_tz, get_device_model,
+        has_other_service_in_tree, is_valid_cell_vbat_mv, normalize_dir, parse_tz_offset_hhmm,
+        plc_bypass_status, read_battery_log, set_disable_node, unix_to_civil_with_offset, SysEnv,
+        SysEnvOverrides, VOT_NODES,
     };
+    use crate::units::{BusMa, CellMa, CellMv, CellSeries, Temp01C};
     use crate::webui::{dispatch_webui, validate_csv_name};
     use std::collections::HashMap;
     use std::fs;
@@ -226,6 +230,7 @@ mod tests {
             dt_root,
             osrelease_file,
             dry_run: false,
+            env_overrides: SysEnvOverrides::all(),
         };
         assert!(conf_write_default(&env, false));
         (base, env)
@@ -1365,5 +1370,430 @@ mod tests {
         );
         assert!(pid1.ir_drop_hold);
         assert_eq!(r_1s.target_current, 7070); // +1%, coarse paused
+    }
+
+    #[test]
+    fn test_units_strong_types_and_cell_series_math() {
+        assert_eq!(std::mem::size_of::<CellMv>(), std::mem::size_of::<i64>());
+        assert_eq!(std::mem::size_of::<CellMa>(), std::mem::size_of::<i64>());
+        assert_eq!(std::mem::size_of::<BusMa>(), std::mem::size_of::<i64>());
+        assert_eq!(std::mem::size_of::<Temp01C>(), std::mem::size_of::<i64>());
+
+        assert_eq!(CellSeries::from_u8(1), Some(CellSeries::S1));
+        assert_eq!(CellSeries::from_u8(2), Some(CellSeries::S2));
+        assert_eq!(CellSeries::from_u8(0), None);
+        assert_eq!(CellSeries::S1.as_u8(), 1);
+        assert_eq!(CellSeries::S2.as_u8(), 2);
+        assert_eq!(CellSeries::S1.as_str(), "1S");
+        assert_eq!(CellSeries::S2.as_str(), "2S");
+
+        // 1S high-V 2:1 CP halves cell current; 1S 5V buck and all 2S keep 1:1.
+        assert_eq!(
+            CellSeries::S1.cell_to_bus(CellMa(14600), true),
+            BusMa(7300)
+        );
+        assert_eq!(
+            CellSeries::S1.cell_to_bus(CellMa(2100), false),
+            BusMa(2100)
+        );
+        assert_eq!(
+            CellSeries::S2.cell_to_bus(CellMa(9100), true),
+            BusMa(9100)
+        );
+        assert_eq!(
+            CellSeries::S1.cell_to_bus(CellMa(-900), true),
+            BusMa(-450)
+        );
+
+        // Pack power: 2S = 60112 mW, 1S = 30056 mW
+        assert_eq!(
+            CellSeries::S2.pack_mw(CellMv(4420), CellMa(6800)),
+            60112
+        );
+        assert_eq!(
+            CellSeries::S1.pack_mw(CellMv(4420), CellMa(6800)),
+            30056
+        );
+    }
+
+    #[test]
+    fn test_platform_caps_and_missing_disable_degradation() {
+        let (base, env) = make_temp_env("caps");
+
+        let full = PlatformCaps::probe(&env);
+        assert!(full.is_supported());
+        assert!(full.has_ufcs_curr && full.has_pps_curr);
+        assert!(full.has_ufcs_disable && full.has_vooc_disable && full.has_pps_disable);
+        assert!(full.has_fv_max && full.has_cool_down && full.has_gauge_update && full.has_chg_disable);
+        assert!(full.has_plc_force_buck && full.has_shell_back_tz);
+        assert!(full.supports_proto(15));
+        assert!(full.supports_proto(8));
+        assert!(!full.supports_proto(14));
+        assert_eq!(
+            full.disable_mode_for("UFCS_DISABLE"),
+            ProtoDisableMode::Controllable
+        );
+        assert_eq!(
+            full.disable_mode_for("VOOC_DISABLE"),
+            ProtoDisableMode::Controllable
+        );
+        assert_eq!(
+            full.disable_mode_for("PPS_DISABLE"),
+            ProtoDisableMode::Controllable
+        );
+
+        // Single-protocol trimmed device: PPS-only, missing UFCS_CURR/UFCS_DISABLE/PLC_FORCE_BUCK/shell_back
+        fs::remove_dir_all(env.vot_dir.join("UFCS_CURR")).unwrap();
+        fs::remove_dir_all(env.vot_dir.join("UFCS_DISABLE")).unwrap();
+        fs::remove_dir_all(env.vot_dir.join("PLC_FORCE_BUCK")).unwrap();
+        fs::remove_dir_all(env.thermal_root.join("thermal_zone42")).unwrap();
+        let _ = fs::remove_file(env.shell_back_cache_file());
+        let trimmed = PlatformCaps::probe(&env);
+        assert!(trimmed.is_supported());
+        assert!(!trimmed.supports_proto(15));
+        assert!(trimmed.supports_proto(8));
+        assert_eq!(
+            trimmed.disable_mode_for("UFCS_DISABLE"),
+            ProtoDisableMode::StockOnlySkip
+        );
+        assert_eq!(
+            trimmed.disable_mode_for("PPS_DISABLE"),
+            ProtoDisableMode::Controllable
+        );
+        assert!(!trimmed.has_plc_force_buck);
+        assert!(!trimmed.has_shell_back_tz);
+
+        // Fail-closed: missing CHG_DISABLE must reject platform support (required for FAILSAFE latch).
+        fs::remove_dir_all(env.vot_dir.join("CHG_DISABLE")).unwrap();
+        let no_chg_dis = PlatformCaps::probe(&env);
+        assert!(!no_chg_dis.is_supported());
+        assert!(check_platform_support(&env).is_err());
+
+        // Restore CHG_DISABLE, remove PPS_CURR as well -> no supported protocol -> unsupported.
+        fs::create_dir_all(env.vot_dir.join("CHG_DISABLE")).unwrap();
+        fs::remove_dir_all(env.vot_dir.join("PPS_CURR")).unwrap();
+        assert!(!PlatformCaps::probe(&env).is_supported());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_device_policy_invariants_and_lookup_boundaries() {
+        // 1. Controlled profile lookup boundaries (reject unbounded alphanumeric prefix collisions).
+        assert_eq!(lookup_profile("PJZ110").map(|p| p.model), Some("PJZ110"));
+        assert_eq!(lookup_profile("pjz110").map(|p| p.model), Some("PJZ110"));
+        assert_eq!(lookup_profile("PJZ110-CN").map(|p| p.model), Some("PJZ110"));
+        assert_eq!(lookup_profile("CPH2653_EEA").map(|p| p.model), Some("CPH2653"));
+        assert_eq!(lookup_profile("PJZ110 (CN)").map(|p| p.model), Some("PJZ110"));
+        assert_eq!(lookup_profile("PJZ1100"), None);
+        assert_eq!(lookup_profile("PJZ110A"), None);
+        assert_eq!(lookup_profile("UNKNOWN"), None);
+        assert_eq!(lookup_profile(""), None);
+
+        // 2. Global invariants across all 59 BUILTIN_PROFILES -> DevicePolicy
+        let mt6993_500 = ["PLG110", "PLG120", "PLJ110", "PME110", "PMB110"];
+        for p in crate::device::BUILTIN_PROFILES {
+            let (base, env) = make_temp_env(&format!("pol_{}", p.model));
+            fs::write(env.device_model_cache_file(), format!("{}\n", p.model)).unwrap();
+            let pol = DevicePolicy::resolve(&env, 0);
+            assert!(
+                pol.is_valid_voltage_hierarchy(),
+                "invalid voltage hierarchy for {}",
+                p.model
+            );
+            assert_eq!(pol.cell_series.as_u8(), p.cell_series);
+            assert_eq!(pol.fv_default, CellMv(p.fv_default_mv));
+            assert_eq!(pol.pps_no_ladder_clamp, CellMv(p.pps_no_ladder_clamp_mv));
+            assert_eq!(pol.ufcs_no_ladder_clamp, CellMv(p.ufcs_no_ladder_clamp_mv));
+            if mt6993_500.contains(&p.model) {
+                assert_eq!(pol.over_high_temp, Temp01C(500), "model={}", p.model);
+                assert_eq!(pol.warm_target_temp, Temp01C(495), "model={}", p.model);
+                assert_eq!(
+                    pol.default_engage_max_temp_01c(),
+                    Temp01C(495),
+                    "model={}",
+                    p.model
+                );
+                assert_eq!(
+                    pol.default_engage_resume_temp_01c(),
+                    Temp01C(475),
+                    "model={}",
+                    p.model
+                );
+            } else {
+                assert_eq!(pol.over_high_temp, Temp01C(510), "model={}", p.model);
+                assert_eq!(pol.warm_target_temp, Temp01C(500), "model={}", p.model);
+                assert_eq!(
+                    pol.default_engage_max_temp_01c(),
+                    Temp01C(500),
+                    "model={}",
+                    p.model
+                );
+                assert_eq!(
+                    pol.default_engage_resume_temp_01c(),
+                    Temp01C(480),
+                    "model={}",
+                    p.model
+                );
+            }
+            let _ = fs::remove_dir_all(&base);
+        }
+
+        // 3. Unknown device without cache/env/factory_fv: returns "UNKNOWN", writes NO dirty cache,
+        //    and derives conservative 4450mV policy (never blindly assumes 4560mV).
+        let (base, env) = make_temp_env("pol_unknown");
+        let _ = fs::remove_file(env.device_model_cache_file());
+        let _ = fs::remove_file(&env.content_file);
+        let _ = fs::remove_file(env.ps_batt_dir.join("voltage_max_design"));
+        if std::env::var("CVCHG_DEVICE_MODEL").is_err()
+            && !std::path::Path::new("/system/bin/getprop").exists()
+        {
+            assert_eq!(get_device_model(&env), "UNKNOWN");
+            assert!(
+                !env.device_model_cache_file().exists(),
+                "UNKNOWN fallback must never poison .device_model cache"
+            );
+        }
+        let pol_unk = DevicePolicy::resolve(&env, 0);
+        assert!(pol_unk.profile.is_none());
+        assert_eq!(pol_unk.fv_default, CellMv(4450));
+        assert_eq!(pol_unk.setpoint, CellMv(4450));
+        assert_eq!(pol_unk.pps_setpoint, CellMv(4440));
+        assert_eq!(pol_unk.pps_no_ladder_clamp, CellMv(4430));
+        assert!(pol_unk.is_valid_voltage_hierarchy());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_sysenv_reprobe_candidates_respects_overrides() {
+        let (base, mut env) = make_temp_env("reprobe");
+        let batt0 = base.join("late_batt0");
+        let batt1 = base.join("late_batt1");
+        let adp0 = base.join("late_adp0");
+        let adp1 = base.join("late_adp1");
+        let cpa0 = base.join("late_cpa0");
+        let cpa1 = base.join("late_cpa1");
+        let usb0 = base.join("late_usb0");
+        let usb1 = base.join("late_usb1");
+        let plc0 = base.join("late_plc0");
+        let plc1 = base.join("late_plc1");
+        let dt0 = base.join("late_dt0");
+        let dt1 = base.join("late_dt1");
+
+        // Simulate early boot: none of the late candidate paths exist yet; fields start at cand0.
+        env.batt_dir = batt0.clone();
+        env.mmi_file = batt0.join("mmi_charging_enable");
+        env.head_file = batt0.join("battery_log_head");
+        env.content_file = batt0.join("battery_log_content");
+        env.adp_file = adp0.clone();
+        env.cpa_file = cpa0.clone();
+        env.usb_online_file = usb0.clone();
+        env.plc_file = plc0.clone();
+        env.dt_root = dt0.clone();
+
+        // Mark ONLY adp_file and mmi_file as explicitly overridden by env vars.
+        env.env_overrides = SysEnvOverrides {
+            adp_file: true,
+            mmi_file: true,
+            ..SysEnvOverrides::default()
+        };
+        let pinned_mmi = base.join("explicit_mmi");
+        env.mmi_file = pinned_mmi.clone();
+
+        // Drivers come online on candidate[1] paths.
+        fs::create_dir_all(&batt1).unwrap();
+        fs::write(&adp1, "100000\n").unwrap();
+        fs::write(&cpa1, "100000\n").unwrap();
+        fs::write(&usb1, "1\n").unwrap();
+        fs::write(&plc1, "status=2\n").unwrap();
+        fs::create_dir_all(&dt1).unwrap();
+
+        env.reprobe_candidates_from(
+            &[&batt0, &batt1],
+            &[&adp0, &adp1],
+            &[&cpa0, &cpa1],
+            &[&usb0, &usb1],
+            &[&plc0, &plc1],
+            &[&dt0, &dt1],
+        );
+
+        // Non-overridden fields switch to cand1 and cascade batt_dir -> head/content.
+        assert_eq!(env.batt_dir, batt1);
+        assert_eq!(env.head_file, batt1.join("battery_log_head"));
+        assert_eq!(env.content_file, batt1.join("battery_log_content"));
+        assert_eq!(env.cpa_file, cpa1);
+        assert_eq!(env.usb_online_file, usb1);
+        assert_eq!(env.plc_file, plc1);
+        assert_eq!(env.dt_root, dt1);
+
+        // Explicitly overridden fields MUST stay pinned.
+        assert_eq!(env.adp_file, adp0);
+        assert_eq!(env.mmi_file, pinned_mmi);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_op13_pjz110_snapshot_zero_regression() {
+        let (base, env) = make_temp_env("op13_snapshot");
+
+        // 1. Policy snapshot for OnePlus 13 (PJZ110)
+        let pol = DevicePolicy::resolve(&env, 0);
+        assert_eq!(pol.model, "PJZ110");
+        assert_eq!(pol.soc_vendor, SocVendor::Qcom);
+        assert_eq!(pol.cell_series, CellSeries::S2);
+        assert_eq!(pol.cell_series_source, "profile");
+        assert_eq!(pol.kmi_key, "6.6-android15-8-4k");
+        assert_eq!(pol.profile_label, "PJZ110 (calibrated)");
+        assert_eq!(pol.fv_default, CellMv(4560));
+        assert_eq!(pol.setpoint, CellMv(4560));
+        assert_eq!(pol.pps_setpoint, CellMv(4550));
+        assert_eq!(pol.pps_no_ladder_clamp, CellMv(4480));
+        assert_eq!(pol.ufcs_no_ladder_clamp, CellMv(4480));
+        assert_eq!(pol.warn_zone, CellMv(4500));
+        assert_eq!(pol.stop_zone, CellMv(4530));
+        assert_eq!(pol.volt_max, CellMv(4565));
+        assert_eq!(pol.hard_red, CellMv(4570));
+        assert_eq!(pol.failsafe, CellMv(4575));
+        assert_eq!(pol.failsafe_recover, CellMv(4200));
+        assert_eq!(pol.cap_max, BusMa(13700));
+        assert_eq!(pol.pps_cap_max, BusMa(5000));
+        assert_eq!(pol.over_high_temp, Temp01C(510));
+        assert_eq!(pol.warm_target_temp, Temp01C(500));
+        assert_eq!(pol.default_engage_max_temp_01c(), Temp01C(500));
+        assert_eq!(pol.default_engage_resume_temp_01c(), Temp01C(480));
+        assert!(pol.is_valid_voltage_hierarchy());
+
+        // 2. Config default & validation snapshot for OnePlus 13 (PJZ110)
+        let cfg = Config::parse_file(&env.conf_path);
+        assert_eq!(cfg, Config::default());
+        assert!(cfg.validate().is_ok());
+        assert_eq!(
+            cfg.emit_cfg_kv(),
+            concat!(
+                "CFG_THERMAL_TARGET=450\n",
+                "CFG_DERATE_FLOOR_MA=910\n",
+                "CFG_SHELL_TEMP_INJECT=0\n",
+                "CFG_SHELL_TEMP_INJECT_VAL=360\n",
+                "CFG_BYPASS_FORCE_BUCK=0\n",
+                "CFG_ENGAGE_MAX_TEMP=500\n",
+                "CFG_ENGAGE_RESUME_TEMP=480\n",
+                "CFG_UFCS_ENABLE=1\n",
+                "CFG_VOOC_ENABLE=1\n",
+                "CFG_PPS_ENABLE=1\n",
+                "CFG_FULL_HOOK_ENABLE=1\n",
+                "CFG_LADDER_HOOK_ENABLE=1\n",
+                "CFG_CAP_MAX=13700\n",
+                "CFG_PPS_CAP_MAX=5000\n",
+                "CFG_SOC_CV_ONLY=85\n",
+                "CFG_VBAT_CV_ONLY=4560\n",
+                "CFG_SETPOINT=4560\n",
+                "CFG_PPS_SETPOINT=4550\n",
+                "CFG_VOLT_MAX=4565\n",
+                "CFG_WARN_ZONE=4500\n",
+                "CFG_STOP_ZONE=4530\n",
+                "CFG_HARD_RED=4570\n",
+                "CFG_FAILSAFE=4575\n",
+                "CFG_FAILSAFE_HOLD_TICKS=3\n",
+                "CFG_FAILSAFE_RECOVER_MV=4200\n",
+                "CFG_FV_TARGET=4560\n",
+                "CFG_TIMER_RESET_ENABLE=1\n",
+                "CFG_TIMER_RESET_INTERVAL=180\n",
+                "CFG_TIMER_RESET_SOC=80\n",
+                "CFG_TIMER_RESET_MAX=8\n",
+                "CFG_TIMER_RESET_PULSE_MS=2000\n",
+                "CFG_TIMER_RESET_VBAT_MARGIN=50\n",
+                "CFG_MAX_REENGAGE=3\n",
+                "CFG_KP=2\n",
+                "CFG_KI=1\n",
+                "CFG_KD=6\n",
+                "CFG_TERM_CURR=1100\n",
+                "CFG_TERM_SOC=100\n",
+                "CFG_TERM_COUNT=3\n",
+                "CFG_FULL_HOOK_MAX_TEMP=500\n",
+                "CFG_LADDER_MV_MARGIN=15\n",
+                "CFG_RAMP_COARSE_MA=500\n",
+                "CFG_RAMP_COARSE_BELOW_PCT=100\n",
+                "CFG_GAUGE_RATE=1000\n",
+                "CFG_VOTABLE_DIV=1\n",
+                "CFG_CELL_SERIES=0\n",
+            )
+        );
+
+        let mut bad_fv = cfg.clone();
+        bad_fv.fv_target = 4550;
+        assert_eq!(bad_fv.validate().unwrap_err().code, "fv_lt_setpoint");
+
+        let mut bad_temp = cfg.clone();
+        bad_temp.engage_resume_temp = 500;
+        assert_eq!(bad_temp.validate().unwrap_err().code, "invalid_temp_bounds");
+
+        // 3. Exact `webui status` snapshot for OnePlus 13 (PJZ110)
+        let (rc, status) = dispatch_webui(&env, &["status".into()]);
+        assert_eq!(rc, 0);
+        let expected_prefix = concat!(
+            "RESULT=ok\n",
+            "MOD_VERSION=v2.1.0\n",
+            "DEVICE_MODEL=PJZ110\n",
+            "CELL_SERIES=2\n",
+            "SOC_VENDOR=qcom\n",
+            "KMI_KEY=6.6-android15-8-4k\n",
+            "PROFILE_MATCH=PJZ110 (calibrated)\n",
+            "BATT_LOG_OK=1\n",
+            "MOD_DISABLED=0\n",
+            "SVC_PID=0\n",
+            "ZW_PID=0\n",
+            "CW_PID=0\n",
+            "CTL_PHASE=stopped\n",
+            "HT_HOLD=0\n",
+            "PLC_BYPASS=0\n",
+            "PLC_STATUS=2\n",
+            "HOOK_LOADED=1\n",
+            "FULL_HOOK=0\n",
+            "LADDER_HOOK=0\n",
+            "WARM_HOOK=0\n",
+            "PDO_HOOK=0\n",
+            "PUC_STAT=10 2 1 0 1 888 0 0\n",
+            "FULL_STAT=50 3 1\n",
+            "WARM_STAT=1 1 1 440 1 0 0 0 20 2 0\n",
+            "PDO_STAT=1 456 24 0 10880 1 0 0 0\n",
+            "PUC_PATCHED=2\n",
+            "PUC_SKIPPED=0\n",
+            "VBAT_MV=4420\n",
+            "IBAT_MA=-6800\n",
+            "PACK_MW=60112\n",
+            "UI_SOC=64\n",
+            "BATT_SOC=62\n",
+            "BATT_TEMP=385\n",
+            "SHELL_TEMP=372\n",
+            "WIRED_ONLINE=1\n",
+            "CHARGE_TYPE=15\n",
+            "VBUS_MV=10800\n",
+            "BATT_RM=3800\n",
+            "BATT_FCC=5900\n",
+            "BATT_SOH=98\n",
+            "ADAPTER_POWER=100000\n",
+            "DYN_CAP=9100\n",
+            "DYN_CEILING=\n",
+            "THERMAL_PRED=\n",
+            "UFCS_DIS_ACTIVE=0\n",
+            "UFCS_DIS_VAL=0\n",
+            "VOOC_DIS_ACTIVE=0\n",
+            "VOOC_DIS_VAL=0\n",
+            "PPS_DIS_ACTIVE=0\n",
+            "PPS_DIS_VAL=0\n",
+            "LAST_TARGET_MA=0\n",
+            "TIMER_COUNT=0\n",
+            "DROP_COUNT=0\n",
+            "PROTO_REPLUG_MASK=0\n",
+            "SHELL_INJECT_NODE_OK=1\n",
+            "SHELL_INJECT_ACTIVE=0\n",
+            "PLC_FORCE_BUCK_NODE_OK=1\n",
+            "PLC_FORCE_BUCK_ACTIVE=0\n",
+        );
+        let expected_full = format!("{}{}", expected_prefix, cfg.emit_cfg_kv());
+        assert_eq!(status, expected_full);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

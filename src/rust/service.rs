@@ -11,14 +11,14 @@ use std::thread;
 use std::time::{Duration, UNIX_EPOCH};
 
 use crate::config::{conf_write_default, Config};
-use crate::device::{check_platform_support, resolve_device, select_ko_for_kernel, KoSelection};
+use crate::device::{resolve_device, select_ko_for_kernel, KoSelection, PlatformCaps};
 use crate::netlink::wait_for_charger;
 use crate::sys::{
     classify_module_argv, clear_all_forces, clear_kernel_hooks, cvchg_loaded, find_cmd,
     find_module_pids, format_ymd_hms, ht_hold_clear, ht_hold_exists, ht_hold_is_active, ht_hold_set,
     kill_module_procs, other_service_running, pid_alive, read_battery_log, read_proc_argv,
-    read_trimmed, shell_temp_inject_clear, sync_plc_force_buck, sync_protocol_disables,
-    write_atomic, SysEnv,
+    read_trimmed, refresh_local_tz_offset, shell_temp_inject_clear, sync_plc_force_buck,
+    sync_protocol_disables, write_atomic, SysEnv,
 };
 
 const KEEP_LOG: usize = 2;
@@ -371,7 +371,7 @@ fn detach_android_cgroups() -> Option<String> {
     }
 }
 
-pub fn run_service(env: SysEnv) -> i32 {
+pub fn run_service(mut env: SysEnv) -> i32 {
     init_service_process(true);
     let detached_cgroups = detach_android_cgroups();
     let _ = fs::create_dir_all(&env.log_dir);
@@ -390,16 +390,10 @@ pub fn run_service(env: SysEnv) -> i32 {
     };
 
     rotate_log(&log_path);
-    let dev = resolve_device(&env, 0);
     append_log(
         &log_path,
         &format!(
-            "service start (Rust / {} {}S soc={} kmi={} profile={}) pid={} MODDIR={}",
-            dev.model,
-            dev.cell_series,
-            dev.soc_vendor.as_str(),
-            dev.kmi_key,
-            dev.profile_label,
+            "service boot pid={} MODDIR={}",
             std::process::id(),
             env.mod_dir.display()
         ),
@@ -430,8 +424,10 @@ pub fn run_service(env: SysEnv) -> i32 {
                     &format!("getprop unavailable ({}), waiting up to 15s for nodes", e),
                 );
                 for _ in 0..15 {
+                    env.reprobe_candidates();
                     if SVC_STOP.load(Ordering::Relaxed)
-                        || (env.vot_dir.join("UFCS_CURR").is_dir() && env.usb_online_file.is_file())
+                        || (PlatformCaps::probe(&env).is_supported()
+                            && env.usb_online_file.is_file())
                     {
                         break;
                     }
@@ -442,14 +438,15 @@ pub fn run_service(env: SysEnv) -> i32 {
         }
     }
 
-    // Early boot driver stabilization wait
+    // Early boot driver stabilization wait (re-probing candidate sysfs paths each round)
     let uptime_s = read_trimmed(Path::new("/proc/uptime"))
         .and_then(|s| s.split('.').next()?.parse::<u64>().ok())
         .unwrap_or(100);
     if uptime_s < 60 {
         for _ in 0..25 {
+            env.reprobe_candidates();
             if SVC_STOP.load(Ordering::Relaxed)
-                || (env.vot_dir.join("UFCS_CURR").is_dir() && env.usb_online_file.is_file())
+                || (PlatformCaps::probe(&env).is_supported() && env.usb_online_file.is_file())
             {
                 break;
             }
@@ -458,7 +455,10 @@ pub fn run_service(env: SysEnv) -> i32 {
         sleep_stop_aware(5000);
     } else {
         for _ in 0..10 {
-            if SVC_STOP.load(Ordering::Relaxed) || env.vot_dir.join("UFCS_CURR").is_dir() {
+            env.reprobe_candidates();
+            if SVC_STOP.load(Ordering::Relaxed)
+                || (PlatformCaps::probe(&env).is_supported() && env.usb_online_file.is_file())
+            {
                 break;
             }
             sleep_stop_aware(1000);
@@ -468,8 +468,27 @@ pub fn run_service(env: SysEnv) -> i32 {
         return 0;
     }
 
+    // Final candidate re-probe & post-boot timezone refresh before device resolution and platform gate.
+    env.reprobe_candidates();
+    refresh_local_tz_offset();
+    let caps = PlatformCaps::probe(&env);
+    let dev = resolve_device(&env, 0);
+    append_log(
+        &log_path,
+        &format!(
+            "service start (Rust / {} {}S soc={} kmi={} profile={}) pid={} MODDIR={}",
+            dev.model,
+            dev.cell_series,
+            dev.soc_vendor.as_str(),
+            dev.kmi_key,
+            dev.profile_label,
+            std::process::id(),
+            env.mod_dir.display()
+        ),
+    );
+
     // Fail-closed platform support gate: never take over non-Oplus charging stacks.
-    if let Err(reason) = check_platform_support(&env) {
+    if let Err(reason) = caps.check_support(&env.vot_dir) {
         append_log(
             &log_path,
             &format!(
