@@ -63,8 +63,9 @@ impl ThermalState {
         discharging: bool,
         v_high_ok: bool,
         ibat_ibus: BusMa,
+        bypass_anti_windup: bool,
     ) -> BusMa {
-        let out = self.step(
+        let out = self.step_with_bypass(
             t.0,
             cap.0,
             floor.0,
@@ -74,10 +75,12 @@ impl ThermalState {
             discharging,
             v_high_ok,
             ibat_ibus.0,
+            bypass_anti_windup,
         );
         BusMa(out)
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn step(
         &mut self,
@@ -90,6 +93,34 @@ impl ThermalState {
         discharging: bool,
         v_high_ok: bool,
         ibat_ibus_ma: i64,
+    ) -> i64 {
+        self.step_with_bypass(
+            t,
+            cap,
+            floor,
+            target,
+            now_t,
+            cv_only,
+            discharging,
+            v_high_ok,
+            ibat_ibus_ma,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_with_bypass(
+        &mut self,
+        t: i64,
+        cap: i64,
+        floor: i64,
+        target: i64,
+        now_t: u64,
+        cv_only: bool,
+        discharging: bool,
+        v_high_ok: bool,
+        ibat_ibus_ma: i64,
+        bypass_anti_windup: bool,
     ) -> i64 {
         if cap <= 0 {
             self.ceil = 0;
@@ -174,7 +205,8 @@ impl ThermalState {
                 let scale10 = (self.ith_cur * 10 / 5000).clamp(5, 18);
                 let mut raw_rate = -(slope_term + 2 * eff_err) * scale10 / 10;
 
-                // Strict raise gating + relative anti-windup
+                // Strict raise gating + relative anti-windup (bypassed when screen-on shunt
+                // depresses ibat_ibus while Thermal itself is the active limiting voter).
                 if raw_rate > 0
                     && (err > -3
                         || span_ms < 15_000
@@ -182,7 +214,8 @@ impl ThermalState {
                         || cv_only
                         || discharging
                         || !v_high_ok
-                        || ibat_ibus_ma < self.ith_cur - anti_windup_margin)
+                        || (!bypass_anti_windup
+                            && ibat_ibus_ma < self.ith_cur - anti_windup_margin))
                 {
                     raw_rate = 0;
                 }

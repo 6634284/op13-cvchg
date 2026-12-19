@@ -13,6 +13,46 @@ const INTEGRAL_CLAMP: i64 = 200;
 /// Steady-state CV deadband width (mV): suppresses +1% jitter raises in `[eff.setpoint - 5, eff.setpoint]`.
 pub const CV_DEADBAND_MV: i64 = 5;
 
+/// Low-temperature handover to stock (< 15.0°C) and hysteresis resume (>= 17.0°C).
+pub const LOW_TEMP_HOLD_01C: i64 = 150;
+pub const LOW_TEMP_RESUME_01C: i64 = 170;
+/// Cool-battery conservative ramp ceiling (< 22.0°C): caps coarse step & retains PPS envelope.
+pub const COOL_TEMP_MAX_01C: i64 = 220;
+
+/// Online single-cell internal resistance thresholds (mΩ) & sampling guards.
+pub const HIGH_R_MOHM_THRESH: i64 = 75;
+pub const HIGH_R_CLEAR_MOHM: i64 = 65;
+pub const HIGH_R_MIN_DI_MA: i64 = 400;
+pub const HIGH_R_MAX_DT_MS: u64 = 2500;
+pub const HIGH_R_CONSEC_HITS: u8 = 2;
+pub const HIGH_R_COARSE_CAP_MA: i64 = 150;
+/// Fast voltage-rise lookahead brake threshold (mV/frame) when 2-step projection reaches `eff.warn`.
+pub const SLOPE_BRAKE_DV_MV: i64 = 30;
+
+/// Scheme C+ PPS voltage-margin layering below `eff.warn` and bounded hold timers.
+pub const PPS_PRE_WARN_MARGIN_MV: i64 = 60;
+pub const PPS_PRE_WARN_HIGH_R_MARGIN_MV: i64 = 120;
+pub const PPS_PRE_WARN_TIGHT_MARGIN_MV: i64 = 30;
+pub const PPS_HOLD_MAX_MS: u64 = 2500;
+pub const PPS_RAMP_SETTLE_MS: u64 = 2000;
+
+/// Runtime context for Scheme C+ PPS envelope evaluation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PpsEnvContext {
+    pub led_on: bool,
+    pub cool_mode: bool,
+    pub high_r_mode: bool,
+    pub ir_drop_hold: bool,
+    pub target_current: i64,
+}
+
+/// Runtime context for Scheme C+ Stage A PID step.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PidStepContext {
+    pub led_on: bool,
+    pub cool_mode: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct GaugeTracker {
     pub last_vbat: i64,
@@ -184,6 +224,15 @@ pub struct PidState {
     /// and smoothly lifted once voltage drops below `eff.warn` with fresh stable frames.
     pub soft_cap_ma: Option<BusMa>,
     pub soft_cap_stable_hits: u8,
+    /// Online high-internal-resistance session latch (`>= 75 mΩ` across 2 consecutive fresh frames).
+    pub high_r_mode: bool,
+    pub high_r_hits: u8,
+    pub last_r_mohm: i64,
+    pub last_r_obs_ms: u64,
+    /// Bounded timer for envelope-band `PpsHold` (releases after `PPS_HOLD_MAX_MS` to prevent shunt deadlock).
+    pub pps_hold_elapsed_ms: u64,
+    /// Time-bounded settle hold after Zone-1 open-CC PPS raises (honors kernel `now_curr == target_curr` gate).
+    pub pps_ramp_hold_ms: u64,
 }
 
 impl PidState {
@@ -198,9 +247,16 @@ impl PidState {
         self.ir_drop_hold = false;
         self.soft_cap_ma = None;
         self.soft_cap_stable_hits = 0;
+        self.high_r_mode = false;
+        self.high_r_hits = 0;
+        self.last_r_mohm = 0;
+        self.last_r_obs_ms = 0;
+        self.pps_hold_elapsed_ms = 0;
+        self.pps_ramp_hold_ms = 0;
     }
 
     /// Re-sync IR-drop tracking, clear integral & soft ratchet, and anchor error after TIMER_RESET.
+    /// Preserves `high_r_mode` since the physical battery pack has not changed.
     pub fn reset_after_timer_reset(&mut self, eff: &EffThresholds, vbat_mv: i64, now_t: u64) {
         self.integral = 0;
         self.last_error = eff.setpoint - vbat_mv;
@@ -209,6 +265,54 @@ impl PidState {
         self.ir_drop_hold = false;
         self.soft_cap_ma = None;
         self.soft_cap_stable_hits = 0;
+        self.last_r_obs_ms = 0;
+        self.pps_hold_elapsed_ms = 0;
+        self.pps_ramp_hold_ms = 0;
+    }
+
+    /// Observe per-tick IR-drop collapse and online single-cell internal resistance (`dv / di_cell`).
+    /// Idempotent per `gauge.change_ms` so callers may invoke it prior to `compute_pps_envelope_with_ctx`.
+    pub fn observe_dynamics(
+        &mut self,
+        eff: &EffThresholds,
+        gauge: &GaugeTracker,
+        cell_series: u8,
+        vbat_mv: i64,
+        v_high_ok: bool,
+    ) {
+        // Track whether this session has reached the high-voltage knee (eff.warn).
+        // Uses single-sample `gauge.effective_di_ibus()` so 1S 5V<->11V transitions cannot distort `di_ibus`.
+        let di_ibus = gauge.effective_di_ibus(cell_series, v_high_ok);
+        if vbat_mv >= eff.warn {
+            self.seen_warn_vbat = true;
+            self.ir_drop_hold = false;
+        } else if self.seen_warn_vbat
+            && (!v_high_ok || (gauge.fresh && gauge.dv_mv <= -60 && di_ibus <= -400))
+        {
+            self.ir_drop_hold = true;
+        }
+
+        // Online single-cell DCIR estimation on fresh short-interval transitions (valid for both 1S and 2S
+        // because `gauge.di_ma` is always single-cell / pack-cell-side current in mA).
+        if gauge.fresh
+            && v_high_ok
+            && gauge.change_ms != self.last_r_obs_ms
+            && gauge.dt_ms <= HIGH_R_MAX_DT_MS
+            && gauge.di_ma.abs() >= HIGH_R_MIN_DI_MA
+            && ((gauge.dv_mv > 0 && gauge.di_ma > 0) || (gauge.dv_mv < 0 && gauge.di_ma < 0))
+        {
+            self.last_r_obs_ms = gauge.change_ms;
+            let r_mohm = (gauge.dv_mv.abs() * 1000) / gauge.di_ma.abs();
+            self.last_r_mohm = r_mohm;
+            if r_mohm >= HIGH_R_MOHM_THRESH {
+                self.high_r_hits = self.high_r_hits.saturating_add(1);
+                if self.high_r_hits >= HIGH_R_CONSEC_HITS {
+                    self.high_r_mode = true;
+                }
+            } else if r_mohm < HIGH_R_CLEAR_MOHM {
+                self.high_r_hits = 0;
+            }
+        }
     }
 
     /// Latch a temporary soft ratchet ceiling on low/mid-SOC `EMERG` or `HARD_RED` cutbacks.
@@ -268,11 +372,11 @@ impl PidState {
         }
     }
 
-    /// Stage A stateful candidate generator (`PpsHold > PidStep`).
-    /// Updates PID integral, IR-drop collapse latch, CV deadband, and soft ratchet, returning
-    /// a `StageACandidate` to be arbitrated against Stage B upper-bound votes.
+    /// Stage A stateful candidate generator (`PpsHold > PidStep`) with Scheme C+ context.
+    /// Updates PID integral, IR-drop collapse latch, online high-R latch, slope brake, CV deadband,
+    /// bounded PPS holds, and soft ratchet, returning a `StageACandidate` for Stage B arbitration.
     #[allow(clippy::too_many_arguments)]
-    pub fn generate_stage_a_candidate(
+    pub fn generate_stage_a_candidate_with_ctx(
         &mut self,
         cfg: &Config,
         eff: &EffThresholds,
@@ -290,21 +394,12 @@ impl PidState {
         pps_env: i64,
         target_current: i64,
         last_written_ma: i64,
+        ctx: PidStepContext,
     ) -> StageACandidate {
         let dt_ms = dt_ms.max(1);
         let error = eff.setpoint - vbat_mv;
 
-        // Track whether this session has reached the high-voltage knee (eff.warn).
-        // Uses single-sample `gauge.effective_di_ibus()` so 1S 5V<->11V transitions cannot distort `di_ibus`.
-        let di_ibus = gauge.effective_di_ibus(cell_series, v_high_ok);
-        if vbat_mv >= eff.warn {
-            self.seen_warn_vbat = true;
-            self.ir_drop_hold = false;
-        } else if self.seen_warn_vbat
-            && (!v_high_ok || (gauge.fresh && gauge.dv_mv <= -60 && di_ibus <= -400))
-        {
-            self.ir_drop_hold = true;
-        }
+        self.observe_dynamics(eff, gauge, cell_series, vbat_mv, v_high_ok);
 
         // Update tiered soft ratchet recovery when below eff.warn with fresh frames.
         self.update_soft_cap(
@@ -348,11 +443,21 @@ impl PidState {
         let deriv = (error - self.last_error) * 10_000 / deriv_dt;
         self.last_error = error;
 
+        // Lookahead slope brake: if a fresh >=30mV spike projects into `eff.warn` on the next frame,
+        // pause aggressive coarse stepping and re-enable full negative KD braking.
+        let slope_brake = gauge.fresh
+            && gauge.dv_mv >= SLOPE_BRAKE_DV_MV
+            && vbat_mv + gauge.dv_mv >= eff.warn;
+
         // Below WARN_ZONE (including one-step upward extrapolation), ignore negative KD
         // braking caused by normal battery IR voltage rise during initial ramp.
-        // Keep full KD braking active during IR-drop collapse recovery.
-        let suppress_neg_deriv =
-            !self.ir_drop_hold && vbat_mv < eff.warn && vbat_mv + gauge.dv_mv.max(0) < eff.warn;
+        // Keep full KD braking active during IR-drop recovery, cool battery, high-R cell, or slope brake.
+        let suppress_neg_deriv = !self.ir_drop_hold
+            && !ctx.cool_mode
+            && !self.high_r_mode
+            && !slope_brake
+            && vbat_mv < eff.warn
+            && vbat_mv + gauge.dv_mv.max(0) < eff.warn;
         let eff_deriv = if suppress_neg_deriv && deriv < 0 {
             0
         } else {
@@ -432,13 +537,15 @@ impl PidState {
         } else {
             i64::MAX
         };
-        let pps_hold = adjust > 0
+        let raw_pps_hold = adjust > 0
             && pps_env > 0
             && target_current <= pps_env + pps_hyst
             && (((pps_low_v_fast || pps_mid_v_hold) && target_current >= pps_hold_floor)
                 || (pps_hyst > 0 && target_current >= pps_env));
 
         if cv_only && target_current < 300 && vbat_mv < eff.setpoint && adjust == 0 {
+            self.pps_hold_elapsed_ms = 0;
+            self.pps_ramp_hold_ms = 0;
             return StageACandidate {
                 kind: CandidateKind::PidStep,
                 target: BusMa(300),
@@ -448,16 +555,54 @@ impl PidState {
             };
         }
 
-        if pps_hold {
-            // Keep PPS_CURR steady while the kernel steps VBUS +40mV/500ms
-            // (now_curr == target_curr gate); Stage B still enforces Cap/Thermal/KernelSafety.
-            return StageACandidate {
-                kind: CandidateKind::PpsHold,
-                target: BusMa(target_current.max(0)),
-                adjust,
-                wants_write: true,
-                force_write: last_written_ma < 0,
-            };
+        // Bounded envelope-band PpsHold (Zone 2 / cool_mode / high_r_mode):
+        // releases after `PPS_HOLD_MAX_MS` so heavy load shunt can never stall PPS_CURR indefinitely.
+        if raw_pps_hold {
+            self.pps_ramp_hold_ms = 0;
+            if self.pps_hold_elapsed_ms < PPS_HOLD_MAX_MS {
+                self.pps_hold_elapsed_ms = self.pps_hold_elapsed_ms.saturating_add(dt_ms as u64);
+                return StageACandidate {
+                    kind: CandidateKind::PpsHold,
+                    target: BusMa(target_current.max(0)),
+                    adjust,
+                    wants_write: true,
+                    force_write: last_written_ma < 0,
+                };
+            }
+            self.pps_hold_elapsed_ms = 0;
+        } else {
+            self.pps_hold_elapsed_ms = 0;
+        }
+
+        // Zone-1 open-CC time-bounded ramp settle hold (`pps_env == 0`):
+        // after each PPS raise write, keep PPS_CURR quiet for `PPS_RAMP_SETTLE_MS` (2s) so the
+        // kernel's `now_curr == target_curr` +40mV/500ms VBUS stepper completes cleanly regardless
+        // of how much current is shunted by the screen/system load.
+        let pps_zone1_settle_eligible = chgtype == 8
+            && pps_env == 0
+            && !discharging
+            && !cv_only
+            && !gauge.slow_mode
+            && !self.ir_drop_hold
+            && vbat_mv < eff.warn
+            && adjust > 0
+            && last_written_ma >= 0
+            && target_current == last_written_ma;
+        if pps_zone1_settle_eligible && self.pps_ramp_hold_ms > 0 {
+            let next_hold = self.pps_ramp_hold_ms.saturating_add(dt_ms as u64);
+            if next_hold < PPS_RAMP_SETTLE_MS {
+                self.pps_ramp_hold_ms = next_hold;
+                return StageACandidate {
+                    kind: CandidateKind::PpsHold,
+                    target: BusMa(target_current.max(0)),
+                    adjust,
+                    wants_write: true,
+                    force_write: false,
+                };
+            }
+            self.pps_ramp_hold_ms = 0;
+        } else if adjust <= 0 || chgtype != 8 || vbat_mv >= eff.warn || pps_env > 0 {
+            self.pps_ramp_hold_ms = 0;
         }
 
         if adjust != 0 {
@@ -466,6 +611,7 @@ impl PidState {
             if adjust > 0
                 && coarse_step > 0
                 && !self.ir_drop_hold
+                && !slope_brake
                 && self.soft_cap_ma.is_none()
                 && gauge.seen_fresh
                 && !gauge.stale
@@ -491,6 +637,9 @@ impl PidState {
                     coarse_step = (coarse_step / 2).max(100);
                     coarse_ok = true;
                 }
+                if coarse_ok && (ctx.cool_mode || self.high_r_mode) {
+                    coarse_step = coarse_step.min(HIGH_R_COARSE_CAP_MA);
+                }
             }
 
             let mut next_curr = if coarse_ok {
@@ -513,6 +662,19 @@ impl PidState {
                 next_curr = 500;
             } else if cv_only && next_curr < 300 && vbat_mv < eff.setpoint {
                 next_curr = 300;
+            }
+            if chgtype == 8
+                && pps_env == 0
+                && adjust > 0
+                && next_curr > target_current
+                && (cap_current <= 0 || target_current < cap_current)
+                && !discharging
+                && !cv_only
+                && !gauge.slow_mode
+                && !self.ir_drop_hold
+                && vbat_mv < eff.warn
+            {
+                self.pps_ramp_hold_ms = 1;
             }
             return StageACandidate {
                 kind: CandidateKind::PidStep,
@@ -560,9 +722,9 @@ impl PidState {
         }
     }
 
-    /// Execute Stage A candidate generation + Stage B Min-Vote arbitration in one cohesive step.
+    /// Execute Stage A candidate generation + Stage B Min-Vote arbitration with Scheme C+ context.
     #[allow(clippy::too_many_arguments)]
-    pub fn step(
+    pub fn step_with_ctx(
         &mut self,
         cfg: &Config,
         eff: &EffThresholds,
@@ -581,8 +743,9 @@ impl PidState {
         pps_env: i64,
         target_current: i64,
         last_written_ma: i64,
+        ctx: PidStepContext,
     ) -> PidOutput {
-        let cand = self.generate_stage_a_candidate(
+        let cand = self.generate_stage_a_candidate_with_ctx(
             cfg,
             eff,
             gauge,
@@ -599,6 +762,7 @@ impl PidState {
             pps_env,
             target_current,
             last_written_ma,
+            ctx,
         );
         let votes = StageBVotes {
             cap: Some(BusMa(cap_current)),
@@ -620,10 +784,61 @@ impl PidState {
             win_voter: dec.win_voter,
         }
     }
+
+    /// Compatibility wrapper using default `PidStepContext` (room-temp, screen-off).
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn step(
+        &mut self,
+        cfg: &Config,
+        eff: &EffThresholds,
+        gauge: &GaugeTracker,
+        chgtype: i64,
+        cell_series: u8,
+        vbat_mv: i64,
+        ibat_ibus_ma: i64,
+        soc: i64,
+        discharging: bool,
+        v_high_ok: bool,
+        cv_only: bool,
+        cap_current: i64,
+        ceiling: i64,
+        dt_ms: i64,
+        pps_env: i64,
+        target_current: i64,
+        last_written_ma: i64,
+    ) -> PidOutput {
+        self.step_with_ctx(
+            cfg,
+            eff,
+            gauge,
+            chgtype,
+            cell_series,
+            vbat_mv,
+            ibat_ibus_ma,
+            soc,
+            discharging,
+            v_high_ok,
+            cv_only,
+            cap_current,
+            ceiling,
+            dt_ms,
+            pps_env,
+            target_current,
+            last_written_ma,
+            PidStepContext::default(),
+        )
+    }
 }
 
+/// Scheme C+ PPS current envelope with voltage-margin layering:
+/// - Zone 3 (`vbat >= eff.warn`): strict overvoltage protection (`ibat + 250 / + 100 / - 250`).
+/// - Conservative sub-warn fallback (`slow_mode` / `cool_mode` / `ir_drop_hold`): gentle tracking envelope.
+/// - Zone 1 (`vbat < eff.warn - margin`): open CC ramp (`0`) immune to screen-on shunt deadlock.
+/// - Zone 2 (`pre_warn <= vbat < eff.warn`): non-pullback freeze under screen-on/mid-buffer load,
+///   smoothly converging before `eff.warn` when screen-off or when voltage rises fast / cell is high-R.
 #[allow(clippy::too_many_arguments)]
-pub fn compute_pps_envelope(
+pub fn compute_pps_envelope_with_ctx(
     eff: &EffThresholds,
     gauge: &GaugeTracker,
     chgtype: i64,
@@ -632,6 +847,7 @@ pub fn compute_pps_envelope(
     soc: i64,
     discharging: bool,
     v_high_ok: bool,
+    ctx: PpsEnvContext,
 ) -> i64 {
     if chgtype != 8 || discharging || !v_high_ok {
         return 0;
@@ -662,20 +878,66 @@ pub fn compute_pps_envelope(
         }
         return 0;
     }
-    let mut env = if gauge.slow_mode {
-        ibat_ibus_ma + 300
-    } else if vbat_mv < eff.setpoint - 220 && soc < 75 {
-        ibat_ibus_ma + 1000
-    } else {
-        ibat_ibus_ma + 500
-    };
+
     let min_floor = if vbat_mv >= eff.setpoint - 250 || soc >= 75 {
         1200
     } else {
         1500
     };
-    if env < min_floor {
-        env = min_floor;
+
+    if gauge.slow_mode {
+        return (ibat_ibus_ma + 300).max(min_floor);
     }
-    env
+    if ctx.cool_mode || ctx.ir_drop_hold {
+        return (ibat_ibus_ma + 500).max(min_floor);
+    }
+
+    let pre_warn_margin = if ctx.high_r_mode {
+        PPS_PRE_WARN_HIGH_R_MARGIN_MV
+    } else {
+        PPS_PRE_WARN_MARGIN_MV
+    };
+    let pre_warn = eff.warn - pre_warn_margin;
+    if vbat_mv < pre_warn {
+        return 0;
+    }
+
+    let base_env = (ibat_ibus_ma + 500).max(min_floor);
+    let rising_fast = gauge.fresh
+        && (gauge.dv_mv >= 25 || (gauge.dv_mv >= 15 && vbat_mv + gauge.dv_mv >= eff.warn));
+    if ctx.high_r_mode || rising_fast {
+        return base_env;
+    }
+
+    let tight_zone = !ctx.led_on && vbat_mv >= eff.warn - PPS_PRE_WARN_TIGHT_MARGIN_MV;
+    if !tight_zone && ctx.target_current > base_env {
+        return ctx.target_current;
+    }
+    base_env
+}
+
+/// Compatibility wrapper using default `PpsEnvContext`.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub fn compute_pps_envelope(
+    eff: &EffThresholds,
+    gauge: &GaugeTracker,
+    chgtype: i64,
+    vbat_mv: i64,
+    ibat_ibus_ma: i64,
+    soc: i64,
+    discharging: bool,
+    v_high_ok: bool,
+) -> i64 {
+    compute_pps_envelope_with_ctx(
+        eff,
+        gauge,
+        chgtype,
+        vbat_mv,
+        ibat_ibus_ma,
+        soc,
+        discharging,
+        v_high_ok,
+        PpsEnvContext::default(),
+    )
 }

@@ -32,7 +32,13 @@ use crate::units::{BusMa, CellMa, CellMv, Temp01C};
 pub use arbiter::{StageBVotes, TwoStageArbiter, VoteSource};
 #[cfg(test)]
 pub use arbiter::{CandidateKind, StageACandidate};
-pub use pid::{compute_pps_envelope, GaugeTracker, PidState};
+pub use pid::{
+    compute_pps_envelope_with_ctx, GaugeTracker, PidState, PidStepContext, PpsEnvContext,
+    COOL_TEMP_MAX_01C, LOW_TEMP_HOLD_01C, LOW_TEMP_RESUME_01C, PPS_PRE_WARN_HIGH_R_MARGIN_MV,
+    PPS_PRE_WARN_MARGIN_MV,
+};
+#[cfg(test)]
+pub use pid::{compute_pps_envelope, HIGH_R_COARSE_CAP_MA, PPS_HOLD_MAX_MS, PPS_RAMP_SETTLE_MS};
 pub use thermal::ThermalState;
 #[cfg(test)]
 pub use thermal::thermal_anti_windup_margin;
@@ -260,6 +266,8 @@ pub(crate) struct Controller {
     proto_safety_logged: bool,
     high_temp_hold: bool,
     high_temp_logged: bool,
+    low_temp_hold: bool,
+    low_temp_logged: bool,
     plc_hold: bool,
     plc_clear_hits: i64,
     plc_timeout_hits: i64,
@@ -376,6 +384,8 @@ impl Controller {
             proto_safety_logged,
             high_temp_hold: false,
             high_temp_logged: false,
+            low_temp_hold: false,
+            low_temp_logged: false,
             plc_hold: false,
             plc_clear_hits: 0,
             plc_timeout_hits: 0,
@@ -505,6 +515,8 @@ impl Controller {
             "failsafe"
         } else if self.high_temp_hold {
             "high_temp"
+        } else if self.low_temp_hold {
+            "low_temp"
         } else if self.plc_hold {
             "bypass"
         } else if self.done_full {
@@ -844,17 +856,21 @@ impl Controller {
         let tb = self.temp_bounds();
         let allow = self.engaged
             && !self.high_temp_hold
+            && !self.low_temp_hold
             && !self.plc_hold
             && !self.failsafe_latched
+            && self.batt.batt_temp >= LOW_TEMP_HOLD_01C
             && self.batt.batt_temp < tb.full_hook_max.0
             && self.caps.supports_proto(self.batt.charge_type);
 
         let warm_allow = self.batt.wired_online == 1
             && !self.high_temp_hold
+            && !self.low_temp_hold
             && !self.plc_hold
             && !self.failsafe_latched
             && !self.done_full
             && self.batt.charge_type != 14
+            && self.batt.batt_temp >= LOW_TEMP_HOLD_01C
             && self.batt.batt_temp < tb.engage_max.0
             && self.batt.batt_temp < tb.full_hook_max.0;
 
@@ -1189,7 +1205,12 @@ impl Controller {
     }
 
     fn rearm_active_forces(&mut self, now_t: u64) {
-        if self.env.dry_run || !self.engaged || self.failsafe_latched || self.high_temp_hold {
+        if self.env.dry_run
+            || !self.engaged
+            || self.failsafe_latched
+            || self.high_temp_hold
+            || self.low_temp_hold
+        {
             return;
         }
         if self.force_check_ms != 0 && now_t.saturating_sub(self.force_check_ms) < 5000 {
@@ -1250,7 +1271,19 @@ impl Controller {
             self.pid.soft_cap_stable_hits = 0;
             if self.engaged {
                 let ibat_ibus = self.ibat_ibus().0;
-                if !self.batt.discharging && ibat_ibus > 0 && self.target_current > ibat_ibus {
+                let pre_warn = self.eff.warn
+                    - if self.pid.high_r_mode {
+                        PPS_PRE_WARN_HIGH_R_MARGIN_MV
+                    } else {
+                        PPS_PRE_WARN_MARGIN_MV
+                    };
+                let allow_ibat_clamp = self.batt.vbat_mv >= self.eff.warn
+                    || (!self.batt.led_on && self.batt.vbat_mv >= pre_warn);
+                if allow_ibat_clamp
+                    && !self.batt.discharging
+                    && ibat_ibus > 0
+                    && self.target_current > ibat_ibus
+                {
                     self.target_current = ibat_ibus;
                 }
                 if self.target_current > self.cap_current {
@@ -1280,6 +1313,8 @@ impl Controller {
             .policy
             .cell_series
             .cell_to_bus(CellMa(self.batt.ibat_ma), v_high);
+        let bypass_anti_windup =
+            self.batt.led_on && self.last_win_voter == Some(VoteSource::Thermal);
         let ceil = self.thermal.step_typed(
             Temp01C(self.batt.batt_temp),
             BusMa(self.cap_current),
@@ -1290,6 +1325,7 @@ impl Controller {
             self.batt.discharging,
             v_high,
             ibat_ibus,
+            bypass_anti_windup,
         );
         self.write_thermal_file();
         ceil.0
@@ -2200,6 +2236,68 @@ impl Controller {
                 }
             }
 
+            // Low-temp fallback to stock (<15.0C hold, >=17.0C resume; guards cold-cell high-IR OVP & lithium plating)
+            if self.batt.batt_temp < LOW_TEMP_HOLD_01C {
+                if self.engaged {
+                    log_line(&format!(
+                        "LOW_TEMP_RELEASE temp={} < {} (proto={}) -> stock",
+                        self.batt.batt_temp, LOW_TEMP_HOLD_01C, self.active_proto
+                    ));
+                    self.csv_row("LOW_TEMP_RELEASE");
+                    self.low_temp_logged = false;
+                }
+                if !self.low_temp_logged {
+                    if !self.engaged {
+                        log_line(&format!(
+                            "LOW_TEMP_HOLD temp={} < {} -> wait >= {}",
+                            self.batt.batt_temp, LOW_TEMP_HOLD_01C, LOW_TEMP_RESUME_01C
+                        ));
+                        self.csv_row("LOW_TEMP_HOLD");
+                    }
+                    self.release_and_sync_proto("full");
+                    self.low_temp_logged = true;
+                } else {
+                    clear_kernel_hooks(&self.env);
+                    shell_temp_inject_clear(&self.env);
+                    self.full_hook_on = false;
+                    self.ladder_hook_on = false;
+                    self.warm_hook_on = false;
+                    self.pdo_hook_on = false;
+                    self.shell_inject_on = false;
+                    self.shell_inject_val_last = 0;
+                }
+                self.low_temp_hold = true;
+                self.write_state_file();
+                sleep_interruptible(5000);
+                continue;
+            } else if self.low_temp_hold {
+                if self.batt.batt_temp >= LOW_TEMP_RESUME_01C {
+                    self.low_temp_hold = false;
+                    self.low_temp_logged = false;
+                    log_line(&format!(
+                        "LOW_TEMP_RESUME temp={} >= {} -> re-allow engage",
+                        self.batt.batt_temp, LOW_TEMP_RESUME_01C
+                    ));
+                    self.csv_row("LOW_TEMP_RESUME");
+                } else {
+                    if self.engaged {
+                        self.release_and_sync_proto("full");
+                    } else {
+                        clear_kernel_hooks(&self.env);
+                        shell_temp_inject_clear(&self.env);
+                        self.full_hook_on = false;
+                        self.ladder_hook_on = false;
+                        self.warm_hook_on = false;
+                        self.pdo_hook_on = false;
+                        self.shell_inject_on = false;
+                        self.shell_inject_val_last = 0;
+                    }
+                    self.write_state_file();
+                    sleep_interruptible(5000);
+                    continue;
+                }
+            }
+
             // ColorOS PLC bypass charging yield
             let (plc_on, plc_st) = plc_bypass_status(&self.env);
             if plc_on {
@@ -2725,7 +2823,18 @@ impl Controller {
             }
 
             let v_high = self.v_high_ok();
-            let pps_env = compute_pps_envelope(
+            let cool_mode = self.batt.batt_temp < COOL_TEMP_MAX_01C;
+            let was_ir_hold = self.pid.ir_drop_hold;
+            let was_high_r = self.pid.high_r_mode;
+            self.pid.observe_dynamics(
+                &self.eff,
+                &self.gauge,
+                self.policy.cell_series.as_u8(),
+                self.batt.vbat_mv,
+                v_high,
+            );
+
+            let pps_env = compute_pps_envelope_with_ctx(
                 &self.eff,
                 &self.gauge,
                 self.batt.charge_type,
@@ -2734,10 +2843,16 @@ impl Controller {
                 self.batt.ui_soc,
                 self.batt.discharging,
                 v_high,
+                PpsEnvContext {
+                    led_on: self.batt.led_on,
+                    cool_mode,
+                    high_r_mode: self.pid.high_r_mode,
+                    ir_drop_hold: self.pid.ir_drop_hold,
+                    target_current: self.target_current,
+                },
             );
 
-            let was_ir_hold = self.pid.ir_drop_hold;
-            let out = self.pid.step(
+            let out = self.pid.step_with_ctx(
                 &self.cfg,
                 &self.eff,
                 &self.gauge,
@@ -2755,6 +2870,10 @@ impl Controller {
                 pps_env,
                 self.target_current,
                 self.last_written_ma,
+                PidStepContext {
+                    led_on: self.batt.led_on,
+                    cool_mode,
+                },
             );
             if !was_ir_hold && self.pid.ir_drop_hold {
                 log_line(&format!(
@@ -2766,6 +2885,17 @@ impl Controller {
                     self.batt.wired_vbus_mv,
                     self.eff.warn
                 ));
+            }
+            if !was_high_r && self.pid.high_r_mode {
+                log_line(&format!(
+                    "HIGH_R_MODE r_mohm={} vbat={} dv={} di_cell={} temp={} -> conservative ramp & early PPS buffer",
+                    self.pid.last_r_mohm,
+                    self.batt.vbat_mv,
+                    self.gauge.dv_mv,
+                    self.gauge.di_ma,
+                    self.batt.batt_temp
+                ));
+                self.csv_row("HIGH_R_MODE");
             }
             self.target_current = out.target_current;
             if out.should_write && !self.write_current(self.target_current, false) {
@@ -2824,6 +2954,12 @@ impl Controller {
             &mut self.engaged,
             &mut self.cap_valid,
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_set_cv_only(&mut self) -> (bool, i64) {
+        self.set_cv_only();
+        (self.cv_only, self.target_current)
     }
 
     #[cfg(test)]

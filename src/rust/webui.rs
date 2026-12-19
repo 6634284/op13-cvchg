@@ -437,6 +437,7 @@ pub fn cmd_status(env: &SysEnv) -> String {
             match st_phase.as_str() {
                 "failsafe" => "failsafe".into(),
                 "high_temp" => "high_temp".into(),
+                "low_temp" => "low_temp".into(),
                 "bypass" => "bypass".into(),
                 "done_full" => "terminated".into(),
                 "drop_latched" => "drop_latched".into(),
