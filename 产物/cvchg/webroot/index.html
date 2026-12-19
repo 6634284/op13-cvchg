@@ -101,7 +101,7 @@
           <section class="coui-card kpi-card">
             <div class="kpi-label">单芯电压 / 电流</div>
             <div class="kpi-val"><span id="vbatVal">—</span><small> mV</small></div>
-            <div class="kpi-foot">电池电流 <span id="ibatVal">—</span> mA</div>
+            <div class="kpi-foot"><span id="ibatLabel">电池电流</span> <span id="ibatVal">—</span> mA</div>
           </section>
           <section class="coui-card kpi-card">
             <div class="kpi-label">电池 / 壳温 · 适配器</div>
@@ -125,11 +125,11 @@
             <span class="kv-v" id="hookVal">—</span>
           </div>
           <div class="kv-row">
-            <span class="kv-k">目标电流 / Reset</span>
+            <span class="kv-k" id="targetLabel">目标电流 / Reset</span>
             <span class="kv-v"><span id="targetVal">—</span><small class="kv-unit" id="targetUnit">mA</small></span>
           </div>
           <div class="kv-row">
-            <span class="kv-k">动态电流上限</span>
+            <span class="kv-k" id="capLabel">动态电流上限</span>
             <span class="kv-v"><span id="capVal">—</span><small class="kv-unit">mA</small></span>
           </div>
           <div class="kv-row">
@@ -137,7 +137,7 @@
             <span class="kv-v"><span id="thermalTargetVal">—</span> / <span id="thermalPred">—</span><small class="kv-unit">°C</small></span>
           </div>
           <div class="kv-row">
-            <span class="kv-k">温控电流上限</span>
+            <span class="kv-k" id="thermalCeilLabel">温控电流上限</span>
             <span class="kv-v"><span id="thermalCeil">—</span><small class="kv-unit">mA</small></span>
           </div>
           <div class="kv-row">
@@ -269,7 +269,7 @@
                 <span class="switch-title">UFCS 协议</span>
                 <span class="mini-tag gray" id="ufcsNodePill">—</span>
               </div>
-              <div class="switch-desc">控制 UFCS 协议开关</div>
+              <div class="switch-desc" id="ufcsDesc">控制 UFCS 协议开关</div>
             </div>
             <button class="coui-switch-btn on" id="ufcsSwitch" type="button" role="switch" aria-checked="true"><span class="coui-switch-thumb"></span></button>
           </div>
@@ -280,7 +280,7 @@
                 <span class="switch-title">SVOOC 协议</span>
                 <span class="mini-tag gray" id="voocNodePill">—</span>
               </div>
-              <div class="switch-desc">控制 SVOOC 协议开关</div>
+              <div class="switch-desc" id="voocDesc">控制 SVOOC 协议开关</div>
             </div>
             <button class="coui-switch-btn on" id="voocSwitch" type="button" role="switch" aria-checked="true"><span class="coui-switch-thumb"></span></button>
           </div>
@@ -291,7 +291,7 @@
                 <span class="switch-title">PPS 协议</span>
                 <span class="mini-tag gray" id="ppsNodePill">—</span>
               </div>
-              <div class="switch-desc">控制 PPS 协议开关</div>
+              <div class="switch-desc" id="ppsDesc">控制 PPS 协议开关</div>
             </div>
             <button class="coui-switch-btn on" id="ppsSwitch" type="button" role="switch" aria-checked="true"><span class="coui-switch-thumb"></span></button>
           </div>
@@ -310,12 +310,12 @@
           </label>
           <div class="list-sep"></div>
           <label class="field-row" for="inEngageMaxTemp">
-            <span class="field-text"><span class="field-title">高温退回 MAX_TEMP</span><span class="field-sub">35 – 50 °C · 达到即交还原厂</span></span>
+            <span class="field-text"><span class="field-title">高温退回 MAX_TEMP</span><span class="field-sub" id="engageMaxTempSub">35 – 50.0 °C · 达到即交还原厂</span></span>
             <span class="field-input"><input id="inEngageMaxTemp" type="number" inputmode="decimal" step="0.5" min="35" max="50"><em>°C</em></span>
           </label>
           <div class="list-sep"></div>
           <label class="field-row" for="inEngageResumeTemp">
-            <span class="field-text"><span class="field-title">降温恢复 RESUME_TEMP</span><span class="field-sub">30 – 49.9 °C · 须低于退回阈值</span></span>
+            <span class="field-text"><span class="field-title">降温恢复 RESUME_TEMP</span><span class="field-sub" id="engageResumeTempSub">30 – 49.9 °C · 须低于退回阈值</span></span>
             <span class="field-input"><input id="inEngageResumeTemp" type="number" inputmode="decimal" step="0.1" min="30" max="49.9"><em>°C</em></span>
           </label>
         </section>
@@ -328,7 +328,7 @@
           </label>
           <div class="list-sep"></div>
           <label class="field-row" for="inPpsCapMax">
-            <span class="field-text"><span class="field-title">PPS 封顶 PPS_CAP_MAX</span><span class="field-sub">500 – 5000 mA</span></span>
+            <span class="field-text"><span class="field-title">PPS 封顶 PPS_CAP_MAX</span><span class="field-sub" id="ppsCapMaxSub">500 – 5000 mA</span></span>
             <span class="field-input"><input id="inPpsCapMax" type="number" inputmode="numeric" step="100" min="500" max="5000"><em>mA</em></span>
           </label>
           <div class="list-sep"></div>
@@ -346,6 +346,21 @@
             <span class="field-text"><span class="field-title">掉 5V 重接管次数</span><span class="field-sub">0 – 10 次</span></span>
             <span class="field-input"><input id="inMaxReengage" type="number" inputmode="numeric" step="1" min="0" max="10"><em>次</em></span>
           </label>
+          <div class="list-sep"></div>
+          <div class="switch-row" style="flex-direction:column;align-items:stretch;gap:10px;">
+            <div class="switch-text">
+              <div class="switch-title-line">
+                <span class="switch-title">电池串联拓扑 CELL_SERIES</span>
+                <span class="mini-tag gray" id="cellSeriesPill">—</span>
+              </div>
+              <div class="switch-desc">默认按机型 Profile / 设备树自动探测；仅当未收录机型误判 1S/2S 时手动指定</div>
+            </div>
+            <div class="log-filters" id="cellSeriesGroup" role="radiogroup" aria-label="电池串联拓扑" style="margin-bottom:0;">
+              <button class="chip-btn active" type="button" data-cell-series="0" role="radio" aria-checked="true">自动探测</button>
+              <button class="chip-btn" type="button" data-cell-series="1" role="radio" aria-checked="false">1S 单电芯</button>
+              <button class="chip-btn" type="button" data-cell-series="2" role="radio" aria-checked="false">2S 双电芯</button>
+            </div>
+          </div>
         </section>
 
         <div class="section-label">增强策略</div>
@@ -434,7 +449,7 @@
               </div>
               <div class="switch-desc">抬高 PPS/UFCS 末档电压防止提前掉 5V</div>
             </div>
-            <button class="coui-switch-btn" id="ladderSwitch" type="button" role="switch" aria-checked="false"><span class="coui-switch-thumb"></span></button>
+            <button class="coui-switch-btn on" id="ladderSwitch" type="button" role="switch" aria-checked="true"><span class="coui-switch-thumb"></span></button>
           </div>
           <div class="list-sep"></div>
           <div class="switch-row">
@@ -445,7 +460,7 @@
               </div>
               <div class="switch-desc">仅拦截 UFCS/PPS 满充判定</div>
             </div>
-            <button class="coui-switch-btn" id="fullHookSwitch" type="button" role="switch" aria-checked="false"><span class="coui-switch-thumb"></span></button>
+            <button class="coui-switch-btn on" id="fullHookSwitch" type="button" role="switch" aria-checked="true"><span class="coui-switch-thumb"></span></button>
           </div>
           <div class="list-sep"></div>
           <div class="switch-row">
@@ -454,7 +469,7 @@
                 <span class="switch-title">WARM 温区改写</span>
                 <span class="mini-tag gray" id="warmNodePill">—</span>
               </div>
-              <div class="switch-desc">模块接管期间自动抬升至 50°C，保留原厂 51°C 高温保护</div>
+              <div class="switch-desc" id="warmDesc">模块接管期间自动抬升至 50.0°C，保留原厂 51.0°C 高温保护</div>
             </div>
           </div>
           <div class="list-sep"></div>
@@ -485,11 +500,11 @@
             <div class="list-sep"></div>
             <label class="field-row" for="inKd"><span class="field-text"><span class="field-title">微分增益 KD</span><span class="field-sub">0 – 100</span></span><span class="field-input"><input id="inKd" type="number" inputmode="numeric" step="1" min="0" max="100"></span></label>
             <div class="list-sep"></div>
-            <label class="field-row" for="inTermCurr"><span class="field-text"><span class="field-title">截止电流 TERM_CURR</span><span class="field-sub">100 – 3000 mA</span></span><span class="field-input"><input id="inTermCurr" type="number" inputmode="numeric" step="50" min="100" max="3000"><em>mA</em></span></label>
+            <label class="field-row" for="inTermCurr"><span class="field-text"><span class="field-title">截止电流 TERM_CURR</span><span class="field-sub">100 – 3000 mA · 11V 总线口径（1S 约等效 2× 电芯电流）</span></span><span class="field-input"><input id="inTermCurr" type="number" inputmode="numeric" step="50" min="100" max="3000"><em>mA</em></span></label>
             <div class="list-sep"></div>
             <label class="field-row" for="inTermSoc"><span class="field-text"><span class="field-title">截止电量 TERM_SOC</span><span class="field-sub">90 – 100%</span></span><span class="field-input"><input id="inTermSoc" type="number" inputmode="numeric" step="1" min="90" max="100"><em>%</em></span></label>
             <div class="list-sep"></div>
-            <label class="field-row" for="inFullHookTemp"><span class="field-text"><span class="field-title">满充拦截温度 FULL_HOOK_TEMP</span><span class="field-sub">30 – 50 °C</span></span><span class="field-input"><input id="inFullHookTemp" type="number" inputmode="decimal" step="0.5" min="30" max="50"><em>°C</em></span></label>
+            <label class="field-row" for="inFullHookTemp"><span class="field-text"><span class="field-title">满充拦截温度 FULL_HOOK_TEMP</span><span class="field-sub" id="fullHookTempSub">30 – 50.0 °C</span></span><span class="field-input"><input id="inFullHookTemp" type="number" inputmode="decimal" step="0.5" min="30" max="50"><em>°C</em></span></label>
             <div class="list-sep"></div>
             <label class="field-row" for="inLadderMargin"><span class="field-text"><span class="field-title">阶梯余量 LADDER_MARGIN</span><span class="field-sub">0 – 40 mV</span></span><span class="field-input"><input id="inLadderMargin" type="number" inputmode="numeric" step="5" min="0" max="40"><em>mV</em></span></label>
             <div class="list-sep"></div>
@@ -513,7 +528,7 @@
                 <span class="switch-title">解锁高压保护参数</span>
                 <span class="mini-tag red">高危</span>
               </div>
-              <div class="switch-desc">默认按机型基线锁定，解锁后可修改</div>
+              <div class="switch-desc" id="hvBaselineDesc">默认按机型基线锁定，解锁后可修改</div>
             </div>
             <button class="coui-switch-btn danger-on" id="unlockHvSwitch" type="button" role="switch" aria-checked="false" aria-label="解锁高压参数"><span class="coui-switch-thumb"></span></button>
           </div>

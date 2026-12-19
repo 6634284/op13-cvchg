@@ -28,34 +28,6 @@ pub enum CellSeries {
     S2 = 2,
 }
 
-impl CellMv {
-    #[allow(dead_code)]
-    pub const fn raw(self) -> i64 {
-        self.0
-    }
-}
-
-impl CellMa {
-    #[allow(dead_code)]
-    pub const fn raw(self) -> i64 {
-        self.0
-    }
-}
-
-impl BusMa {
-    #[allow(dead_code)]
-    pub const fn raw(self) -> i64 {
-        self.0
-    }
-}
-
-impl Temp01C {
-    #[allow(dead_code)]
-    pub const fn raw(self) -> i64 {
-        self.0
-    }
-}
-
 impl CellSeries {
     pub const fn from_u8(v: u8) -> Option<Self> {
         match v {

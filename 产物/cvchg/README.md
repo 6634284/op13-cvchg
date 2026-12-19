@@ -10,7 +10,7 @@
 
 1. **协议分工与功率封顶**
    - **UFCS（`charge_type=15`）**：默认目标 `SETPOINT=4560 mV`、`FV_TARGET=4560 mV`；接入高压门限 `6500 mV`（与 `BUS_DROP < 6000 mV` 保持 500 mV 滞回）。电流上限由 `min(adapter_power, cpa_power)`、11V 单调查表、`ADAPTER_IMAX_VOTER` 与 `CAP_MAX`（默认 `13700`）共同收敛：按充电器实际协商功率自适应，最高可达 `13636 mA`。
-   - **PPS（`charge_type=8`）**：默认目标 `PPS_SETPOINT=4550 mV`（相对 `FAILSAFE=4575 mV` 预留 25 mV 裕量），上限 `min(CAP_MAX, PPS_CAP_MAX=5000 mA)`。三方 PPS 阶梯曲线原厂末档为 `4500 mV`，默认开启 `LADDER_HOOK_ENABLE=1` 后由 `cvchg.ko` 将末档 `target_vbat` 抬高到 `eff_setpoint + LADDER_MV_MARGIN`（默认 `+15 mV` → `4565 mV`），避免 4500 mV 提前退出；同时针对三方 PPS `±40 mV` 慢速步进特性启用跟流包络、停升区预刹车与 5s 慢刷自适应降级，彻底消除目标电流虚高过冲。若手动关闭 `LADDER_HOOK_ENABLE=0`，`PPS_SETPOINT` 必须 `<= 4490 mV`（WebUI 关闭开关时会弹窗确认同步降压到 `4480 mV`）。
+   - **PPS（`charge_type=8`）**：按当前机型 `DevicePolicy` 自动标定目标与无阶梯安全钳位（以一加 13 基线为例：`PPS_SETPOINT=4550 mV`、无阶梯钳位 `4480 mV`、上限 `min(CAP_MAX, PPS_CAP_MAX=5000 mA)`；低 FV 4470 mV 或 3A 机型自动按各自标定值收紧）。默认开启 `LADDER_HOOK_ENABLE=1` 后由 `cvchg.ko` 将末档 `target_vbat` 双向热同步至 `eff_setpoint + LADDER_MV_MARGIN`（默认 `+15 mV`，上限 `FAILSAFE-5`）；同时针对三方 PPS `±40 mV` 慢速步进特性启用跟流包络、停升区预刹车与 5s 慢刷自适应降级。若手动关闭 `LADDER_HOOK_ENABLE=0`，`PPS_SETPOINT` 须不高于当前机型 `POLICY_PPS_VALIDATE_MAX_MV`（OP13 基线 `<= 4490 mV`）。
    - **SVOOC（`14`）/ PD（`6`）/ 未知功率**：主控直接旁路交还原厂，不写入 `VOOC_CURR` / `WIRED_FCC` / `WIRED_ICL`。
    - **系统旁路充电（ColorOS PLC）自动让渡与可选强制 Buck 0W**：主控实时监测 `/sys/class/oplus_chg/common/plc`（缺节点时回退检查 `WIRED_CHARGING_DISABLE` 的 `PLC_VOTER`）；一旦检测到系统/游戏助手开启旁路供电（`status=3 enable` 或 `4 wait`），立即释放全部强控 votable（避免 `force_active=1` 覆盖内核 `PLC_VOTER`）、关闭 4 个内核钩子并还原壳温注入，完整交还原厂；内置 180s Watchdog（`status=5 timeout -> 3`）续期防抖，关闭旁路后连续确证退出即平滑恢复接管。针对第三方 UFCS/PPS 在 ≤95% 电量下被原厂拉入 CP 策略（`1000–1500 mA`）继续慢充的问题，提供可选开关 `BYPASS_FORCE_BUCK`（默认关闭，跨 C15–C17 同步 `/proc/oplus-votable/PLC_FORCE_BUCK`），开启后仅在系统旁路模式下强制切 5V Buck 实现 0W 真断充（不影响正常快充，旁路输入上限约 10W）。
    - **三协议开关（`UFCS_ENABLE` / `VOOC_ENABLE` / `PPS_ENABLE`）**：对应控制 `{UFCS,VOOC,PPS}_DISABLE` 节点，切换后需**物理重新拔插充电器**生效；三者禁止同时关闭（前后端均拦截，运行期兜底恢复 `PPS_ENABLE=1`）。
@@ -23,7 +23,7 @@
 3. **过压红线、`TIMER_RESET`、`BUS_DROP` 与满充复充**
    - **过压锁存**：`FAILSAFE=4575 mV` 触发首拍即快速降流（PPS 按首拍/新鲜帧相对实测电流逐级降 `600 mA`，避免与内核 `now_curr` 差值过大阻塞 `-100 mV` 快降门控；UFCS 直降 `DERATE_FLOOR_MA`），跨有效新采样（或超时保底）累计 `FAILSAFE_HOLD_TICKS=3` 拍（极端过压 `>= min(FAILSAFE+25, 4610) mV`，默认 `4600 mV`，零延迟瞬锁）才锁存 `CHG_DISABLE=1`，直到单芯回落 `< FAILSAFE_RECOVER_MV`（默认 `4200 mV`）或拔线解锁（锁存期遇瞬时 `PROTO_LOST` 亦保持锁存不误解）；解锁后完整释放并等待高压重协商再按标准流程重新接管。**优先级高于高温交还**，即使主控异常退出且仍插电，守护服务也会保留该锁存。
    - **`CV_ONLY`**：达到 `SOC_CV_ONLY=85%` 或 `VBAT_CV_ONLY=4560 mV` 后进入只降不升模式，仅在同时满足 `SOC < SOC_CV_ONLY` 且 `vbat < eff_setpoint - 30 mV` 连续 10 拍时解锁。
-   - **`TIMER_RESET`（仅 UFCS，按需降档检测）**：须满足非 CV、`T < 48.0°C`、30s 内未触发温控降流、`target` 与 `ceiling >= 5800 mA`、达到最小冷却间隔（`85% × TIMER_RESET_INTERVAL`），且连续 3 拍检测到适配器真实降档（`target - ibat >= 1200 mA` 且相对本轮峰值跌 `>= 1000 mA`）才触发复位（另保留 180 分钟防原厂超时兜底），避免低流/温控态无意义断充。
+   - **`TIMER_RESET`（仅 UFCS，相对门槛按需降档检测）**：须满足非 CV、低于有效高温上限 `2.0°C`、30s 内未触发温控降流、基于 2 拍抗毛刺持续峰值与相对门槛 `tr_floor = clamp(cap × 55%, 4500, 5800)`（自动适配 80W / 100W / 120W / 150W 并屏蔽 33W/44W 误触），达到最小冷却间隔（`85% × TIMER_RESET_INTERVAL`）且连续 3 拍检测到适配器真实降档（相对峰值跌 `>= clamp(peak × 12%, 900, 1200) mA` 且 `target - ibat_ibus >= 1000 mA`）才触发复位（另保留 180 分钟防原厂超时兜底），避免低流/温控态无意义断充。
    - **`BUS_DROP` 与熔断恢复**：连续低母线电压 `>= 3500ms` 计一次 `BUS_DROP`（低流尾段做隔离避免误判）；重接管保留温控积分 `ith_cur`；达到 `MAX_REENGAGE` 熔断后，若电池降温 `>= 3.0°C`、SOC 上升 `>= 10` 或满 5 分钟自动衰减/复位，不会一次抖动终身熔断。
    - **满充自动复充**：触发 `TERMINATE`（`done_full=1`）后若未拔线且电量跌至 `< TERM_SOC - 5`（默认 `< 95%`），自动解除终止状态恢复接管。
 
@@ -51,7 +51,7 @@ cvchg/
 │   ├── cvchg           # 纯静态 AArch64 Rust 统一二进制（内置 service/run/wait/recon/init-conf/webui）
 │   ├── ko/<kmi>.ko     # 多世代 GKI KMI 内核辅助模块（6.1/6.6/6.12-5/6.12-6/6.18 自动路由）
 │   └── webui.sh        # 命令行兼容薄包装 -> exec bin/cvchg webui
-└── webroot/            # MIUIX WebUI（index.html / style.css / app.js）
+└── webroot/            # COUI 液态玻璃风格 WebUI（index.html / style.css / app.js）
 ```
 
 ---
@@ -102,7 +102,7 @@ cvchg/
 | Timer Reset | `TIMER_RESET_VBAT_MARGIN` | `50` | `0..200`（mV，端压须 `< eff_setpoint - margin`） |
 | 重接管 | `MAX_REENGAGE` | `3` | `0..10`（`0` 表示首次 `BUS_DROP` 即熔断，不阻断首次接管） |
 | PID 参数 | `KP` / `KI` / `KD` | `2` / `1` / `6` | 各 `0..100` |
-| 满充终止 | `TERM_CURR` | `1100` | `100..3000`（mA） |
+| 满充终止 | `TERM_CURR` | `1100` | `100..3000`（11V 总线口径 mA；1S 约等效 2× 电芯电流） |
 | 满充终止 | `TERM_SOC` | `100` | `90..100`（`%`；拔线前跌至 `< TERM_SOC - 5` 自动复充） |
 | 满充终止 | `TERM_COUNT` | `3` | `1..10`（连续达标拍数） |
 | 底层参数 | `GAUGE_RATE` | `1000` | `100..1000`（ms，电量计更新周期投票） |

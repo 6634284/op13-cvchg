@@ -12,19 +12,19 @@ use std::thread;
 use std::time::Duration;
 
 use crate::config::{conf_update_keys, conf_write_default, load_config_and_policy, Config};
-use crate::control::read_effective_temp_bounds;
-use crate::device::DevicePolicy;
+use crate::control::{effective_temp_bounds, parse_warm_stat, read_effective_temp_bounds};
+use crate::device::{DevicePolicy, PlatformCaps};
 use crate::power::cap_for_proto;
-use crate::units::{CellMa, CellMv};
 use crate::sys::{
     clear_all_forces, clear_control_forces, clear_kernel_hooks, cvchg_loaded, find_cmd,
-    find_module_pids, find_module_pids_fast, find_shell_back_tz, format_compact_ts, format_ymd_hms,
-    ht_hold_clear, ht_hold_is_active, kill_module_procs, parse_i64_strict, parse_kernel_bool,
-    parse_u64_strict, plc_bypass_status, plc_force_buck_active, read_battery_log, read_full,
-    read_num_val, read_trimmed, shell_temp_inject_active, shell_temp_inject_clear,
-    sync_plc_force_buck, sync_plc_force_buck_unlocked, sync_protocol_disables_unlocked,
-    write_atomic, write_raw_line, DirLock, SysEnv, MODULE_VERSION, VOT_NODES,
+    find_module_pids, find_module_pids_fast, format_compact_ts, format_ymd_hms, ht_hold_clear,
+    ht_hold_is_active, kill_module_procs, parse_i64_strict, parse_kernel_bool, parse_u64_strict,
+    plc_bypass_status, plc_force_buck_active, read_battery_log, read_full, read_num_val,
+    read_trimmed, shell_temp_inject_active, shell_temp_inject_clear, sync_plc_force_buck,
+    sync_plc_force_buck_unlocked, sync_protocol_disables_unlocked, write_atomic, write_raw_line,
+    DirLock, SysEnv, MODULE_VERSION, VOT_NODES,
 };
+use crate::units::{CellMa, CellMv};
 
 pub fn validate_csv_name(bn: &str) -> bool {
     let stem = if let Some(rest) = bn.strip_prefix("cvchg-run-") {
@@ -126,6 +126,25 @@ fn read_log_phase_flags(log_file: &Path) -> (bool, bool) {
         }
     }
     (term, ht)
+}
+
+/// Prefer lightweight `.state` file to check controller high-temp phase (avoids scanning
+/// up to 512 KB `cvchg.log` on `set_conf` / `reset_conf`), falling back to log scan only if `.state` is absent.
+pub(crate) fn read_ht_active_fast(env: &SysEnv, ctl_pid: u32) -> bool {
+    if ctl_pid == 0 {
+        return false;
+    }
+    if let Some(st_text) = read_full(&env.state_file()) {
+        for line in st_text.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                if k.trim() == "PHASE" {
+                    return v.trim() == "high_temp";
+                }
+            }
+        }
+        return false;
+    }
+    read_log_phase_flags(&env.log_file()).1
 }
 
 fn read_module_version(env: &SysEnv) -> String {
@@ -481,15 +500,34 @@ pub fn cmd_status(env: &SysEnv) -> String {
         "boot_delay".into()
     };
 
-    let sh_inj_ok = u8::from(find_shell_back_tz(env).is_some());
+    let caps = PlatformCaps::probe(env);
+    let sh_inj_ok = u8::from(caps.has_shell_back_tz);
     let sh_inj_act = u8::from(shell_temp_inject_active(env));
     let plc_buck_ok = u8::from(
-        env.vot_dir.join("PLC_FORCE_BUCK/force_active").exists()
+        caps.has_plc_force_buck
+            && env.vot_dir.join("PLC_FORCE_BUCK/force_active").exists()
             && env.vot_dir.join("PLC_FORCE_BUCK/force_val").exists(),
     );
     let plc_buck_act = u8::from(plc_force_buck_active(env));
 
-    let mut out = String::with_capacity(2048);
+    let ws_parsed = parse_warm_stat(&warm_stat);
+    let policy_warm_target = ws_parsed
+        .as_ref()
+        .and_then(|w| w.captured_target_temp(None))
+        .unwrap_or(policy.warm_target_temp);
+    let policy_over_high = ws_parsed
+        .as_ref()
+        .and_then(|w| w.captured_over_high_temp(None))
+        .unwrap_or(policy.over_high_temp);
+    let policy_engage_max = effective_temp_bounds(
+        &Config::default_for(&policy),
+        &policy,
+        ws_parsed.as_ref(),
+    )
+    .engage_max;
+    let pps_validate_max = Config::pps_no_ladder_validate_max(&policy);
+
+    let mut out = String::with_capacity(2400);
     out.push_str("RESULT=ok\n");
     out.push_str(&format!("MOD_VERSION={}\n", mod_ver));
     out.push_str(&format!("DEVICE_MODEL={}\n", device_model));
@@ -549,6 +587,36 @@ pub fn cmd_status(env: &SysEnv) -> String {
     out.push_str(&format!("PLC_FORCE_BUCK_NODE_OK={}\n", plc_buck_ok));
     out.push_str(&format!("PLC_FORCE_BUCK_ACTIVE={}\n", plc_buck_act));
     out.push_str(&cfg.emit_cfg_kv());
+    out.push_str(&format!("POLICY_FV_DEFAULT={}\n", policy.fv_default.0));
+    out.push_str(&format!(
+        "POLICY_PPS_CLAMP_MV={}\n",
+        policy.pps_no_ladder_clamp.0
+    ));
+    out.push_str(&format!("POLICY_PPS_VALIDATE_MAX_MV={}\n", pps_validate_max));
+    out.push_str(&format!("POLICY_PPS_CAP_MAX={}\n", policy.pps_cap_max.0));
+    out.push_str(&format!("POLICY_WARM_TARGET={}\n", policy_warm_target.0));
+    out.push_str(&format!("POLICY_OVER_HIGH={}\n", policy_over_high.0));
+    out.push_str(&format!(
+        "POLICY_ENGAGE_MAX_TEMP={}\n",
+        policy_engage_max.0
+    ));
+    out.push_str("POLICY_TERM_CURR_SCOPE=bus_11v\n");
+    out.push_str(&format!("CAPS_UFCS={}\n", u8::from(caps.has_ufcs_curr)));
+    out.push_str(&format!("CAPS_PPS={}\n", u8::from(caps.has_pps_curr)));
+    out.push_str(&format!(
+        "CAPS_UFCS_DISABLE={}\n",
+        u8::from(caps.has_ufcs_disable)
+    ));
+    out.push_str(&format!(
+        "CAPS_VOOC_DISABLE={}\n",
+        u8::from(caps.has_vooc_disable)
+    ));
+    out.push_str(&format!(
+        "CAPS_PPS_DISABLE={}\n",
+        u8::from(caps.has_pps_disable)
+    ));
+    out.push_str(&format!("CAPS_SHELL_INJECT={}\n", sh_inj_ok));
+    out.push_str(&format!("CAPS_PLC_BUCK={}\n", plc_buck_ok));
     out
 }
 
@@ -581,19 +649,12 @@ fn emit_nodes_body(env: &SysEnv) -> String {
     out
 }
 
-fn emit_csv_list_body(env: &SysEnv) -> String {
-    let files = list_csv_files_sorted(&env.log_dir, false);
-    let cache_path = env.csv_cache_file();
-    if files.is_empty() {
-        let _ = fs::remove_file(&cache_path);
-        return String::new();
-    }
-
-    let mut cache: HashMap<String, (u64, i64, usize)> = HashMap::new();
-    let mut cache_lines = 0usize;
-    if let Some(c_text) = read_full(&cache_path) {
+fn load_csv_row_cache(cache_path: &Path) -> (HashMap<String, (u64, i64, usize)>, usize) {
+    let mut cache = HashMap::new();
+    let mut lines = 0usize;
+    if let Some(c_text) = read_full(cache_path) {
         for line in c_text.lines() {
-            cache_lines += 1;
+            lines += 1;
             let p: Vec<&str> = line.split('|').collect();
             if p.len() >= 4 {
                 if let (Ok(sz), Ok(mt), Ok(rows)) = (
@@ -606,6 +667,26 @@ fn emit_csv_list_body(env: &SysEnv) -> String {
             }
         }
     }
+    (cache, lines)
+}
+
+fn save_csv_row_cache(cache_path: &Path, body: &str) {
+    if body.is_empty() {
+        let _ = fs::remove_file(cache_path);
+    } else {
+        let _ = write_atomic(cache_path, body, 0o644, false);
+    }
+}
+
+fn emit_csv_list_body(env: &SysEnv) -> String {
+    let files = list_csv_files_sorted(&env.log_dir, false);
+    let cache_path = env.csv_cache_file();
+    if files.is_empty() {
+        let _ = fs::remove_file(&cache_path);
+        return String::new();
+    }
+
+    let (cache, cache_lines) = load_csv_row_cache(&cache_path);
 
     let mut out = String::new();
     let mut new_cache = String::new();
@@ -641,11 +722,7 @@ fn emit_csv_list_body(env: &SysEnv) -> String {
         dirty = true;
     }
     if dirty {
-        if new_cache.is_empty() {
-            let _ = fs::remove_file(&cache_path);
-        } else {
-            let _ = write_atomic(&cache_path, &new_cache, 0o644, false);
-        }
+        save_csv_row_cache(&cache_path, &new_cache);
     }
     out
 }
@@ -714,11 +791,7 @@ pub fn cmd_set_conf(env: &SysEnv, args: &[String]) -> (i32, String) {
     }
 
     let pids = find_module_pids_fast(env);
-    let (_, ht_active) = if pids.ctl_pid != 0 {
-        read_log_phase_flags(&env.log_file())
-    } else {
-        (false, false)
-    };
+    let ht_active = read_ht_active_fast(env, pids.ctl_pid);
     let ht_hold = ht_hold_status(env, &cfg, &policy, None, pids.ctl_pid, ht_active);
 
     let mut replug = 0u8;
@@ -773,11 +846,7 @@ pub fn cmd_reset_conf(env: &SysEnv) -> (i32, String) {
     }
     let (cfg, policy) = load_config_and_policy(env);
     let pids = find_module_pids_fast(env);
-    let (_, ht_active) = if pids.ctl_pid != 0 {
-        read_log_phase_flags(&env.log_file())
-    } else {
-        (false, false)
-    };
+    let ht_active = read_ht_active_fast(env, pids.ctl_pid);
     let ht_hold = ht_hold_status(env, &cfg, &policy, None, pids.ctl_pid, ht_active);
 
     let mut deferred_ht = 0u8;
@@ -960,6 +1029,20 @@ fn is_plain_pid_note(note: &str) -> bool {
     false
 }
 
+fn parse_csv_init_series(note: &str) -> Option<u8> {
+    for tok in note.split_whitespace() {
+        if let Some(v) = tok.strip_prefix("series=") {
+            if v.eq_ignore_ascii_case("1S") || v == "1" {
+                return Some(1);
+            }
+            if v.eq_ignore_ascii_case("2S") || v == "2" {
+                return Some(2);
+            }
+        }
+    }
+    None
+}
+
 pub fn cmd_csv_read(env: &SysEnv, bn: &str) -> (i32, String) {
     if !validate_csv_name(bn) {
         return (1, err_out("invalid_filename", None));
@@ -973,8 +1056,8 @@ pub fn cmd_csv_read(env: &SysEnv, bn: &str) -> (i32, String) {
         None => return (1, err_out("not_found", None)),
     };
     let (_cfg, policy) = load_config_and_policy(env);
-    let series_u8 = policy.cell_series.as_u8();
-    let series_f = f64::from(series_u8);
+    let mut series_u8 = policy.cell_series.as_u8();
+    let mut series_f = f64::from(series_u8);
 
     let mut rows: Vec<String> = Vec::new();
     let mut bad: usize = 0;
@@ -1029,6 +1112,15 @@ pub fn cmd_csv_read(env: &SysEnv, bn: &str) -> (i32, String) {
         let c0 = cols.first().map(|s| s.trim()).unwrap_or("");
         let c1 = cols.get(1).map(|s| s.trim()).unwrap_or("");
         if c0 == "init" || c1 == "init" || c0.is_empty() || c1.is_empty() {
+            if !started && (c0 == "init" || c1 == "init") {
+                for cell in cols.iter().skip(2) {
+                    if let Some(s) = parse_csv_init_series(cell.trim()) {
+                        series_u8 = s;
+                        series_f = f64::from(s);
+                        break;
+                    }
+                }
+            }
             continue;
         }
         if cols.len() < 9 {
@@ -1335,35 +1427,77 @@ pub fn cmd_csv_delete(env: &SysEnv, bn: &str) -> (i32, String) {
 }
 
 /// Remove inactive CSV / CSV.GZ files containing at most 1 data row (unengaged sessions).
+/// Reuses `.csv_rows.cache` for `.csv.gz` files so cleanup never forks `gzip -dc` redundantly.
 pub fn cmd_csv_prune_empty(env: &SysEnv) -> (i32, String) {
     let active_csv = resolve_active_csv_name(env);
     let files = list_csv_files_sorted(&env.log_dir, false);
+    let cache_path = env.csv_cache_file();
+    if files.is_empty() {
+        let _ = fs::remove_file(&cache_path);
+        return (0, "RESULT=ok\nCODE=ok\nDELETED=0\nSKIPPED=0\n".to_string());
+    }
+
+    let (cache, cache_lines) = load_csv_row_cache(&cache_path);
+    let mut new_cache = String::new();
+    let mut hit_gz = 0usize;
+    let mut cache_dirty = false;
     let mut deleted = 0usize;
     let mut skipped = 0usize;
-    let mut pruned_gz = false;
-    for (bn, path, _, _) in &files {
-        let rows = count_csv_rows(path);
-        if rows > 1 {
-            continue;
-        }
-        if !active_csv.is_empty() && active_csv == *bn {
-            skipped += 1;
-            continue;
-        }
-        if fs::remove_file(path).is_ok() && !path.exists() {
-            deleted += 1;
-            if bn.ends_with(".gz") {
-                prune_csv_cache_entry(env, bn);
-                pruned_gz = true;
+
+    for (bn, path, sz, mt) in &files {
+        let is_gz = bn.ends_with(".csv.gz");
+        let rows = if is_gz {
+            if let Some(&(c_sz, c_mt, c_rows)) = cache.get(bn) {
+                if c_sz == *sz && c_mt == *mt {
+                    hit_gz += 1;
+                    c_rows
+                } else {
+                    cache_dirty = true;
+                    count_csv_rows(path)
+                }
+            } else {
+                cache_dirty = true;
+                count_csv_rows(path)
+            }
+        } else {
+            count_csv_rows(path)
+        };
+
+        if rows <= 1 {
+            if !active_csv.is_empty() && active_csv == *bn {
+                skipped += 1;
+                if is_gz {
+                    new_cache.push_str(&format!("{}|{}|{}|{}\n", bn, sz, mt, rows));
+                }
+                continue;
+            }
+            if fs::remove_file(path).is_ok() && !path.exists() {
+                deleted += 1;
+                if is_gz {
+                    cache_dirty = true;
+                }
+                continue;
             }
         }
+
+        if is_gz {
+            new_cache.push_str(&format!("{}|{}|{}|{}\n", bn, sz, mt, rows));
+        }
     }
-    if pruned_gz && list_csv_files_sorted(&env.log_dir, false).is_empty() {
-        let _ = fs::remove_file(env.csv_cache_file());
+
+    if cache_lines != hit_gz {
+        cache_dirty = true;
     }
+    if cache_dirty {
+        save_csv_row_cache(&cache_path, &new_cache);
+    }
+
     (
         0,
-        format!("RESULT=ok\nCODE=ok\nDELETED={}\nSKIPPED={}\n", deleted, skipped),
+        format!(
+            "RESULT=ok\nCODE=ok\nDELETED={}\nSKIPPED={}\n",
+            deleted, skipped
+        ),
     )
 }
 

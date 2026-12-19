@@ -37,16 +37,16 @@ pub use thermal::ThermalState;
 #[cfg(test)]
 pub use thermal::thermal_anti_windup_margin;
 pub use thresholds::{
-    compute_eff_thresholds_full, eval_timer_reset_throttle, file_meta_sig, high_v_mv,
-    is_ladder_available, need_ladder_hook, read_effective_temp_bounds, read_kernel_safety_shadow,
-    should_conservative_engage, EffThresholds, FullTermOutcome, FullTermTracker,
-    KernelSafetyShadowTracker, SustainedPeakTracker, TempBounds,
+    compute_eff_thresholds_full, effective_temp_bounds, eval_timer_reset_throttle, file_meta_sig,
+    high_v_mv, is_ladder_available, need_ladder_hook, parse_warm_stat, read_effective_temp_bounds,
+    read_kernel_safety_shadow, should_conservative_engage, EffThresholds, FullTermOutcome,
+    FullTermTracker, KernelSafetyShadowTracker, SustainedPeakTracker, TempBounds,
 };
 #[cfg(test)]
 pub use thresholds::{
-    compute_eff_thresholds, compute_eff_thresholds_with_ladder, effective_temp_bounds,
-    effective_temp_bounds_for_proto, ibat_to_ibus_ma, parse_kernel_safety_votes, parse_warm_stat,
-    timer_reset_floor, timer_reset_peak_drop_req, PPS_SAFE_CLAMP_NO_LADDER_MV,
+    compute_eff_thresholds, compute_eff_thresholds_with_ladder, effective_temp_bounds_for_proto,
+    ibat_to_ibus_ma, parse_kernel_safety_votes, timer_reset_floor, timer_reset_peak_drop_req,
+    PPS_SAFE_CLAMP_NO_LADDER_MV,
 };
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -601,6 +601,17 @@ impl Controller {
         if series_changed {
             self.cell_series_cfg_last = self.cfg.cell_series;
             self.policy = new_policy;
+            self.peak_tracker.reset();
+            if self.batt.vbat_mv > 0 {
+                let v_high = self.v_high_ok();
+                self.gauge.resync_baseline_sample(
+                    CellMv(self.batt.vbat_mv),
+                    CellMa(self.batt.ibat_ma),
+                    self.policy.cell_series,
+                    v_high,
+                    now_ms(),
+                );
+            }
             log_line(&format!(
                 "CELL_SERIES hot-reloaded cfg={} -> {} (source={})",
                 self.cfg.cell_series,
@@ -1630,8 +1641,9 @@ impl Controller {
         let _ = fs::write(
             &self.log_csv,
             format!(
-                "epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note\n{},init,,,,,,,,start\n",
-                epoch_secs_f64()
+                "epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note\n{},init,,,,,,,start series={}\n",
+                epoch_secs_f64(),
+                self.policy.cell_series.as_str()
             ),
         );
         self.open_csv_handle();

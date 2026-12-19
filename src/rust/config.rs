@@ -8,7 +8,9 @@ use std::fs;
 #[cfg(test)]
 use std::path::Path;
 
-use crate::device::{DevicePolicy, ResolvedDevice};
+use crate::device::DevicePolicy;
+#[cfg(test)]
+use crate::device::ResolvedDevice;
 use crate::sys::{parse_u64_strict, write_atomic, DirLock, SysEnv};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1050,7 +1052,7 @@ pub fn render_default_conf_for_policy(policy: &DevicePolicy) -> String {
 }
 
 /// Compatibility wrapper delegating to `render_default_conf_for_policy`.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn render_default_conf_for_device(dev: &ResolvedDevice) -> String {
     render_default_conf_for_policy(&DevicePolicy::from_resolved(dev))
 }

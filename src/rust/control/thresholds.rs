@@ -14,7 +14,7 @@ use crate::sys::{
 };
 use crate::units::{BusMa, CellMa, CellMv, CellSeries, Temp01C};
 
-/// OnePlus 13 third-party PPS DT last level is 4500mV; without ladder_hook clamp safely to 4480mV.
+/// Reference OP13 baseline third-party PPS DT last level is 4500mV; without ladder_hook clamp safely to 4480mV.
 #[cfg(test)]
 pub const PPS_SAFE_CLAMP_NO_LADDER_MV: i64 = 4480;
 
@@ -159,6 +159,30 @@ impl WarmStat {
         };
         let u = valid_t(self.u_cap, self.u_tgt);
         let p = valid_t(self.p_cap, self.p_tgt);
+        match chgtype {
+            Some(15) => u.or(p),
+            Some(8) => p.or(u),
+            _ => match (u, p) {
+                (Some(a), Some(b)) => Some(Temp01C(a.0.min(b.0))),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            },
+        }
+    }
+
+    /// Return kernel-authoritative captured stock OVER_HIGH temperature if present in 15-col `warm_stat`.
+    /// Returns `None` on legacy 11-col `warm_stat` (where `u_hi`/`p_hi` are 0) or before capture.
+    pub fn captured_over_high_temp(&self, chgtype: Option<i64>) -> Option<Temp01C> {
+        let valid_hi = |cap: bool, t: Temp01C| -> Option<Temp01C> {
+            if cap && (450..=580).contains(&t.0) {
+                Some(t)
+            } else {
+                None
+            }
+        };
+        let u = valid_hi(self.u_cap, self.u_hi);
+        let p = valid_hi(self.p_cap, self.p_hi);
         match chgtype {
             Some(15) => u.or(p),
             Some(8) => p.or(u),

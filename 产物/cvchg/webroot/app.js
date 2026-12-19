@@ -136,8 +136,8 @@
     ["TIMER_RESET_ENABLE", "timerResetSwitch",  1],
     ["SHELL_TEMP_INJECT",  "shellInjectSwitch", 0],
     ["BYPASS_FORCE_BUCK",  "bypassBuckSwitch",  0],
-    ["LADDER_HOOK_ENABLE", "ladderSwitch",      0],
-    ["FULL_HOOK_ENABLE",   "fullHookSwitch",    0]
+    ["LADDER_HOOK_ENABLE", "ladderSwitch",      1],
+    ["FULL_HOOK_ENABLE",   "fullHookSwitch",    1]
   ];
 
   var TR_KEYS = {
@@ -620,11 +620,82 @@
     el.setAttribute("aria-checked", on ? "true" : "false");
   }
 
+  function getPolicy(d) {
+    var s = d || state.status || {};
+    var fvDefault = num(s.POLICY_FV_DEFAULT, 4560);
+    var ppsClamp = num(s.POLICY_PPS_CLAMP_MV, 4480);
+    var ppsValMax = num(s.POLICY_PPS_VALIDATE_MAX_MV, Math.min(ppsClamp + 10, 4550));
+    var ppsCapMax = num(s.POLICY_PPS_CAP_MAX, 5000);
+    var warmTarget = num(s.POLICY_WARM_TARGET, 500);
+    var overHigh = num(s.POLICY_OVER_HIGH, 510);
+    var engageMaxTemp = num(s.POLICY_ENGAGE_MAX_TEMP, 500);
+    return {
+      fvDefault: fvDefault,
+      ppsClamp: ppsClamp,
+      ppsValMax: ppsValMax,
+      ppsCapMax: ppsCapMax,
+      warmTarget: warmTarget,
+      overHigh: overHigh,
+      engageMaxTemp: engageMaxTemp
+    };
+  }
+
+  function getSelectedCellSeries() {
+    var grp = $("cellSeriesGroup");
+    if (!grp) return 0;
+    var active = grp.querySelector(".chip-btn.active");
+    if (!active) return 0;
+    var v = num(active.getAttribute("data-cell-series"), 0);
+    return (v === 1 || v === 2) ? v : 0;
+  }
+
+  function setSelectedCellSeries(val) {
+    var v = (val === 1 || val === 2) ? val : 0;
+    var grp = $("cellSeriesGroup");
+    if (!grp) return;
+    var btns = grp.querySelectorAll(".chip-btn");
+    for (var i = 0; i < btns.length; i++) {
+      var on = num(btns[i].getAttribute("data-cell-series"), 0) === v;
+      btns[i].classList.toggle("active", on);
+      btns[i].setAttribute("aria-checked", on ? "true" : "false");
+    }
+  }
+
   function formatCmdError(res, kv, fallbackMsg) {
     var code = (kv && (kv.CODE || kv.ERR)) || (res && res.err) || "";
-    var base = ERR_MAP[code] || (fallbackMsg + (code ? (": " + code) : (res && res.code !== 0 ? (" (exit=" + res.code + ")") : "")));
+    var pol = getPolicy();
+    var base;
+    if (code === "pps_sp_needs_ladder") {
+      base = "关闭阶梯钩子前，请先将 PPS_SETPOINT 降至 ≤" + pol.ppsValMax + "mV";
+    } else if (code === "invalid_temp_bounds") {
+      base = "高温退回阈值无效：需满足 30°C ≤ 恢复 < 退回 ≤ " + (pol.engageMaxTemp / 10).toFixed(1) + "°C";
+    } else {
+      base = ERR_MAP[code] || (fallbackMsg + (code ? (": " + code) : (res && res.code !== 0 ? (" (exit=" + res.code + ")") : "")));
+    }
     if (kv && kv.DETAIL) return base + " (" + kv.DETAIL + ")";
     return base;
+  }
+
+  function syncPolicyConstraints(d) {
+    var pol = getPolicy(d);
+    var maxTempC = (pol.engageMaxTemp / 10).toFixed(1);
+    var maxResumeC = ((pol.engageMaxTemp - 1) / 10).toFixed(1);
+    var warmC = (pol.warmTarget / 10).toFixed(1);
+    var overC = (pol.overHigh / 10).toFixed(1);
+
+    if ($("inPpsCapMax")) $("inPpsCapMax").max = String(pol.ppsCapMax);
+    setText("ppsCapMaxSub", "500 – " + pol.ppsCapMax + " mA");
+    if ($("inEngageMaxTemp")) $("inEngageMaxTemp").max = maxTempC;
+    setText("engageMaxTempSub", "35 – " + maxTempC + " °C · 达到即交还原厂");
+    if ($("inFullHookTemp")) $("inFullHookTemp").max = maxTempC;
+    setText("fullHookTempSub", "30 – " + maxTempC + " °C");
+    if ($("inEngageResumeTemp")) $("inEngageResumeTemp").max = maxResumeC;
+    setText("engageResumeTempSub", "30 – " + maxResumeC + " °C · 须低于退回阈值");
+    setText("warmDesc", "模块接管期间自动抬升至 " + warmC + "°C，保留原厂 " + overC + "°C 高温保护");
+    setText(
+      "hvBaselineDesc",
+      "默认按机型基线锁定（标定 FV " + pol.fvDefault + " mV · 无阶梯 PPS 钳位 " + pol.ppsClamp + " mV），解锁后可修改"
+    );
   }
 
   function syncFsRecoverMax(warnMv) {
@@ -745,6 +816,8 @@
   function updateWarmNodePill(pillId, d, isHt) {
     var el = $(pillId);
     if (!el) return;
+    var pol = getPolicy(d);
+    var warmC = (pol.warmTarget / 10).toFixed(1);
     el.className = "mini-tag";
     if (!d || d.HOOK_LOADED !== "1") {
       el.classList.add("gray");
@@ -757,7 +830,7 @@
       el.textContent = "探针未注册";
     } else if (d.WARM_HOOK === "1") {
       el.classList.add("green");
-      el.textContent = (ws.uAct || ws.pAct) ? "已升至 50.0°C" : "已开启待捕获";
+      el.textContent = (ws.uAct || ws.pAct) ? ("已升至 " + warmC + "°C") : "已开启待捕获";
     } else if (isHt) {
       el.classList.add("amber");
       el.textContent = "高温已恢复";
@@ -823,11 +896,15 @@
       d.CFG_THERMAL_TARGET || "",
       d.CFG_ENGAGE_MAX_TEMP || "",
       d.CFG_ENGAGE_RESUME_TEMP || "",
-      d.CFG_FAILSAFE_RECOVER_MV || ""
+      d.CFG_FAILSAFE_RECOVER_MV || "",
+      d.POLICY_WARM_TARGET || "",
+      d.POLICY_ENGAGE_MAX_TEMP || ""
     ].join("|");
     if (key === lastNoticeKey) return;
     lastNoticeKey = key;
 
+    var pol = getPolicy(d);
+    var warmC = (pol.warmTarget / 10).toFixed(1);
     var host = $("notices");
     var tuningHost = $("tuningNotices");
     if (!host) return;
@@ -853,14 +930,16 @@
     var fastProtoOn = d.CFG_UFCS_ENABLE === "1" || d.CFG_PPS_ENABLE === "1";
     if (!isHt && fastProtoOn) {
       if (d.HOOK_LOADED !== "1") {
-        pushNotice("warn", "内核辅助模块未加载，WARM 50°C 扩展/满充判定拦截/阶梯末档电压改写均不可用。");
+        pushNotice("warn", "内核辅助模块未加载，WARM " + warmC + "°C 扩展/满充判定拦截/阶梯末档电压改写均不可用。");
       } else if (d.CFG_FULL_HOOK_ENABLE !== "1") {
-        pushNotice("warn", "满充判定拦截未开启（FULL_HOOK_ENABLE=0），PPS/UFCS 可能在 4500mV 附近误判满充而掉回 5V。");
+        pushNotice("warn", "满充判定拦截未开启（FULL_HOOK_ENABLE=0），PPS/UFCS 可能在原厂压限附近误判满充而掉回 5V。");
       }
     }
     if (isHt) {
-      var mxT = (num(d.CFG_ENGAGE_MAX_TEMP, 500) / 10).toFixed(1);
-      var rsT = (num(d.CFG_ENGAGE_RESUME_TEMP, 480) / 10).toFixed(1);
+      var effMax = Math.min(num(d.CFG_ENGAGE_MAX_TEMP, pol.engageMaxTemp), pol.engageMaxTemp);
+      var effRes = Math.min(num(d.CFG_ENGAGE_RESUME_TEMP, effMax - 20), effMax - 10);
+      var mxT = (effMax / 10).toFixed(1);
+      var rsT = (effRes / 10).toFixed(1);
       pushNotice("warn", "当前已触发高温退回（≥" + mxT + "°C），强控节点已清零且关闭内核钩子，完全交还原厂；降温至 " + rsT + "°C 以下自动恢复。");
     }
     if (isBypass) {
@@ -902,8 +981,16 @@
 
     renderNotices(d);
 
+    var pol = getPolicy(d);
+    var warmC = (pol.warmTarget / 10).toFixed(1);
     var cellSeries = num(d.CELL_SERIES, 2);
     if (cellSeries !== 1 && cellSeries !== 2) cellSeries = 2;
+    var is1s = cellSeries === 1;
+    setText("ibatLabel", is1s ? "电芯电流 (1S)" : "电池电流");
+    setText("targetLabel", is1s ? "11V 总线目标 / Reset" : "目标电流 / Reset");
+    setText("capLabel", is1s ? "11V 总线动态上限" : "动态电流上限");
+    setText("thermalCeilLabel", is1s ? "11V 总线温控上限" : "温控电流上限");
+
     var rawIbat = num(d.IBAT_MA, 0);
     var packMw = num(d.PACK_MW, 0);
     var isDischarging = rawIbat > 0 && packMw > 0;
@@ -932,7 +1019,7 @@
       if (d.FULL_HOOK === "1") activeHooks.push("满充拦截(" + fullBlocked(d) + ")");
       if (d.PDO_HOOK === "1") activeHooks.push("PDO 自愈");
       if (activeHooks.length === 1 && d.WARM_HOOK === "1") {
-        hookText = "WARM 50°C";
+        hookText = "WARM " + warmC + "°C";
       } else if (activeHooks.length > 0) {
         hookText = activeHooks.join(" · ");
       } else if (d.CFG_FULL_HOOK_ENABLE === "1" || d.CFG_LADDER_HOOK_ENABLE === "1") {
@@ -983,7 +1070,7 @@
     var voocOn = d.CFG_VOOC_ENABLE === "1";
     var ppsOn  = d.CFG_PPS_ENABLE === "1";
     var shInjOn = d.CFG_SHELL_TEMP_INJECT === "1";
-    var shNodeOk = d.SHELL_INJECT_NODE_OK !== "0";
+    var shNodeOk = d.CAPS_SHELL_INJECT !== "0" && d.SHELL_INJECT_NODE_OK !== "0";
     if ($("shellInjectSwitch")) $("shellInjectSwitch").disabled = !shNodeOk;
     if ($("shellInjectPill")) {
       var shEl = $("shellInjectPill");
@@ -1010,7 +1097,7 @@
     }
 
     var bbOn = d.CFG_BYPASS_FORCE_BUCK === "1";
-    var bbNodeOk = d.PLC_FORCE_BUCK_NODE_OK !== "0";
+    var bbNodeOk = d.CAPS_PLC_BUCK !== "0" && d.PLC_FORCE_BUCK_NODE_OK !== "0";
     if ($("bypassBuckSwitch")) $("bypassBuckSwitch").disabled = !bbNodeOk;
     if ($("bypassBuckPill")) {
       var bbEl = $("bypassBuckPill");
@@ -1033,17 +1120,50 @@
       }
     }
 
-    if ($("ufcsSwitch")) $("ufcsSwitch").disabled = false;
-    if ($("voocSwitch")) $("voocSwitch").disabled = false;
-    if ($("ppsSwitch")) $("ppsSwitch").disabled = false;
+    var ufcsDisCap = d.CAPS_UFCS_DISABLE !== "0";
+    var voocDisCap = d.CAPS_VOOC_DISABLE !== "0";
+    var ppsDisCap  = d.CAPS_PPS_DISABLE  !== "0";
+    if ($("ufcsSwitch")) $("ufcsSwitch").disabled = !ufcsDisCap;
+    if ($("voocSwitch")) $("voocSwitch").disabled = !voocDisCap;
+    if ($("ppsSwitch"))  $("ppsSwitch").disabled  = !ppsDisCap;
+    setText("ufcsDesc", ufcsDisCap ? "控制 UFCS 协议开关" : "当前设备缺少 UFCS_DISABLE 节点，由原厂托管");
+    setText("voocDesc", voocDisCap ? "控制 SVOOC 协议开关" : "当前设备缺少 VOOC_DISABLE 节点，由原厂托管");
+    setText("ppsDesc",  ppsDisCap  ? "控制 PPS 协议开关"   : "当前设备缺少 PPS_DISABLE 节点，由原厂托管");
+
     var wiredOnline = d.WIRED_ONLINE === "1";
     var replugMask = num(d.PROTO_REPLUG_MASK, 0);
     var ufcsConflict = wiredOnline && d.CHARGE_TYPE === "15" && !ufcsOn;
     var voocConflict = wiredOnline && d.CHARGE_TYPE === "14" && !voocOn;
     var ppsConflict  = wiredOnline && d.CHARGE_TYPE === "8"  && !ppsOn;
-    updateProtoRowNodeState("ufcsNodePill", ufcsOn, d.UFCS_DIS_ACTIVE, d.UFCS_DIS_VAL, ctx.isHt, ((replugMask & 1) !== 0) || ufcsConflict, wiredOnline);
-    updateProtoRowNodeState("voocNodePill", voocOn, d.VOOC_DIS_ACTIVE, d.VOOC_DIS_VAL, ctx.isHt, ((replugMask & 2) !== 0) || voocConflict, wiredOnline);
-    updateProtoRowNodeState("ppsNodePill",  ppsOn,  d.PPS_DIS_ACTIVE,  d.PPS_DIS_VAL,  ctx.isHt, ((replugMask & 4) !== 0) || ppsConflict,  wiredOnline);
+    function setProtoMissingPill(pillId) {
+      var el = $(pillId);
+      if (!el) return;
+      el.className = "mini-tag gray";
+      el.textContent = "无禁用节点(原厂托管)";
+    }
+    if (ufcsDisCap) {
+      updateProtoRowNodeState("ufcsNodePill", ufcsOn, d.UFCS_DIS_ACTIVE, d.UFCS_DIS_VAL, ctx.isHt, ((replugMask & 1) !== 0) || ufcsConflict, wiredOnline);
+    } else {
+      setProtoMissingPill("ufcsNodePill");
+    }
+    if (voocDisCap) {
+      updateProtoRowNodeState("voocNodePill", voocOn, d.VOOC_DIS_ACTIVE, d.VOOC_DIS_VAL, ctx.isHt, ((replugMask & 2) !== 0) || voocConflict, wiredOnline);
+    } else {
+      setProtoMissingPill("voocNodePill");
+    }
+    if (ppsDisCap) {
+      updateProtoRowNodeState("ppsNodePill", ppsOn, d.PPS_DIS_ACTIVE, d.PPS_DIS_VAL, ctx.isHt, ((replugMask & 4) !== 0) || ppsConflict, wiredOnline);
+    } else {
+      setProtoMissingPill("ppsNodePill");
+    }
+
+    var csPill = $("cellSeriesPill");
+    if (csPill) {
+      var effS = (d.CELL_SERIES === "1" || d.CELL_SERIES === "2") ? d.CELL_SERIES : "2";
+      var cfgS = d.CFG_CELL_SERIES === "1" ? "手动 1S" : (d.CFG_CELL_SERIES === "2" ? "手动 2S" : "自动");
+      csPill.className = "mini-tag " + (effS === "1" ? "blue" : "green");
+      csPill.textContent = "生效 " + effS + "S · " + cfgS;
+    }
 
     // 内核钩子开关：绑定配置意图 + 独立徽标显示内核实时状态
     var cfgLadderOn = d.CFG_LADDER_HOOK_ENABLE === "1";
@@ -1081,13 +1201,15 @@
       renderKvTwoLine($("battSoh"), capText || "—", "");
     }
 
+    var pol = getPolicy(d);
+    var warmC = (pol.warmTarget / 10).toFixed(1);
     var ws = parseWarmStat(d);
     if (!ctx.hookLoaded) {
       renderKvTwoLine($("warmState"), "未加载", "");
     } else if (ws.valid && !ws.uOk && !ws.pOk) {
       renderKvTwoLine($("warmState"), "探针未注册", "见 dmesg");
     } else if (d.WARM_HOOK === "1") {
-      var wMain = (ws.uAct || ws.pAct) ? "生效中 (50.0°C)" : "已开启 · 等待触发";
+      var wMain = (ws.uAct || ws.pAct) ? ("生效中 (" + warmC + "°C)") : "已开启 · 等待触发";
       var wSub = "";
       if (ws.uAct && ws.pAct) {
         wSub = "UFCS/PPS · 改写 " + ws.patched + " 次";
@@ -1154,13 +1276,15 @@
     d.CFG_UFCS_ENABLE = d.CFG_UFCS_ENABLE === "0" ? "0" : "1";
     d.CFG_VOOC_ENABLE = d.CFG_VOOC_ENABLE === "0" ? "0" : "1";
     d.CFG_PPS_ENABLE  = d.CFG_PPS_ENABLE  === "0" ? "0" : "1";
-    d.CFG_TIMER_RESET_ENABLE = d.CFG_TIMER_RESET_ENABLE === "1" ? "1" : "0";
-    d.CFG_FULL_HOOK_ENABLE   = d.CFG_FULL_HOOK_ENABLE   === "1" ? "1" : "0";
+    d.CFG_TIMER_RESET_ENABLE = d.CFG_TIMER_RESET_ENABLE === "0" ? "0" : "1";
+    d.CFG_FULL_HOOK_ENABLE   = d.CFG_FULL_HOOK_ENABLE   === "0" ? "0" : "1";
     d.CFG_LADDER_HOOK_ENABLE = d.CFG_LADDER_HOOK_ENABLE === "0" ? "0" : "1";
     d.CFG_SHELL_TEMP_INJECT  = d.CFG_SHELL_TEMP_INJECT  === "1" ? "1" : "0";
     d.CFG_BYPASS_FORCE_BUCK  = d.CFG_BYPASS_FORCE_BUCK  === "1" ? "1" : "0";
+    if (d.CFG_CELL_SERIES !== "1" && d.CFG_CELL_SERIES !== "2") d.CFG_CELL_SERIES = "0";
 
     state.status = d;
+    syncPolicyConstraints(d);
     var ctx = {
       isHt: d.CTL_PHASE === "high_temp" || d.HT_HOLD === "1",
       isBypass: d.CTL_PHASE === "bypass" || d.PLC_BYPASS === "1",
@@ -1197,6 +1321,7 @@
     for (var s = 0; s < SWITCH_FIELDS.length; s++) {
       parts.push(valOr(d["CFG_" + SWITCH_FIELDS[s][0]], ""));
     }
+    parts.push(valOr(d.CFG_CELL_SERIES, "0"));
     return parts.join("|");
   }
 
@@ -1223,6 +1348,10 @@
       baseline[sKey] = sVal;
       setSwitch(swId, sVal === 1);
     }
+    var csVal = num(d.CFG_CELL_SERIES, 0);
+    if (csVal !== 1 && csVal !== 2) csVal = 0;
+    baseline.CELL_SERIES = csVal;
+    setSelectedCellSeries(csVal);
     state.formBaseline = baseline;
     syncFsRecoverMax(baseline.WARN_ZONE);
     setDirty(false);
@@ -1243,6 +1372,9 @@
       if (base[sf[0]] !== undefined) {
         setSwitch(sf[1], base[sf[0]] === 1);
       }
+    }
+    if (base.CELL_SERIES !== undefined) {
+      setSelectedCellSeries(base.CELL_SERIES);
     }
     syncFsRecoverMax(base.WARN_ZONE);
     updateCollapsibleBadges();
@@ -1273,6 +1405,10 @@
       if (kvMap.hasOwnProperty(sf[0])) {
         state.formBaseline[sf[0]] = num(kvMap[sf[0]], sf[2]) === 1 ? 1 : 0;
       }
+    }
+    if (kvMap.hasOwnProperty("CELL_SERIES")) {
+      var cs = num(kvMap.CELL_SERIES, 0);
+      state.formBaseline.CELL_SERIES = (cs === 1 || cs === 2) ? cs : 0;
     }
     if (kvMap.hasOwnProperty("WARN_ZONE")) {
       syncFsRecoverMax(state.formBaseline.WARN_ZONE);
@@ -1317,6 +1453,9 @@
       if (base[sf[0]] === undefined) continue;
       var curSw = isSwitchOn(sf[1]) ? 1 : 0;
       if (curSw !== base[sf[0]]) return true;
+    }
+    if (base.CELL_SERIES !== undefined && getSelectedCellSeries() !== base.CELL_SERIES) {
+      return true;
     }
     return false;
   }
@@ -2680,6 +2819,8 @@
 
     function handleProtoSwitchClick(switchId) {
       if (!state.status) return;
+      var el = $(switchId);
+      if (el && el.disabled) return;
       var nextOn = !isSwitchOn(switchId);
       if (!nextOn) {
         var uAfter = switchId === "ufcsSwitch" ? false : isSwitchOn("ufcsSwitch");
@@ -2698,24 +2839,33 @@
     onEl("ppsSwitch", "click", function () { handleProtoSwitchClick("ppsSwitch"); });
     onEl("timerResetSwitch", "click", function () { togglePendingSwitch("timerResetSwitch"); });
     onEl("shellInjectSwitch", "click", function () {
-      if (!state.status || state.status.SHELL_INJECT_NODE_OK === "0") return;
+      if (!state.status || state.status.CAPS_SHELL_INJECT === "0" || state.status.SHELL_INJECT_NODE_OK === "0") return;
       togglePendingSwitch("shellInjectSwitch");
     });
     onEl("bypassBuckSwitch", "click", function () {
-      if (!state.status || state.status.PLC_FORCE_BUCK_NODE_OK === "0") return;
+      if (!state.status || state.status.CAPS_PLC_BUCK === "0" || state.status.PLC_FORCE_BUCK_NODE_OK === "0") return;
       togglePendingSwitch("bypassBuckSwitch");
+    });
+    onEl("cellSeriesGroup", "click", function (e) {
+      if (!state.status) return;
+      var btn = e.target && e.target.closest ? e.target.closest(".chip-btn[data-cell-series]") : null;
+      if (!btn) return;
+      var v = num(btn.getAttribute("data-cell-series"), 0);
+      setSelectedCellSeries(v);
+      setDirty(isFormDirty());
     });
     onEl("ladderSwitch", "click", function () {
       if (!state.status || state.status.HOOK_LOADED !== "1") return;
+      var pol = getPolicy(state.status);
       var curOn = isSwitchOn("ladderSwitch");
-      var curPpsSp = num($("inPpsSetpoint") ? $("inPpsSetpoint").value : "", num(state.status.CFG_PPS_SETPOINT, 4550));
-      if (curOn && curPpsSp > 4490) {
+      var curPpsSp = num($("inPpsSetpoint") ? $("inPpsSetpoint").value : "", num(state.status.CFG_PPS_SETPOINT, pol.fvDefault - 10));
+      if (curOn && curPpsSp > pol.ppsValMax) {
         setSwitch("ladderSwitch", false);
         if (state.hvUnlocked && $("inPpsSetpoint")) {
-          $("inPpsSetpoint").value = "4480";
-          toast("已同步将待保存的 PPS_SETPOINT 降至 4480mV，点击应用生效");
+          $("inPpsSetpoint").value = String(pol.ppsClamp);
+          toast("已同步将待保存的 PPS_SETPOINT 降至 " + pol.ppsClamp + "mV，点击应用生效");
         } else {
-          toast("关闭阶梯钩子时请同时解锁并将 PPS_SETPOINT 降至 ≤4490mV 后点击应用");
+          toast("关闭阶梯钩子时请同时解锁并将 PPS_SETPOINT 降至 ≤" + pol.ppsValMax + "mV 后点击应用");
         }
         setDirty(isFormDirty());
         return;
@@ -2886,14 +3036,26 @@
         }
       }
 
+      var csCur = getSelectedCellSeries();
+      vals.CELL_SERIES = csCur;
+      var csBase = base.CELL_SERIES !== undefined ? base.CELL_SERIES : 0;
+      if (csCur !== csBase) {
+        pairs.push("CELL_SERIES=" + csCur);
+      }
+
       if (vals.UFCS_ENABLE === 0 && vals.VOOC_ENABLE === 0 && vals.PPS_ENABLE === 0) {
         toast("至少保留一种快充协议，不能同时关闭 UFCS / VOOC / PPS");
         return;
       }
 
-      // 完整跨键预校验（与 src/rust/config.rs Config::validate 一致）
+      var pol = getPolicy(state.status);
+      // 完整跨键预校验（与 src/rust/config.rs Config::validate_for 一致）
       if (vals.ENGAGE_RESUME_TEMP >= vals.ENGAGE_MAX_TEMP) {
         toast("恢复阈值 RESUME_TEMP 必须小于退回阈值 MAX_TEMP");
+        return;
+      }
+      if (vals.ENGAGE_MAX_TEMP > pol.engageMaxTemp) {
+        toast("退回阈值 MAX_TEMP 不能大于当前机型上限 " + (pol.engageMaxTemp / 10).toFixed(1) + "°C");
         return;
       }
       if (vals.WARN_ZONE >= vals.STOP_ZONE) {
@@ -2924,8 +3086,8 @@
         toast("解锁电压 FAILSAFE_RECOVER_MV (" + vals.FAILSAFE_RECOVER_MV + "mV) 不能大于慢升区 WARN_ZONE (" + vals.WARN_ZONE + "mV)");
         return;
       }
-      if (vals.LADDER_HOOK_ENABLE === 0 && vals.PPS_SETPOINT > 4490) {
-        toast("阶梯钩子关闭时 PPS_SETPOINT (" + vals.PPS_SETPOINT + "mV) 不能大于 4490mV");
+      if (vals.LADDER_HOOK_ENABLE === 0 && vals.PPS_SETPOINT > pol.ppsValMax) {
+        toast("阶梯钩子关闭时 PPS_SETPOINT (" + vals.PPS_SETPOINT + "mV) 不能大于 " + pol.ppsValMax + "mV");
         return;
       }
 

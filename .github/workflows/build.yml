@@ -289,13 +289,50 @@ jobs:
           done
           ls -lh 产物/cvchg/bin/ 产物/cvchg/bin/ko/
 
-          # Verify required production KMIs exist
-          for req in 6.6-android15-8-4k.ko 6.12-android16-6-4k.ko 6.12-android16-5-4k.ko; do
-            test -f "产物/cvchg/bin/ko/$req" || {
-              echo "::error::Missing required production KMI module: $req"
-              exit 1
-            }
+          # Verify required production KMIs exist and report full production + experimental KMI matrix status
+          PROD_KMIS=(6.6-android15-8-4k 6.12-android16-6-4k 6.12-android16-5-4k)
+          EXP_KMIS=(6.1-android14-11-4k 6.18-android17-5-4k)
+
+          REPORT_FILE="产物/KMI_MATRIX_REPORT.md"
+          {
+            echo "| KMI | 分级 | 状态 | 文件大小 |"
+            echo "| :--- | :--- | :--- | :--- |"
+          } > "$REPORT_FILE"
+
+          MISSING_PROD=0
+          for kmi in "${PROD_KMIS[@]}"; do
+            f="产物/cvchg/bin/ko/${kmi}.ko"
+            if [ -f "$f" ]; then
+              sz="$(stat -c%s "$f") B"
+              echo "| \`${kmi}.ko\` | Production | Included | ${sz} |" >> "$REPORT_FILE"
+            else
+              echo "| \`${kmi}.ko\` | Production | **MISSING** | - |" >> "$REPORT_FILE"
+              echo "::error::Missing required production KMI module: ${kmi}.ko"
+              MISSING_PROD=1
+            fi
           done
+
+          for kmi in "${EXP_KMIS[@]}"; do
+            f="产物/cvchg/bin/ko/${kmi}.ko"
+            if [ -f "$f" ]; then
+              sz="$(stat -c%s "$f") B"
+              echo "| \`${kmi}.ko\` | Experimental | Included | ${sz} |" >> "$REPORT_FILE"
+            else
+              echo "| \`${kmi}.ko\` | Experimental | Missing (userspace fallback) | - |" >> "$REPORT_FILE"
+              echo "::warning::Experimental KMI module not included in this build: ${kmi}.ko"
+            fi
+          done
+
+          echo "== Universal KMI Matrix Summary =="
+          cat "$REPORT_FILE"
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            {
+              echo "### Universal KMI Matrix Summary"
+              cat "$REPORT_FILE"
+              echo ""
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          [ "$MISSING_PROD" -eq 0 ] || exit 1
 
       - name: Run full packaging & ELF/CRC/mksh/JS gates
         run: |
@@ -325,12 +362,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}"
-          KO_LIST=$(ls 产物/cvchg/bin/ko/*.ko | xargs -n1 basename | sed 's/^/- `/' | sed 's/$/`/')
+          KMI_REPORT="$(cat 产物/KMI_MATRIX_REPORT.md)"
           cat > release_notes.md <<EOF
           ## cvchg ${TAG} — 欧加系多机型 Rust 统一恒压充电控制模块（多 KMI 通用版）
 
-          ### 内置 GKI KMI 内核模块矩阵
-          ${KO_LIST}
+          ### 内置 GKI KMI 内核模块矩阵（含实验性 6.1 / 6.18 收录状态）
+          ${KMI_REPORT}
 
           开机由 Rust 守护进程按 \`/proc/sys/kernel/osrelease\` 自动路由匹配对应 KMI 模块（附一次性 \`.ko_insmod_pending\` 崩溃防循环守卫），未收录 KMI 或大版本 OTA 空窗期自动无痛降级纯用户态。
 

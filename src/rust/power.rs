@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Power-to-current cap calculation for UFCS(15) and PPS(8) on OnePlus 13 (PJZ110).
+// Power-to-current cap calculation for UFCS(15) and PPS(8) across Oplus-stack devices.
 // Architecture inspired by mingzun09/op13-cvchg (GPL-2.0-only).
 
 use crate::sys::{read_adapter_imax, SysEnv, UFCS_CAP_MAX};
@@ -55,18 +55,17 @@ pub fn proto_max_cap(chgtype: i64, cap_max: i64, pps_cap_max: i64) -> i64 {
     m
 }
 
-/// Compute effective current cap for the active protocol with optional topology scaling.
+/// Compute effective 11V-bus current cap for the active protocol.
 /// Guardrail for UFCS(15): clamps by ADAPTER_IMAX_VOTER (<=100W: any positive vote;
 /// above 100W: votes >9100 mA to avoid stale 100W DT caps pinning 120W/150W adapters)
 /// and hard-caps at UFCS_CAP_MAX (13700 mA).
-pub fn cap_for_proto_scaled(
+pub fn cap_for_proto_with_imax(
     chgtype: i64,
     adp_mw: i64,
     cpa_mw: i64,
     cap_max: i64,
     pps_cap_max: i64,
     adapter_imax: i64,
-    scale: (i64, i64),
 ) -> Option<ProtoCap> {
     let max_cap_ma = proto_max_cap(chgtype, cap_max, pps_cap_max);
     if adp_mw <= 0 || cpa_mw <= 0 {
@@ -74,10 +73,6 @@ pub fn cap_for_proto_scaled(
     }
     let power_mw = adp_mw.min(cpa_mw);
     let mut cap = cap_from_power(power_mw);
-    let (scale_num, scale_den) = scale;
-    if scale_num > 0 && scale_den > 0 && scale_num != scale_den {
-        cap = cap.saturating_mul(scale_num) / scale_den;
-    }
     if cap > max_cap_ma {
         cap = max_cap_ma;
     }
@@ -102,25 +97,6 @@ pub fn cap_for_proto_scaled(
     } else {
         None
     }
-}
-
-pub fn cap_for_proto_with_imax(
-    chgtype: i64,
-    adp_mw: i64,
-    cpa_mw: i64,
-    cap_max: i64,
-    pps_cap_max: i64,
-    adapter_imax: i64,
-) -> Option<ProtoCap> {
-    cap_for_proto_scaled(
-        chgtype,
-        adp_mw,
-        cpa_mw,
-        cap_max,
-        pps_cap_max,
-        adapter_imax,
-        (1, 1),
-    )
 }
 
 pub fn cap_for_proto(

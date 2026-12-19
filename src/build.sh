@@ -209,12 +209,55 @@ PY
 infer_tm_size_for_kmi() {
     local bn="$1"
     case "$bn" in
-        6.1-*.ko) echo "0x440" ;;
-        6.6-*.ko) echo "0x600" ;;
-        6.12-*.ko) echo "0x640" ;;
-        6.18-*.ko) echo "0x680" ;;
+        6.1-*.ko|6.1.*) echo "0x440" ;;
+        6.6-*.ko|6.6.*) echo "0x600" ;;
+        6.12-*.ko|6.12.*) echo "0x640" ;;
+        6.18-*.ko|6.18.*) echo "0x680" ;;
         *) echo "0" ;;
     esac
+}
+
+infer_tm_size_from_ko() {
+    local ko_path="$1"
+    local vm=""
+    if command -v modinfo >/dev/null 2>&1; then
+        vm="$(modinfo -F vermagic "$ko_path" 2>/dev/null | awk '{print $1}')"
+    fi
+    if [ -z "$vm" ] && { command -v "$PYTHON_ELF" >/dev/null 2>&1 || [ -x "$PYTHON_ELF" ]; }; then
+        vm="$("$PYTHON_ELF" - "$ko_path" <<'PY' 2>/dev/null || true
+import sys
+from elftools.elf.elffile import ELFFile
+with open(sys.argv[1], 'rb') as f:
+    sec = ELFFile(f).get_section_by_name('.modinfo')
+    if sec is not None:
+        for ent in sec.data().split(b'\0'):
+            if ent.startswith(b'vermagic='):
+                print(ent[9:].decode('utf-8', errors='replace').split()[0])
+                break
+PY
+)"
+    fi
+    if [ -n "$vm" ]; then
+        infer_tm_size_for_kmi "$vm"
+    else
+        echo "0"
+    fi
+}
+
+verify_version_consistency() {
+    local cargo_ver sys_ver prop_ver
+    cargo_ver="$(awk -F'"' '/^version[[:space:]]*=/{print "v"$2; exit}' "$REPO_ROOT/Cargo.toml" 2>/dev/null | tr -d '\r[:space:]')"
+    sys_ver="$(awk -F'"' '/pub const MODULE_VERSION/{print $2; exit}' "$REPO_ROOT/src/rust/sys.rs" 2>/dev/null | tr -d '\r[:space:]')"
+    prop_ver="$(awk -F= '$1=="version"{print $2; exit}' "$MODPKG/module.prop" 2>/dev/null | tr -d '\r[:space:]')"
+    if [ -z "$cargo_ver" ] || [ -z "$sys_ver" ] || [ -z "$prop_ver" ]; then
+        echo "错误: 版本号解析失败 (Cargo.toml=$cargo_ver sys.rs=$sys_ver module.prop=$prop_ver)" >&2
+        exit 1
+    fi
+    if [ "$cargo_ver" != "$sys_ver" ] || [ "$cargo_ver" != "$prop_ver" ]; then
+        echo "错误: 版本号不一致! Cargo.toml=$cargo_ver  src/rust/sys.rs=$sys_ver  module.prop=$prop_ver" >&2
+        exit 1
+    fi
+    echo "-- 版本一致性校验 OK: $prop_ver (Cargo.toml == sys.rs == module.prop) --"
 }
 
 verify_rust_bin() {
@@ -237,6 +280,7 @@ build_rust_bin() {
         echo "错误: 未找到 cargo，请先安装 Rust 工具链" >&2
         exit 1
     }
+    verify_version_consistency
     echo "== 构建与测试 Rust 统一主控 (cvchg) =="
     cd "$REPO_ROOT"
     cargo test --locked
@@ -337,6 +381,7 @@ fi
 if [ "$DO_PACK" = "1" ]; then
     [ -d "$MODPKG" ] || { echo "找不到模块目录: $MODPKG" >&2; exit 2; }
     [ -x /usr/bin/zip ] || { echo "找不到 /usr/bin/zip" >&2; exit 2; }
+    verify_version_consistency
     verify_rust_bin "$MODPKG/bin/cvchg"
 
     KO_VERIFIED=0
@@ -350,7 +395,8 @@ if [ "$DO_PACK" = "1" ]; then
         done
     fi
     if [ -f "$MODPKG/bin/cvchg.ko" ]; then
-        verify_ko_elf "$MODPKG/bin/cvchg.ko" "0x600" "" ""
+        exp_tm="$(infer_tm_size_from_ko "$MODPKG/bin/cvchg.ko")"
+        verify_ko_elf "$MODPKG/bin/cvchg.ko" "$exp_tm" "" ""
         if [ -f "$OUT/cvchg.ko" ]; then
             cmp -s "$OUT/cvchg.ko" "$MODPKG/bin/cvchg.ko" || { echo "错误: 产物/cvchg.ko 与 产物/cvchg/bin/cvchg.ko 不一致，拒绝打包" >&2; exit 1; }
         fi

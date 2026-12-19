@@ -4,7 +4,7 @@
 
 不刷分区、不改 `dtbo`、不修改原厂 `oplus_chg_v2.ko` 镜像文件：通过 **用户态 `/proc/oplus-votable` 恒压与闭环温控控制器 + 运行期可逆内核辅助模块 `cvchg.ko`**，在运行期接管 **UFCS（`15`）与 PPS（`8`）**；**SVOOC（`14`）与 PD（`6`）旁路交还原厂**。停用、卸载、开启系统旁路充电（PLC）或触发 `>= 50.0°C` 高温退回时无残留交还原厂（电芯过压红线 `FAILSAFE=4575 mV` 锁存除外）。
 
-> 模块使用、完整 44 项配置说明与操作指南见：[产物/cvchg/README.md](产物/cvchg/README.md)
+> 模块使用、完整 46 项配置说明与操作指南见：[产物/cvchg/README.md](产物/cvchg/README.md)
 
 ---
 
@@ -20,7 +20,7 @@
 ├── src/                        源码（构建唯一输入）
 │   ├── cvchg.c                 内核辅助模块源码（full_hook + ladder_hook + warm_hook + pdo_hook）
 │   ├── cvchg.symvers           内核导出符号 CRC 表（modpost 强校验）
-│   ├── rust/                   Rust 统一主控源码（main/device/sys/config/power/netlink/control/service/webui）
+│   ├── rust/                   Rust 统一主控源码（main/units/device/sys/config/power/netlink/control/{mod,arbiter,thresholds,thermal,pid}/service/webui）
 │   ├── legacy-shell/           v1.24.5 旧版 Shell + charger_wait.c 历史归档（只读留档，不参与打包）
 │   └── build.sh                唯一编译、测试与打包入口（支持单机与多 KMI）
 ├── 产物/
@@ -37,7 +37,7 @@
 │   │   │   ├── cvchg.ko        本地单 KMI 预编译内核模块（0644）
 │   │   │   ├── ko/<kmi>.ko     云端多 KMI 内核模块目录（按 `uname -r` 动态路由）
 │   │   │   └── webui.sh        命令行兼容薄包装 -> exec bin/cvchg webui
-│   │   └── webroot/            MIUIX 风格三页 WebUI（ksu.spawn 真异步 + 0ms 乐观开关）
+│   │   └── webroot/            COUI 液态玻璃风格三页 WebUI（ksu.spawn 真异步 + 策略/能力自适应）
 │   └── cvchg.ko                顶层编译产物副本
 ├── 归档/
 │   └── lcffix-legacy/lcffix.c  早期 LCF 修复内核模块历史源码归档（不参与当前构建）
@@ -74,11 +74,12 @@
 
 打包门禁强制检查：
 
-1. `readelf` 校验 `产物/cvchg/bin/cvchg` 为 AArch64 纯静态可执行文件（不含 `PT_INTERP`）；
-2. `pyelftools` 校验 `cvchg.ko` 的 `__versions` 节完整（非空、64 字节对齐、全部 CRC 非零）且 `.gnu.linkonce.this_module` 大小为 `0x600`；
-3. 若存在顶层 `产物/cvchg.ko`，校验其与 `产物/cvchg/bin/cvchg.ko` 字节一致；
-4. 对模块内全部 5 个薄包装 `.sh` 脚本执行 `mksh -n`（宿主机无 `mksh` 时回退 `sh -n` 并警告）；若存在 `node`，同时执行 `node -c webroot/app.js`；
-5. 打包时排除 `logs` / `logs/*` / `*.bak` / `*.swp`，生成的 `产物/*.zip` 已被 `.gitignore` 忽略。
+1. 校验 `Cargo.toml`、`src/rust/sys.rs` 与 `产物/cvchg/module.prop` 三处版本号完全一致；
+2. `readelf` 校验 `产物/cvchg/bin/cvchg` 为 AArch64 纯静态可执行文件（不含 `PT_INTERP`）；
+3. `pyelftools` 校验全部内置 `.ko` 的 `__versions` / `__version_ext_crcs` 节完整（非空、全部 CRC 非零）且 `.gnu.linkonce.this_module` 大小匹配对应 GKI 世代（`6.1=0x440`、`6.6=0x600`、`6.12=0x640`、`6.18=0x680`）；
+4. 若存在顶层 `产物/cvchg.ko`，校验其与 `产物/cvchg/bin/cvchg.ko` 字节一致；
+5. 对模块内全部 5 个薄包装 `.sh` 脚本执行 `mksh -n`（宿主机无 `mksh` 时回退 `sh -n` 并警告）；若存在 `node`，同时执行 `node -c webroot/app.js`；
+6. 打包时排除 `logs` / `logs/*` / `*.bak` / `*.swp`，生成的 `产物/*.zip` 已被 `.gitignore` 忽略。
 
 ---
 
@@ -117,7 +118,7 @@
 
 - **零轮询插电等待（[src/rust/netlink.rs](src/rust/netlink.rs) → `bin/cvchg wait`）**：直接绑定 `AF_NETLINK` / `NETLINK_KOBJECT_UEVENT` 并复核 `/sys/class/power_supply/usb/online`，未插电时阻塞在 `recvfrom()` 上几乎零 CPU 占用（历史 C 版 `charger_wait.c` 归档于 `src/legacy-shell/`）。
 - **守护与生命周期（[src/rust/service.rs](src/rust/service.rs) + 薄包装 `.sh`）**：直接解析 `/proc/<pid>/{stat,cmdline}` 进程树 + 原子 `.service.lock` 防双开、`.ko_insmod_pending` 防开机 `insmod` 崩溃循环、`cvchg.log` 按 512KB 轮转并保留 3 份；`.csv`/`.csv.gz` 永久保留；覆盖升级自动保留 `cvchg.conf` 与 `logs/`；卸载自动停服、清钩子、还原壳温、`rmmod cvchg` 并释放全部节点。
-- **WebUI（[src/rust/webui.rs](src/rust/webui.rs) + `webroot/`）**：MIUIX 三页 WebUI（总览、调参、诊断）采用 `window.ksu.spawn` 真异步直调 `bin/cvchg webui`、8 个开关 0ms 乐观翻色、无坍缩原地刷新与一键同帧主题切换，全链路毫秒级响应。
+- **WebUI（[src/rust/webui.rs](src/rust/webui.rs) + `webroot/`）**：COUI 液态玻璃三页 WebUI（总览、调参、诊断）采用 `window.ksu.spawn` 真异步直调 `bin/cvchg webui`，由后端统一下发 `POLICY_*` 与 `CAPS_*` 实现跨机型零硬编码适配、1S/2S 口径区分、无坍缩原地刷新与一键同帧主题切换。
 
 ---
 
@@ -135,7 +136,7 @@
 2. **64 位整数与单调时间差**：Rust 主控统一使用 64 位整数与 `now_ms()`（读 `/proc/uptime`）`saturating_sub` 差值比较，彻底消除旧版 32 位 `mksh` 整数溢出和分词风险；本地时区由 `localtime_r` + Android `date +%z` 一次性缓存自适配。
 3. **1S / 2S 串联电池口径**：配置中的所有电压阈值均为**单芯 mV**（如一加 13 为 `4560 mV`），由 [src/rust/device.rs](src/rust/device.rs) 按已标定 Profile 或 `power_supply/battery/voltage_max_design` 自动识别 1S/2S（亦支持 `CELL_SERIES=1|2` 覆盖），实时整包功率与 CSV 积分均按 `CELL_SERIES × vbat × ibat` 计算；未收录机型首启按原厂 `fv_mv` 自动生成保守电压护栏。
 4. **内核 `bool` 参数回读为 `Y`/`N`**：`/sys/module/cvchg/parameters/full_hook` 等节点写入接受 `0`/`1`，但读回为 `Y`/`N`，状态比对前须归一化。
-5. **跨平台/跨代内核加固**：`cvchg.c` 已支持 `oplus_chg_v2:` 前缀回退、`desc+{0x38,0x40,0x48,0x30}` 锚点多偏移探测与 `row[0] <= 22000` 校验；单二进制由 `./src/build.sh --rust` 产出并内置 18 组离线单元/集成测试。
+5. **跨平台/跨代内核加固**：`cvchg.c` 恪守 11 符号零新增，支持 `oplus_chg_v2:` 前缀回退、`desc+{0x38,0x40,0x48,0x30}` 锚点多偏移探测、双向 `ladder_vbat` 热更新与 15 列向后兼容 `warm_stat`；单二进制由 `./src/build.sh --rust` 产出并内置完整多机型/仲裁器/WebUI 离线单元与回归测试套件。
 
 ---
 

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// cvchg — OnePlus 13 (PJZ110) multi-protocol constant-voltage charging controller (Rust).
+// cvchg — Oplus-family multi-device constant-voltage charging controller (Rust).
 // Architecture inspired by mingzun09/op13-cvchg (GPL-2.0-only).
 
 mod config;
@@ -141,7 +141,7 @@ mod tests {
         SysEnvOverrides, CONTROL_VOT_NODES, PROTO_DISABLE_NODES, VOT_NODES,
     };
     use crate::units::{BusMa, CellMa, CellMv, CellSeries, Temp01C};
-    use crate::webui::{dispatch_webui, validate_csv_name};
+    use crate::webui::{dispatch_webui, read_ht_active_fast, validate_csv_name};
     use std::collections::HashMap;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
@@ -1811,7 +1811,24 @@ mod tests {
             "PLC_FORCE_BUCK_NODE_OK=1\n",
             "PLC_FORCE_BUCK_ACTIVE=0\n",
         );
-        let expected_full = format!("{}{}", expected_prefix, cfg.emit_cfg_kv());
+        let expected_suffix = concat!(
+            "POLICY_FV_DEFAULT=4560\n",
+            "POLICY_PPS_CLAMP_MV=4480\n",
+            "POLICY_PPS_VALIDATE_MAX_MV=4490\n",
+            "POLICY_PPS_CAP_MAX=5000\n",
+            "POLICY_WARM_TARGET=500\n",
+            "POLICY_OVER_HIGH=510\n",
+            "POLICY_ENGAGE_MAX_TEMP=500\n",
+            "POLICY_TERM_CURR_SCOPE=bus_11v\n",
+            "CAPS_UFCS=1\n",
+            "CAPS_PPS=1\n",
+            "CAPS_UFCS_DISABLE=1\n",
+            "CAPS_VOOC_DISABLE=1\n",
+            "CAPS_PPS_DISABLE=1\n",
+            "CAPS_SHELL_INJECT=1\n",
+            "CAPS_PLC_BUCK=1\n",
+        );
+        let expected_full = format!("{}{}{}", expected_prefix, cfg.emit_cfg_kv(), expected_suffix);
         assert_eq!(status, expected_full);
 
         // 4. Unified template & check-conf pass cleanly on OP13
@@ -2913,12 +2930,27 @@ PPS_CURR: BTB_TEMP_OVER_VOTER:\t\t\ten=1 v=0\n";
         let mut ctl = Controller::new(env.clone());
         assert_eq!(ctl.test_policy().cell_series, CellSeries::S2);
 
-        // 1. Hot-reload CELL_SERIES=0 -> CELL_SERIES=1 updates controller policy & eff
+        // 1. Hot-reload CELL_SERIES=0 -> CELL_SERIES=1 updates controller policy, eff, resets peak & resyncs gauge
+        {
+            let (batt, _, gauge, _, _, _, _, _) = ctl.test_state_mut();
+            batt.charge_type = 15;
+            batt.vbat_mv = 4300;
+            batt.ibat_ma = 6000;
+            batt.wired_vbus_mv = 10_000;
+            gauge.update_sample(CellMv(4300), CellMa(6000), CellSeries::S2, true, 1000);
+            assert_eq!(gauge.last_ibus, BusMa(6000));
+        }
         std::thread::sleep(std::time::Duration::from_millis(15));
         assert!(conf_update_keys(&env, &["CELL_SERIES=1".to_string()], false));
         ctl.reload_conf_if_changed();
         assert_eq!(ctl.test_policy().cell_series, CellSeries::S1);
         assert_eq!(ctl.test_policy().cell_series_source, "conf");
+        {
+            let (_, _, gauge, _, _, _, _, _) = ctl.test_state_mut();
+            // Resynced to 1S high-V CP bus scale (6000/2 = 3000mA) with di_ibus=0
+            assert_eq!(gauge.last_ibus, BusMa(3000));
+            assert_eq!(gauge.di_ibus, 0);
+        }
 
         // 2. Direct PROTO_SWITCH (UFCS 15 -> PPS 8) clears UFCS_CURR, resets PID/gauge state & re-initializes PPS target
         assert!(set_disable_node(&env, "UFCS_CURR", 1));
@@ -2967,6 +2999,179 @@ PPS_CURR: BTB_TEMP_OVER_VOTER:\t\t\ten=1 v=0\n";
         }
 
         ctl.test_disarm_cleanup();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_phase4_status_policy_caps_mt6993_3a_and_trimmed() {
+        let (base, env) = make_temp_env("p4_policy_caps");
+
+        // 1. MT6993 (PLG110, OVER_HIGH=500, 1S, 4550mV) with 15-col warm_stat
+        fs::write(env.device_model_cache_file(), "PLG110\n").unwrap();
+        fs::write(
+            env.cvchg_param_dir.join("warm_stat"),
+            "1 1 1 440 1 1 1 440 50 2 0 495 500 495 500\n",
+        )
+        .unwrap();
+        // Lower user ENGAGE_MAX_TEMP to 460 -> POLICY_ENGAGE_MAX_TEMP must still expose device/kernel ceiling 495
+        let (rc_set, set_out) = dispatch_webui(
+            &env,
+            &[
+                "set_conf".into(),
+                "ENGAGE_MAX_TEMP=460".into(),
+                "ENGAGE_RESUME_TEMP=440".into(),
+                "FULL_HOOK_MAX_TEMP=460".into(),
+            ],
+        );
+        assert_eq!(rc_set, 0, "{}", set_out);
+        let (rc, st) = dispatch_webui(&env, &["status".into()]);
+        assert_eq!(rc, 0);
+        assert!(st.contains("POLICY_FV_DEFAULT=4550\n"));
+        assert!(st.contains("POLICY_WARM_TARGET=495\n"));
+        assert!(st.contains("POLICY_OVER_HIGH=500\n"));
+        assert!(st.contains("POLICY_ENGAGE_MAX_TEMP=495\n"));
+        assert!(st.contains("POLICY_TERM_CURR_SCOPE=bus_11v\n"));
+        assert!(st.contains("CFG_ENGAGE_MAX_TEMP=460\n"));
+
+        // 2. 3A low-FV device (PJD110: 4470mV, PPS clamp=4450, validate_max=4460, pps_cap=3000)
+        fs::write(env.device_model_cache_file(), "PJD110\n").unwrap();
+        let _ = fs::remove_file(&env.conf_path);
+        fs::write(
+            env.cvchg_param_dir.join("warm_stat"),
+            "1 1 1 440 1 0 0 0 20 2 0\n",
+        )
+        .unwrap();
+        let (rc2, st2) = dispatch_webui(&env, &["status".into()]);
+        assert_eq!(rc2, 0);
+        assert!(st2.contains("POLICY_FV_DEFAULT=4470\n"));
+        assert!(st2.contains("POLICY_PPS_CLAMP_MV=4450\n"));
+        assert!(st2.contains("POLICY_PPS_VALIDATE_MAX_MV=4460\n"));
+        assert!(st2.contains("POLICY_PPS_CAP_MAX=3000\n"));
+        assert!(st2.contains("POLICY_WARM_TARGET=500\n"));
+        assert!(st2.contains("POLICY_OVER_HIGH=510\n"));
+        assert!(st2.contains("POLICY_ENGAGE_MAX_TEMP=500\n"));
+
+        // 3. Trimmed device missing PPS_CURR, VOOC_DISABLE, shell_back, PLC_FORCE_BUCK
+        fs::remove_dir_all(env.vot_dir.join("PPS_CURR")).unwrap();
+        fs::remove_dir_all(env.vot_dir.join("VOOC_DISABLE")).unwrap();
+        fs::remove_dir_all(env.vot_dir.join("PLC_FORCE_BUCK")).unwrap();
+        fs::remove_dir_all(env.thermal_root.join("thermal_zone42")).unwrap();
+        let _ = fs::remove_file(env.shell_back_cache_file());
+        let (rc3, st3) = dispatch_webui(&env, &["status".into()]);
+        assert_eq!(rc3, 0);
+        assert!(st3.contains("CAPS_UFCS=1\n"));
+        assert!(st3.contains("CAPS_PPS=0\n"));
+        assert!(st3.contains("CAPS_UFCS_DISABLE=1\n"));
+        assert!(st3.contains("CAPS_VOOC_DISABLE=0\n"));
+        assert!(st3.contains("CAPS_PPS_DISABLE=1\n"));
+        assert!(st3.contains("CAPS_SHELL_INJECT=0\n"));
+        assert!(st3.contains("CAPS_PLC_BUCK=0\n"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_phase4_state_ht_fast_path_and_cell_series_webui() {
+        let (base, env) = make_temp_env("p4_state_cs");
+
+        // 1. read_ht_active_fast prefers .state over cvchg.log
+        fs::write(env.log_file(), "[12:00:00] HIGH_TEMP_HOLD temp=500\n").unwrap();
+        fs::write(env.state_file(), "PHASE=engaged\nENGAGED=1\n").unwrap();
+        assert!(!read_ht_active_fast(&env, 99999));
+
+        fs::write(env.log_file(), "[12:00:00] ENGAGE type=15\n").unwrap();
+        fs::write(env.state_file(), "PHASE=high_temp\nENGAGED=0\n").unwrap();
+        assert!(read_ht_active_fast(&env, 99999));
+        assert!(!read_ht_active_fast(&env, 0));
+
+        // Missing .state falls back to cvchg.log
+        fs::remove_file(env.state_file()).unwrap();
+        fs::write(env.log_file(), "[12:00:00] HIGH_TEMP_RELEASE temp=500\n").unwrap();
+        assert!(read_ht_active_fast(&env, 99999));
+
+        // 2. CELL_SERIES read/write via webui set_conf
+        let (rc_set1, out1) = dispatch_webui(&env, &["set_conf".into(), "CELL_SERIES=1".into()]);
+        assert_eq!(rc_set1, 0, "{}", out1);
+        let (rc_st1, st1) = dispatch_webui(&env, &["status".into()]);
+        assert_eq!(rc_st1, 0);
+        assert!(st1.contains("CELL_SERIES=1\n"));
+        assert!(st1.contains("CFG_CELL_SERIES=1\n"));
+
+        let (rc_bad, out_bad) = dispatch_webui(&env, &["set_conf".into(), "CELL_SERIES=3".into()]);
+        assert_ne!(rc_bad, 0);
+        assert!(out_bad.contains("CODE=invalid_value\n"));
+
+        let (rc_set0, _) = dispatch_webui(&env, &["set_conf".into(), "CELL_SERIES=0".into()]);
+        assert_eq!(rc_set0, 0);
+        let (rc_st0, st0) = dispatch_webui(&env, &["status".into()]);
+        assert_eq!(rc_st0, 0);
+        assert!(st0.contains("CELL_SERIES=2\n"));
+        assert!(st0.contains("CFG_CELL_SERIES=0\n"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_phase4_csv_series_metadata_and_prune_cache_reuse() {
+        use std::os::unix::fs::MetadataExt;
+        let (base, env) = make_temp_env("p4_csv_meta_cache");
+
+        // Host is PJZ110 (2S). Write a 1S session CSV with `start series=1S` and a legacy CSV without `series=`.
+        let csv_1s = "\
+epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note\n\
+1700000000,init,,,,,,,start series=1S\n\
+1700000001,50,4000,-5000,350,10000,15,2500,adj=0 err=0 int=0\n\
+1700000061,51,4000,-5000,352,10000,15,2500,adj=0 err=0 int=0\n";
+        fs::write(env.log_dir.join("cvchg-run-1700000000.csv"), csv_1s).unwrap();
+
+        let csv_legacy = "\
+epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note\n\
+1700001000,init,,,,,,,,start\n\
+1700001001,50,4000,-5000,350,10000,15,5000,adj=0 err=0 int=0\n\
+1700001061,51,4000,-5000,352,10000,15,5000,adj=0 err=0 int=0\n";
+        fs::write(env.log_dir.join("cvchg-run-1700001000.csv"), csv_legacy).unwrap();
+
+        // 1S CSV computes 1S power (4V * 5A = 20.0W, 60s => 0.33Wh) even on a 2S host
+        let (rc1, out1) = dispatch_webui(&env, &["csv_read".into(), "cvchg-run-1700000000.csv".into()]);
+        assert_eq!(rc1, 0, "{}", out1);
+        assert!(out1.contains("CELL_SERIES=1\n"), "{}", out1);
+        assert!(out1.contains("PEAK_W=20.0\n"), "{}", out1);
+        assert!(out1.contains("CHARGE_WH=0.33\n"), "{}", out1);
+
+        // Legacy CSV without `series=` falls back to host 2S policy (2 * 4V * 5A = 40.0W, 60s => 0.67Wh)
+        let (rc2, out2) = dispatch_webui(&env, &["csv_read".into(), "cvchg-run-1700001000.csv".into()]);
+        assert_eq!(rc2, 0, "{}", out2);
+        assert!(out2.contains("CELL_SERIES=2\n"), "{}", out2);
+        assert!(out2.contains("PEAK_W=40.0\n"), "{}", out2);
+        assert!(out2.contains("CHARGE_WH=0.67\n"), "{}", out2);
+
+        // cmd_csv_prune_empty reuses .csv_rows.cache for .csv.gz without forking gzip -dc:
+        // Create two non-gzip dummy .csv.gz files; if gzip -dc were invoked, count_csv_rows would return 0
+        // and delete BOTH. With cache hit (`rows=50` vs `rows=1`), only the cached 1-row file is deleted!
+        let gz_keep = env.log_dir.join("cvchg-run-1700002000.csv.gz");
+        let gz_drop = env.log_dir.join("cvchg-run-1700003000.csv.gz");
+        fs::write(&gz_keep, b"not_valid_gzip_keep").unwrap();
+        fs::write(&gz_drop, b"not_valid_gzip_drop").unwrap();
+        let m_keep = fs::metadata(&gz_keep).unwrap();
+        let m_drop = fs::metadata(&gz_drop).unwrap();
+        let cache_body = format!(
+            "cvchg-run-1700002000.csv.gz|{}|{}|50\ncvchg-run-1700003000.csv.gz|{}|{}|1\n",
+            m_keep.len(),
+            m_keep.mtime(),
+            m_drop.len(),
+            m_drop.mtime()
+        );
+        fs::write(env.csv_cache_file(), cache_body).unwrap();
+
+        let (rc_pr, out_pr) = dispatch_webui(&env, &["csv_prune_empty".into()]);
+        assert_eq!(rc_pr, 0, "{}", out_pr);
+        assert!(out_pr.contains("DELETED=1\n"), "{}", out_pr);
+        assert!(gz_keep.is_file(), "cached 50-row gz must be kept without gzip -dc");
+        assert!(!gz_drop.exists(), "cached 1-row gz must be pruned");
+        let updated_cache = fs::read_to_string(env.csv_cache_file()).unwrap();
+        assert!(updated_cache.contains("cvchg-run-1700002000.csv.gz|"));
+        assert!(!updated_cache.contains("cvchg-run-1700003000.csv.gz|"));
+
         let _ = fs::remove_dir_all(&base);
     }
 }

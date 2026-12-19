@@ -92,7 +92,6 @@ pub struct PlatformCaps {
     pub has_cool_down: bool,
     pub has_gauge_update: bool,
     pub has_chg_disable: bool,
-    #[allow(dead_code)]
     pub has_plc_force_buck: bool,
     pub has_shell_back_tz: bool,
 }
@@ -418,8 +417,6 @@ impl DevicePolicy {
             profile: Some(p),
             factory_fv_mv: Some(p.fv_default_mv),
             pps_no_ladder_clamp_mv: p.pps_no_ladder_clamp_mv,
-            current_scale_num: 1,
-            current_scale_den: 1,
         };
         Self::from_resolved(&dev)
     }
@@ -532,7 +529,7 @@ impl DevicePolicy {
     /// Verify strict cross-device voltage protection hierarchy:
     /// `FAILSAFE_RECOVER <= WARN_ZONE < STOP_ZONE < SETPOINT <= VOLT_MAX < HARD_RED < FAILSAFE`,
     /// `FV_DEFAULT >= SETPOINT`, and `PPS_NO_LADDER_CLAMP <= PPS_SETPOINT <= SETPOINT`.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub const fn is_valid_voltage_hierarchy(&self) -> bool {
         self.failsafe_recover.0 <= self.warn_zone.0
             && self.warn_zone.0 < self.stop_zone.0
@@ -558,8 +555,6 @@ pub struct ResolvedDevice {
     pub profile: Option<&'static DeviceProfile>,
     pub factory_fv_mv: Option<i64>,
     pub pps_no_ladder_clamp_mv: i64,
-    pub current_scale_num: i64,
-    pub current_scale_den: i64,
 }
 
 /// Normalize a voltage sysfs reading that may be in uV (>20000) or mV (<=20000) into mV.
@@ -912,9 +907,6 @@ pub fn resolve_device(env: &SysEnv, cell_series_override: u8) -> ResolvedDevice 
         4430
     };
 
-    // All 54 audited QCOM/MTK models use 11V-bus IBUS 1:1 scaling; kept on ResolvedDevice for Phase 1a compatibility.
-    let (current_scale_num, current_scale_den) = (1, 1);
-
     ResolvedDevice {
         model,
         soc_vendor,
@@ -925,8 +917,6 @@ pub fn resolve_device(env: &SysEnv, cell_series_override: u8) -> ResolvedDevice 
         profile,
         factory_fv_mv,
         pps_no_ladder_clamp_mv,
-        current_scale_num,
-        current_scale_den,
     }
 }
 
