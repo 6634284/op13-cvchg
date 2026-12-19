@@ -661,17 +661,26 @@ static u32 puc_rd_u32(const void *src)
 	return v;
 }
 
-/* 写前保存原值（调用方必须已持 puc_lock）；返回 false 表示保存表已满，调用方必须拒绝写入 */
-static bool puc_save_orig_locked(unsigned long addr, u32 orig, u32 patched)
+static struct puc_save *puc_find_saved_locked(unsigned long addr)
 {
 	int i;
 
 	for (i = 0; i < puc_saved_n && i < PUC_MAXSAVE; i++) {
-		if (puc_saved[i].addr == addr) {
-			/* 同一地址再次被抬高（如调高 ladder_vbat）：保留最初 orig，更新 patched */
-			puc_saved[i].patched = patched;
-			return true;
-		}
+		if (puc_saved[i].addr == addr)
+			return &puc_saved[i];
+	}
+	return NULL;
+}
+
+/* 写前保存原值（调用方必须已持 puc_lock）；返回 false 表示保存表已满，调用方必须拒绝写入 */
+static bool puc_save_orig_locked(unsigned long addr, u32 orig, u32 patched)
+{
+	struct puc_save *ent = puc_find_saved_locked(addr);
+
+	if (ent) {
+		/* 同一地址再次更新：保留最初 orig，更新 patched */
+		ent->patched = patched;
+		return true;
 	}
 	/* N6：保存表已满时拒绝写入，绝不"继续改但记不下原值"（否则无法恢复）*/
 	if (puc_saved_n >= PUC_MAXSAVE)
@@ -680,7 +689,7 @@ static bool puc_save_orig_locked(unsigned long addr, u32 orig, u32 patched)
 	puc_saved[puc_saved_n].addr = addr;
 	puc_saved[puc_saved_n].orig = orig;
 	puc_saved[puc_saved_n].patched = patched;
-	puc_saved_n++;
+	WRITE_ONCE(puc_saved_n, puc_saved_n + 1);
 	return true;
 }
 
@@ -705,7 +714,7 @@ static void puc_restore_all_locked(int *restored, int *skipped, unsigned long *f
 		puc_saved[i].addr = 0;
 		done++;
 	}
-	puc_saved_n = 0;
+	WRITE_ONCE(puc_saved_n, 0);
 	*restored = done;
 	*skipped = skip;
 	*first_skip = skip_addr;
@@ -816,8 +825,10 @@ static int puc_pre(struct kprobe *kp, struct pt_regs *regs)
 		pr_info("cvchg: puc num=%u last=[%u %u %u %u]\n",
 			num, row[0], row[1], row[2], row[3]);
 
-	/* 末档抬 target_vbat（解除 curve exit）：二次检查 ladder_hook + 保存原值 + 写入同一把锁 */
-	if (row[1] >= 4000 && want >= 4400 && want > (int)row[1] && want <= 4600) {
+	/* 末档 target_vbat 改写（解除 curve exit，支持已保存槽位 [orig, 4600] 双向热更新）：
+	 * 二次检查 ladder_hook + 保存原值 + 写入同一把锁 */
+	if (row[1] >= 4000 && want >= 4400 && want <= 4600 &&
+	    (want > (int)row[1] || (want < (int)row[1] && READ_ONCE(puc_saved_n) > 0))) {
 		unsigned long a = rows + (unsigned long)(num - 1) * PUC_ROW_SZ + PUC_ROW_VBAT;
 		unsigned long flags;
 		u32 cur_vbat = row[1];
@@ -827,8 +838,19 @@ static int puc_pre(struct kprobe *kp, struct pt_regs *regs)
 		puc_lock(&flags);
 		if (READ_ONCE(ladder_hook) &&
 		    (!atomic_read(&puc_poisoned) || READ_ONCE(ladder_force))) {
+			struct puc_save *ent;
+
 			cur_vbat = puc_rd_u32((const void *)a);
-			if (cur_vbat >= 4000 && want > (int)cur_vbat && want <= 4600) {
+			ent = puc_find_saved_locked(a);
+			if (ent) {
+				if ((cur_vbat == ent->patched || cur_vbat == ent->orig) &&
+				    want >= (int)ent->orig && want <= 4600 &&
+				    want != (int)cur_vbat) {
+					ent->patched = (u32)want;
+					WRITE_ONCE(*(u32 *)a, (u32)want);
+					did_patch = true;
+				}
+			} else if (cur_vbat >= 4000 && want > (int)cur_vbat && want <= 4600) {
 				if (puc_save_orig_locked(a, cur_vbat, (u32)want)) {
 					WRITE_ONCE(*(u32 *)a, (u32)want);
 					did_patch = true;
@@ -954,7 +976,6 @@ struct warm_slot {
 	unsigned long def_addr;
 	unsigned long nh_addr;
 	s32 orig_def;
-	s32 orig_nh;
 	s32 over_high;
 	s32 target_temp;
 	bool captured;
@@ -1612,7 +1633,6 @@ static int warm_apply_slot_locked(struct warm_slot *s, unsigned long def_a,
 		s->def_addr    = def_a;
 		s->nh_addr     = nh_a;
 		s->orig_def    = v_def;
-		s->orig_nh     = v_nh;
 		s->over_high   = v_hi;
 		s->target_temp = tgt;
 		s->captured    = true;
@@ -1702,15 +1722,22 @@ static void warm_handle(int slot_idx, unsigned long base, int nh_off, int def_of
 
 	atomic_inc(&warm_calls);
 
-	/* 热路径快速短路：已捕获且激活且地址一致 */
-	if (READ_ONCE(s->active) && READ_ONCE(s->captured))
-		return;
-
 	def_a = base + (unsigned long)def_off;
 	nh_a  = base + (unsigned long)nh_off;
 	if (!kaddr_valid(def_a) || (def_a & 3) || !kaddr_valid(nh_a) || (nh_a & 3)) {
 		atomic_inc(&warm_skipped);
 		return;
+	}
+
+	/* 热路径免锁快速短路：已捕获且激活、地址一致且 default 仍等于 target_temp；
+	 * 若内核在温区边界改写了 default_nh_temp，则穿透进锁内由 warm_apply_slot_locked() 自愈回写。 */
+	if (READ_ONCE(s->active) && READ_ONCE(s->captured)) {
+		unsigned long cap_def = READ_ONCE(s->def_addr);
+		s32 cap_tgt = READ_ONCE(s->target_temp);
+
+		if (cap_def == def_a && READ_ONCE(s->nh_addr) == nh_a &&
+		    (s32)puc_rd_u32((const void *)cap_def) == cap_tgt)
+			return;
 	}
 
 	warm_lock(&flags);
@@ -1775,6 +1802,8 @@ static int warm_hook_set(const char *val, const struct kernel_param *kp)
 {
 	int v = 0, ret = kstrtoint(val, 0, &v);
 	int i, done = 0, skip = 0, reapplied = 0;
+	bool reapplied_slot[WARM_SLOT_NUM] = { false, false };
+	s32 reapplied_tgt[WARM_SLOT_NUM] = { 0, 0 };
 	unsigned long flags;
 
 	if (ret)
@@ -1793,6 +1822,8 @@ static int warm_hook_set(const char *val, const struct kernel_param *kp)
 					WRITE_ONCE(*(s32 *)s->def_addr, s->target_temp);
 					WRITE_ONCE(*(s32 *)s->nh_addr, s->target_temp);
 					s->active = true;
+					reapplied_slot[i] = true;
+					reapplied_tgt[i] = s->target_temp;
 					reapplied++;
 				}
 			}
@@ -1800,8 +1831,11 @@ static int warm_hook_set(const char *val, const struct kernel_param *kp)
 		warm_unlock(flags);
 		if (reapplied) {
 			atomic_add(reapplied, &warm_patched);
-			pr_info("cvchg: warm threshold re-applied -> %d (%d slot(s))\n",
-				WARM_TARGET_TEMP, reapplied);
+			for (i = 0; i < WARM_SLOT_NUM; i++) {
+				if (reapplied_slot[i])
+					pr_info("cvchg: warm %s re-applied -> %d\n",
+						warm_slots[i].tag, reapplied_tgt[i]);
+			}
 		}
 	} else {
 		warm_lock(&flags);
@@ -1826,11 +1860,14 @@ static int warm_stat_get(char *buf, const struct kernel_param *kp)
 	int n = 0;
 	int u_ok = (warm_ufcs_mon_ok || warm_ufcs_gw_ok) ? 1 : 0;
 	int p_ok = (warm_pps_mon_ok || warm_pps_ac_ok) ? 1 : 0;
+	bool u_cap = READ_ONCE(warm_slots[WARM_SLOT_UFCS].captured);
+	bool p_cap = READ_ONCE(warm_slots[WARM_SLOT_PPS].captured);
 
-	/* 格式：u_ok u_cap u_act u_orig p_ok p_cap p_act p_orig calls patched skipped */
+	/* 格式（15列，向后兼容前11列）：
+	 * u_ok u_cap u_act u_orig p_ok p_cap p_act p_orig calls patched skipped u_tgt u_hi p_tgt p_hi */
 	n += int_str(buf + n, u_ok);
 	buf[n++] = ' ';
-	n += int_str(buf + n, READ_ONCE(warm_slots[WARM_SLOT_UFCS].captured) ? 1 : 0);
+	n += int_str(buf + n, u_cap ? 1 : 0);
 	buf[n++] = ' ';
 	n += int_str(buf + n, READ_ONCE(warm_slots[WARM_SLOT_UFCS].active) ? 1 : 0);
 	buf[n++] = ' ';
@@ -1838,7 +1875,7 @@ static int warm_stat_get(char *buf, const struct kernel_param *kp)
 	buf[n++] = ' ';
 	n += int_str(buf + n, p_ok);
 	buf[n++] = ' ';
-	n += int_str(buf + n, READ_ONCE(warm_slots[WARM_SLOT_PPS].captured) ? 1 : 0);
+	n += int_str(buf + n, p_cap ? 1 : 0);
 	buf[n++] = ' ';
 	n += int_str(buf + n, READ_ONCE(warm_slots[WARM_SLOT_PPS].active) ? 1 : 0);
 	buf[n++] = ' ';
@@ -1849,13 +1886,23 @@ static int warm_stat_get(char *buf, const struct kernel_param *kp)
 	n += int_str(buf + n, atomic_read(&warm_patched));
 	buf[n++] = ' ';
 	n += int_str(buf + n, atomic_read(&warm_skipped));
+	buf[n++] = ' ';
+	n += int_str(buf + n, u_cap ? READ_ONCE(warm_slots[WARM_SLOT_UFCS].target_temp) : 0);
+	buf[n++] = ' ';
+	n += int_str(buf + n, u_cap ? READ_ONCE(warm_slots[WARM_SLOT_UFCS].over_high) : 0);
+	buf[n++] = ' ';
+	n += int_str(buf + n, p_cap ? READ_ONCE(warm_slots[WARM_SLOT_PPS].target_temp) : 0);
+	buf[n++] = ' ';
+	n += int_str(buf + n, p_cap ? READ_ONCE(warm_slots[WARM_SLOT_PPS].over_high) : 0);
 	buf[n++] = '\n';
 	return n;
 }
 
 static const struct kernel_param_ops warm_stat_ops = { .get = warm_stat_get };
 module_param_cb(warm_stat, &warm_stat_ops, NULL, 0444);
-MODULE_PARM_DESC(warm_stat, "read: u_ok u_cap u_act u_orig p_ok p_cap p_act p_orig calls patched skipped");
+MODULE_PARM_DESC(warm_stat, "read: u_ok u_cap u_act u_orig p_ok p_cap p_act p_orig calls patched skipped u_tgt u_hi p_tgt p_hi");
+
+static bool g_mod_sym_supported;
 
 /* 优先使用模块限定前缀（oplus_chg_v2:sym）防同名 LOCAL 符号撞车，失败时回退无前缀 */
 static int cv_register_kprobe_mod(struct kprobe *kp, const char *mod_sym, const char *plain_sym)
@@ -1865,8 +1912,10 @@ static int cv_register_kprobe_mod(struct kprobe *kp, const char *mod_sym, const 
 	kp->addr = NULL;
 	kp->symbol_name = mod_sym;
 	ret = register_kprobe(kp);
-	if (ret == 0)
+	if (ret == 0) {
+		g_mod_sym_supported = true;
 		return 0;
+	}
 	kp->addr = NULL;
 	kp->symbol_name = plain_sym;
 	return register_kprobe(kp);
@@ -2409,8 +2458,23 @@ static int __init cvchg_init(void)
 	}
 puc_skip:;
 
-	/* 钩子 B：满充票拦截 */
-	ret = cv_register_kprobe_mod(&vote_kp, "oplus_chg_v2:vote", "vote");
+	/* 钩子 B：满充票拦截（通用名 "vote" 收紧回退：确认内核支持 mod:sym 时拒绝无前缀回退，
+	 * 仅在内核不支持 mod:sym 语法时才带 pr_warn 回退全局 "vote"） */
+	vote_kp.addr = NULL;
+	vote_kp.symbol_name = "oplus_chg_v2:vote";
+	ret = register_kprobe(&vote_kp);
+	if (ret == 0) {
+		g_mod_sym_supported = true;
+	} else if (!g_mod_sym_supported) {
+		pr_warn("cvchg: oplus_chg_v2:vote failed (%d), falling back to unqualified \"vote\"\n",
+			ret);
+		vote_kp.addr = NULL;
+		vote_kp.symbol_name = "vote";
+		ret = register_kprobe(&vote_kp);
+	} else {
+		pr_warn("cvchg: oplus_chg_v2:vote failed (%d) while mod:sym is supported; refuse bare \"vote\" fallback\n",
+			ret);
+	}
 	if (!ret) {
 		vote_kp_ok = true;
 		pr_info("cvchg: vote kprobe @ %px (full_hook=%d)\n", vote_kp.addr, full_hook);

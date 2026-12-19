@@ -72,7 +72,6 @@ impl SocVendor {
 }
 
 /// Degradation contract when a protocol's `*_DISABLE` votable node is absent.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProtoDisableMode {
     /// `*_DISABLE` votable exists: module can toggle protocol disable state.
@@ -82,7 +81,6 @@ pub enum ProtoDisableMode {
 }
 
 /// Runtime-probed hardware/sysfs capabilities (single source of truth for platform gates & optional nodes).
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PlatformCaps {
     pub has_ufcs_curr: bool,
@@ -92,15 +90,18 @@ pub struct PlatformCaps {
     pub has_pps_disable: bool,
     pub has_fv_max: bool,
     pub has_cool_down: bool,
+    #[allow(dead_code)]
     pub has_gauge_update: bool,
     pub has_chg_disable: bool,
+    #[allow(dead_code)]
     pub has_plc_force_buck: bool,
+    #[allow(dead_code)]
     pub has_shell_back_tz: bool,
 }
 
-#[allow(dead_code)]
 impl PlatformCaps {
-    pub fn probe(env: &SysEnv) -> Self {
+    /// Fast votable-only capability probe (avoids `/sys/class/thermal` scans on hot HAL paths).
+    pub fn probe_votables(env: &SysEnv) -> Self {
         let vot_exists = |name: &str| env.vot_dir.join(name).is_dir();
         Self {
             has_ufcs_curr: vot_exists("UFCS_CURR"),
@@ -113,8 +114,14 @@ impl PlatformCaps {
             has_gauge_update: vot_exists("GAUGE_UPDATE"),
             has_chg_disable: vot_exists("CHG_DISABLE"),
             has_plc_force_buck: vot_exists("PLC_FORCE_BUCK"),
-            has_shell_back_tz: find_shell_back_tz(env).is_some(),
+            has_shell_back_tz: false,
         }
+    }
+
+    pub fn probe(env: &SysEnv) -> Self {
+        let mut caps = Self::probe_votables(env);
+        caps.has_shell_back_tz = find_shell_back_tz(env).is_some();
+        caps
     }
 
     /// Core Oplus votables required to safely run (fail-closed: CHG_DISABLE is required for FAILSAFE latch).
@@ -125,6 +132,7 @@ impl PlatformCaps {
             && self.has_chg_disable
     }
 
+    #[allow(dead_code)]
     pub const fn supports_proto(&self, chgtype: i64) -> bool {
         match chgtype {
             15 => self.has_ufcs_curr,

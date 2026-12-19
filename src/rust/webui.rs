@@ -15,8 +15,8 @@ use crate::config::{conf_update_keys, conf_write_default, load_config_and_policy
 use crate::device::DevicePolicy;
 use crate::power::cap_for_proto;
 use crate::sys::{
-    clear_all_forces, clear_kernel_hooks, cvchg_loaded, find_cmd, find_module_pids,
-    find_module_pids_fast, find_shell_back_tz, format_compact_ts, format_ymd_hms,
+    clear_all_forces, clear_control_forces, clear_kernel_hooks, cvchg_loaded, find_cmd,
+    find_module_pids, find_module_pids_fast, find_shell_back_tz, format_compact_ts, format_ymd_hms,
     ht_hold_clear, ht_hold_is_active, kill_module_procs, parse_i64_strict, parse_kernel_bool,
     parse_u64_strict, plc_bypass_status, plc_force_buck_active, read_battery_log, read_full,
     read_num_val, read_trimmed, shell_temp_inject_active, shell_temp_inject_clear,
@@ -831,7 +831,7 @@ pub fn cmd_clear_forces(env: &SysEnv) -> (i32, String) {
 
 pub fn cmd_restart_service(env: &SysEnv) -> (i32, String) {
     kill_module_procs(env, true);
-    clear_all_forces(env, false);
+    clear_control_forces(env, false);
     let _ = sync_plc_force_buck(env, false);
     clear_kernel_hooks(env);
     shell_temp_inject_clear(env);

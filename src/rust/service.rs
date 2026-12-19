@@ -14,11 +14,11 @@ use crate::config::{conf_write_default, load_config_and_policy, Config};
 use crate::device::{resolve_device, select_ko_for_kernel, KoSelection, PlatformCaps};
 use crate::netlink::wait_for_charger;
 use crate::sys::{
-    classify_module_argv, clear_all_forces, clear_kernel_hooks, cvchg_loaded, find_cmd,
-    find_module_pids, format_ymd_hms, ht_hold_clear, ht_hold_exists, ht_hold_is_active, ht_hold_set,
-    kill_module_procs, other_service_running, pid_alive, read_battery_log, read_proc_argv,
-    read_trimmed, refresh_local_tz_offset, shell_temp_inject_clear, sync_plc_force_buck,
-    sync_protocol_disables, write_atomic, SysEnv,
+    classify_module_argv, clear_all_forces, clear_control_forces, clear_kernel_hooks, cvchg_loaded,
+    find_cmd, find_module_pids, format_ymd_hms, ht_hold_clear, ht_hold_exists, ht_hold_is_active,
+    ht_hold_set, kill_module_procs, other_service_running, pid_alive, read_battery_log,
+    read_proc_argv, read_trimmed, refresh_local_tz_offset, send_signal, shell_temp_inject_clear,
+    sync_plc_force_buck, sync_protocol_disables, write_atomic, SysEnv,
 };
 
 const KEEP_LOG: usize = 2;
@@ -73,6 +73,40 @@ fn sleep_stop_aware(ms: u64) {
         let step = rem.min(200);
         thread::sleep(Duration::from_millis(step));
         rem -= step;
+    }
+}
+
+/// Wait for a spawned child process (such as `cvchg wait`) while polling `stop_flag` every 200ms.
+/// When `stop_flag` trips (e.g. `SIGTERM` to service), immediately forwards `SIGTERM` to the child
+/// and reaps it cleanly (with `SIGKILL` fallback after 2s) so daemon shutdown never hangs.
+pub fn wait_child_interruptible(child: &mut std::process::Child, stop_flag: &AtomicBool) -> i32 {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.code().unwrap_or(-1),
+            Ok(None) => {}
+            Err(_) => return -1,
+        }
+        if stop_flag.load(Ordering::Relaxed) {
+            let pid = child.id();
+            #[cfg(target_os = "linux")]
+            let _ = send_signal(pid, SIGTERM);
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = pid;
+                let _ = child.kill();
+            }
+
+            for _ in 0..20 {
+                match child.try_wait() {
+                    Ok(Some(status)) => return status.code().unwrap_or(-1),
+                    Ok(None) => thread::sleep(Duration::from_millis(100)),
+                    Err(_) => return -1,
+                }
+            }
+            let _ = child.kill();
+            return child.wait().map(|s| s.code().unwrap_or(-1)).unwrap_or(-1);
+        }
+        thread::sleep(Duration::from_millis(200));
     }
 }
 
@@ -292,7 +326,7 @@ fn service_sync_lifecycle(env: &SysEnv, log_path: &Path, force_clear: bool) -> (
         );
     }
     if force_clear {
-        clear_all_forces(env, false);
+        clear_control_forces(env, false);
     }
     let cfg = apply_protocol_modes(env, log_path);
     (true, cfg)
@@ -668,7 +702,7 @@ pub fn run_service(mut env: SysEnv) -> i32 {
             );
         }
         if !controller_running(&env) {
-            clear_all_forces(&env, false);
+            clear_control_forces(&env, false);
             let cfg = apply_protocol_modes(&env, &log_path);
             append_log(
                 &log_path,
@@ -723,7 +757,7 @@ pub fn run_service(mut env: SysEnv) -> i32 {
                         0o644,
                         false,
                     );
-                    let rc = child.wait().map(|s| s.code().unwrap_or(-1)).unwrap_or(-1);
+                    let rc = wait_child_interruptible(&mut child, &SVC_STOP);
                     let _ = fs::remove_file(&wait_pid_file);
                     rc
                 }

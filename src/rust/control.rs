@@ -13,16 +13,18 @@ use std::thread;
 use std::time::Duration;
 
 use crate::config::{load_config_and_policy, Config};
-use crate::device::{resolve_device, DevicePolicy, ResolvedDevice};
+use crate::device::{
+    resolve_device, DevicePolicy, PlatformCaps, ProtoDisableMode, ResolvedDevice,
+};
 use crate::power::cap_for_proto_scaled;
 use crate::sys::{
-    classify_module_argv, clear_all_forces, clear_kernel_hooks, cv_set, cvchg_loaded, epoch_secs,
-    epoch_secs_f64, find_cmd, format_hms, ht_hold_clear, ht_hold_exists, ht_hold_is_active,
-    ht_hold_set, is_valid_cell_vbat_mv, mmi_restore, now_ms, parse_kernel_bool, pid_alive,
-    plc_bypass_status, read_adapter_imax, read_battery_log, read_num_val, read_proc_argv,
-    read_trimmed, set_disable_node, shell_temp_inject_active, shell_temp_inject_clear,
-    shell_temp_inject_set, sync_plc_force_buck, sync_protocol_disables, vset, write_atomic,
-    BatteryLog, SysEnv, MODULE_VERSION, VOT_NODES,
+    classify_module_argv, clear_all_forces, clear_control_forces, clear_kernel_hooks, cv_set,
+    cvchg_loaded, epoch_secs, epoch_secs_f64, find_cmd, format_hms, ht_hold_clear, ht_hold_exists,
+    ht_hold_is_active, ht_hold_set, is_valid_cell_vbat_mv, mmi_restore, now_ms, parse_kernel_bool,
+    pid_alive, plc_bypass_status, read_adapter_imax, read_battery_log, read_num_val,
+    read_proc_argv, read_trimmed, set_disable_node, shell_temp_inject_active,
+    shell_temp_inject_clear, shell_temp_inject_set, sync_plc_force_buck, sync_protocol_disables,
+    vset, write_atomic, BatteryLog, SysEnv, MODULE_VERSION,
 };
 
 const INTEGRAL_CLAMP: i64 = 200;
@@ -1208,18 +1210,42 @@ impl Controller {
     }
 
     fn check_nodes(&self) -> bool {
+        let caps = PlatformCaps::probe_votables(&self.env);
+        if let Err(reason) = caps.check_support(&self.env.vot_dir) {
+            log_line(&format!("NODE_CHECK unsupported: {}", reason));
+            return false;
+        }
         let mut ok = true;
-        for &v in VOT_NODES {
+        let check_pair = |v: &str, ok_ref: &mut bool| {
             let fa = self.env.vot_dir.join(v).join("force_active");
             let fv = self.env.vot_dir.join(v).join("force_val");
             if !fa.exists() {
                 log_line(&format!("NODE_MISSING {}/force_active", v));
-                ok = false;
+                *ok_ref = false;
             }
             if !fv.exists() {
                 log_line(&format!("NODE_MISSING {}/force_val", v));
-                ok = false;
+                *ok_ref = false;
             }
+        };
+        for &v in &["FV_MAX", "COOL_DOWN", "CHG_DISABLE"] {
+            check_pair(v, &mut ok);
+        }
+        let mut proto_rw_ok = false;
+        for &v in &["UFCS_CURR", "PPS_CURR"] {
+            if self.env.vot_dir.join(v).is_dir() {
+                let mut pair_ok = true;
+                check_pair(v, &mut pair_ok);
+                if pair_ok {
+                    proto_rw_ok = true;
+                } else {
+                    ok = false;
+                }
+            }
+        }
+        if !proto_rw_ok {
+            log_line("NODE_MISSING UFCS_CURR|PPS_CURR force_active/force_val");
+            ok = false;
         }
         ok
     }
@@ -1576,7 +1602,7 @@ impl Controller {
         }
     }
 
-    fn release_all(&mut self, mode: &str) {
+    fn release_forces(&mut self, mode: &str, clear_proto_disables: bool) {
         clear_kernel_hooks(&self.env);
         shell_temp_inject_clear(&self.env);
         self.full_hook_on = false;
@@ -1589,8 +1615,17 @@ impl Controller {
         self.ladder_mv_last = 0;
         self.ladder_fail_logged = false;
 
-        log_line(&format!("RELEASE_ALL forces (mode={})", mode));
-        clear_all_forces(&self.env, mode == "keep_chg_disable");
+        log_line(&format!(
+            "RELEASE_ALL forces (mode={} proto_dis={})",
+            mode,
+            if clear_proto_disables { "clear" } else { "keep" }
+        ));
+        let keep_chg = mode == "keep_chg_disable";
+        if clear_proto_disables {
+            clear_all_forces(&self.env, keep_chg);
+        } else {
+            clear_control_forces(&self.env, keep_chg);
+        }
         let _ = fs::remove_file(self.env.thermal_file());
         self.last_thermal_line.clear();
 
@@ -1635,9 +1670,15 @@ impl Controller {
         }
     }
 
+    fn release_all(&mut self, mode: &str) {
+        self.release_forces(mode, true);
+    }
+
     fn release_and_sync_proto(&mut self, mode: &str) {
-        self.release_all(mode);
-        if !self.high_temp_hold {
+        if self.high_temp_hold {
+            self.release_forces(mode, true);
+        } else {
+            self.release_forces(mode, false);
             self.apply_protocol_switches();
         }
     }
@@ -1869,11 +1910,18 @@ impl Controller {
         self.last_written_ma = -1;
 
         if self.cfg.vooc_enable == 1 {
-            self.vooc_temp_disabled = true;
-            if set_disable_node(&self.env, "VOOC_DISABLE", 1) {
-                log_line("TIMER_RESET temp VOOC_DISABLE=1 (guard against SVOOC takeover)");
+            let caps = PlatformCaps::probe_votables(&self.env);
+            if caps.disable_mode_for("VOOC_DISABLE") == ProtoDisableMode::StockOnlySkip {
+                log_line("TIMER_RESET WARN VOOC_DISABLE missing (StockOnlySkip, continuing reset)");
             } else {
-                log_line("TIMER_RESET temp VOOC_DISABLE=1 partial/failed (will restore on exit)");
+                self.vooc_temp_disabled = true;
+                if set_disable_node(&self.env, "VOOC_DISABLE", 1) {
+                    log_line("TIMER_RESET temp VOOC_DISABLE=1 (guard against SVOOC takeover)");
+                } else {
+                    log_line(
+                        "TIMER_RESET temp VOOC_DISABLE=1 partial/failed (will restore on exit)",
+                    );
+                }
             }
         }
 

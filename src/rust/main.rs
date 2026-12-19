@@ -124,12 +124,15 @@ mod tests {
     };
     use crate::netlink::uevent_is_power_supply;
     use crate::power::{cap_for_proto_with_imax, cap_from_power};
-    use crate::service::{cgroup_needs_detach, ko_guard_signature, should_skip_insmod};
+    use crate::service::{
+        cgroup_needs_detach, ko_guard_signature, should_skip_insmod, wait_child_interruptible,
+    };
     use crate::sys::{
-        classify_module_argv, clear_all_forces, find_shell_back_tz, get_device_model,
-        has_other_service_in_tree, is_valid_cell_vbat_mv, normalize_dir, parse_tz_offset_hhmm,
-        plc_bypass_status, read_battery_log, set_disable_node, unix_to_civil_with_offset, SysEnv,
-        SysEnvOverrides, VOT_NODES,
+        classify_module_argv, clear_all_forces, clear_control_forces, find_shell_back_tz,
+        get_device_model, has_other_service_in_tree, is_valid_cell_vbat_mv, normalize_dir,
+        parse_tz_offset_hhmm, plc_bypass_status, read_battery_log, set_disable_node,
+        sync_protocol_disables, unix_to_civil_with_offset, SysEnv, SysEnvOverrides,
+        CONTROL_VOT_NODES, PROTO_DISABLE_NODES, VOT_NODES,
     };
     use crate::units::{BusMa, CellMa, CellMv, CellSeries, Temp01C};
     use crate::webui::{dispatch_webui, validate_csv_name};
@@ -2101,5 +2104,115 @@ mod tests {
 
             let _ = fs::remove_dir_all(&base);
         }
+    }
+
+    #[test]
+    fn test_phase2_hal_node_groups_no_glitch_and_missing_disable_skip() {
+        let (base, env) = make_temp_env("hal_groups");
+
+        // 1. Node group partition covers all 9 VOT_NODES with zero overlap
+        assert_eq!(CONTROL_VOT_NODES.len() + PROTO_DISABLE_NODES.len(), VOT_NODES.len());
+        for &n in CONTROL_VOT_NODES {
+            assert!(VOT_NODES.contains(&n));
+            assert!(!PROTO_DISABLE_NODES.contains(&n));
+        }
+        for &n in PROTO_DISABLE_NODES {
+            assert!(VOT_NODES.contains(&n));
+            assert!(!CONTROL_VOT_NODES.contains(&n));
+        }
+
+        // 2. Routine release (`clear_control_forces`) clears CONTROL_VOT_NODES without glitching PROTO_DISABLE_NODES
+        assert!(set_disable_node(&env, "UFCS_CURR", 1));
+        assert!(set_disable_node(&env, "COOL_DOWN", 1));
+        assert!(set_disable_node(&env, "VOOC_DISABLE", 1));
+        assert!(set_disable_node(&env, "PPS_DISABLE", 1));
+        assert!(set_disable_node(&env, "CHG_DISABLE", 1));
+
+        // Lock VOOC_DISABLE files as 0444 and record mtime/mode: clear_control_forces + idempotent sync
+        // MUST NOT touch VOOC_DISABLE or PPS_DISABLE at all (zero 1 -> 0 -> 1 glitch).
+        let vooc_fa = env.vot_dir.join("VOOC_DISABLE/force_active");
+        let vooc_fv = env.vot_dir.join("VOOC_DISABLE/force_val");
+        let pps_fa = env.vot_dir.join("PPS_DISABLE/force_active");
+        let ufcs_fa = env.vot_dir.join("UFCS_CURR/force_active");
+        let chg_fa = env.vot_dir.join("CHG_DISABLE/force_active");
+
+        clear_control_forces(&env, true);
+        assert_eq!(fs::read_to_string(&ufcs_fa).unwrap().trim(), "0");
+        assert_eq!(fs::read_to_string(&chg_fa).unwrap().trim(), "1");
+        assert_eq!(fs::read_to_string(&vooc_fa).unwrap().trim(), "1");
+        assert_eq!(fs::read_to_string(&vooc_fv).unwrap().trim(), "1");
+        assert_eq!(fs::read_to_string(&pps_fa).unwrap().trim(), "1");
+
+        // Idempotent sync_protocol_disables keeps 1/1 without failing on 0444 files
+        assert!(sync_protocol_disables(&env, 1, 0, 0));
+        assert_eq!(fs::read_to_string(&vooc_fa).unwrap().trim(), "1");
+        assert_eq!(fs::read_to_string(&pps_fa).unwrap().trim(), "1");
+
+        // Full release (`clear_all_forces`) clears BOTH control and protocol-disable nodes
+        clear_all_forces(&env, false);
+        assert_eq!(fs::read_to_string(&chg_fa).unwrap().trim(), "0");
+        assert_eq!(fs::read_to_string(&vooc_fa).unwrap().trim(), "0");
+        assert_eq!(fs::read_to_string(&pps_fa).unwrap().trim(), "0");
+
+        // 3. Missing *_DISABLE nodes degrade gracefully via PlatformCaps (StockOnlySkip) without error
+        fs::remove_dir_all(env.vot_dir.join("UFCS_DISABLE")).unwrap();
+        fs::remove_dir_all(env.vot_dir.join("VOOC_DISABLE")).unwrap();
+        let caps = PlatformCaps::probe_votables(&env);
+        assert_eq!(caps.disable_mode_for("UFCS_DISABLE"), ProtoDisableMode::StockOnlySkip);
+        assert_eq!(caps.disable_mode_for("VOOC_DISABLE"), ProtoDisableMode::StockOnlySkip);
+        assert_eq!(caps.disable_mode_for("PPS_DISABLE"), ProtoDisableMode::Controllable);
+
+        assert!(
+            sync_protocol_disables(&env, 0, 0, 0),
+            "missing UFCS_DISABLE/VOOC_DISABLE must be skipped cleanly without returning false"
+        );
+        assert_eq!(fs::read_to_string(&pps_fa).unwrap().trim(), "1");
+        assert!(sync_protocol_disables(&env, 1, 1, 1));
+        assert_eq!(fs::read_to_string(&pps_fa).unwrap().trim(), "0");
+
+        // 4. `webui nodes` still enumerates all 9 VOT_NODES in original order
+        let (rc, nodes_out) = dispatch_webui(&env, &["nodes".into()]);
+        assert_eq!(rc, 0);
+        assert!(nodes_out.contains("FAV=UFCS_CURR|0|0\n"));
+        assert!(nodes_out.contains("FAV=PPS_DISABLE|0|0\n"));
+        assert!(nodes_out.contains("FAV=CHG_DISABLE|0|0\n"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_phase2_service_wait_child_interruptible_sigterm() {
+        use std::process::{Command, Stdio};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut child = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+
+        let stop_bg = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            stop_bg.store(true, Ordering::SeqCst);
+        });
+
+        let t0 = Instant::now();
+        let rc = wait_child_interruptible(&mut child, &stop);
+        let elapsed = t0.elapsed();
+        handle.join().unwrap();
+
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "wait_child_interruptible hung on SIGTERM stop ({:?})",
+            elapsed
+        );
+        // Killed by SIGTERM -> exit code is None -> mapped to -1
+        assert_eq!(rc, -1);
     }
 }

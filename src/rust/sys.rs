@@ -12,10 +12,28 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::device::{PlatformCaps, ProtoDisableMode};
+
 pub const MODULE_VERSION: &str = "v2.2.0";
 pub const UFCS_CAP_MAX: i64 = 13700;
 
-/// Active module control votables (9 nodes).
+/// Control-plane votables cleared during routine releases (`PROTO_LOST`, `BUS_DROP`,
+/// `PLC_BYPASS`, `DONE_FULL`, pre-start/pre-wait cleanup). Never touches `PROTO_DISABLE_NODES`.
+pub const CONTROL_VOT_NODES: &[&str] = &[
+    "UFCS_CURR",
+    "PPS_CURR",
+    "COOL_DOWN",
+    "FV_MAX",
+    "GAUGE_UPDATE",
+    "CHG_DISABLE",
+];
+
+/// Protocol-disable votables: only cleared on high-temp handover, `stop_and_clear`,
+/// `clear_forces`, `post-fs-data`, and `uninstall`; routine releases use idempotent sync
+/// to eliminate `1 -> 0 -> 1` callback glitches.
+pub const PROTO_DISABLE_NODES: &[&str] = &["UFCS_DISABLE", "VOOC_DISABLE", "PPS_DISABLE"];
+
+/// Full module votable list (9 nodes, original diagnostic order for `webui nodes` and `recon`).
 pub const VOT_NODES: &[&str] = &[
     "UFCS_CURR",
     "PPS_CURR",
@@ -1071,12 +1089,8 @@ pub fn mmi_restore(env: &SysEnv) -> bool {
     ok
 }
 
-pub fn clear_all_forces(env: &SysEnv, keep_chg_disable: bool) {
-    if env.dry_run {
-        return;
-    }
-    let _lock = DirLock::acquire(env.conf_lock_dir(), 40);
-    for &v in VOT_NODES.iter().chain(STOCK_HANDOVER_NODES.iter()) {
+fn clear_votable_nodes_unlocked(env: &SysEnv, nodes: &[&str], keep_chg_disable: bool) {
+    for &v in nodes {
         if keep_chg_disable && v == "CHG_DISABLE" {
             continue;
         }
@@ -1100,11 +1114,46 @@ pub fn clear_all_forces(env: &SysEnv, keep_chg_disable: bool) {
             chmod_mode(&fv_path, 0o444);
         }
     }
+}
+
+/// Clear only control-plane + stock handover votables while leaving `PROTO_DISABLE_NODES` intact.
+/// Used for routine releases (`PROTO_LOST`, `BUS_DROP`, `PLC_BYPASS`, `DONE_FULL`, pre-start cleanup)
+/// to eliminate `1 -> 0 -> 1` protocol-disable glitches.
+pub fn clear_control_forces(env: &SysEnv, keep_chg_disable: bool) {
+    if env.dry_run {
+        return;
+    }
+    let _lock = DirLock::acquire(env.conf_lock_dir(), 40);
+    clear_votable_nodes_unlocked(env, CONTROL_VOT_NODES, keep_chg_disable);
+    clear_votable_nodes_unlocked(env, STOCK_HANDOVER_NODES, keep_chg_disable);
     drop(_lock);
     let _ = mmi_restore(env);
 }
 
-pub fn sync_protocol_disables_unlocked(env: &SysEnv, ufcs: u8, vooc: u8, pps: u8) -> bool {
+/// Full force release including `PROTO_DISABLE_NODES` (`UFCS_DISABLE`, `VOOC_DISABLE`, `PPS_DISABLE`).
+/// Reserved for high-temp handover, `stop_and_clear`, `clear_forces`, `post-fs-data`, `uninstall`,
+/// and abnormal exit / failsafe teardown.
+pub fn clear_all_forces(env: &SysEnv, keep_chg_disable: bool) {
+    if env.dry_run {
+        return;
+    }
+    let _lock = DirLock::acquire(env.conf_lock_dir(), 40);
+    clear_votable_nodes_unlocked(env, CONTROL_VOT_NODES, keep_chg_disable);
+    clear_votable_nodes_unlocked(env, PROTO_DISABLE_NODES, keep_chg_disable);
+    clear_votable_nodes_unlocked(env, STOCK_HANDOVER_NODES, keep_chg_disable);
+    drop(_lock);
+    let _ = mmi_restore(env);
+}
+
+/// Idempotently sync `PROTO_DISABLE_NODES` (caller holds `conf_lock_dir`), respecting `PlatformCaps`:
+/// missing `*_DISABLE` nodes (`ProtoDisableMode::StockOnlySkip`) are gracefully skipped without error.
+pub fn sync_protocol_disables_with_caps_unlocked(
+    env: &SysEnv,
+    caps: &PlatformCaps,
+    ufcs: u8,
+    vooc: u8,
+    pps: u8,
+) -> bool {
     if env.dry_run {
         return true;
     }
@@ -1114,12 +1163,23 @@ pub fn sync_protocol_disables_unlocked(env: &SysEnv, ufcs: u8, vooc: u8, pps: u8
         ("VOOC_DISABLE", vooc),
         ("PPS_DISABLE", pps),
     ] {
+        if caps.disable_mode_for(node) == ProtoDisableMode::StockOnlySkip {
+            continue;
+        }
         let dis = if en == 0 { 1 } else { 0 };
         if !set_disable_node_unlocked(env, node, dis) {
             ok = false;
         }
     }
     ok
+}
+
+pub fn sync_protocol_disables_unlocked(env: &SysEnv, ufcs: u8, vooc: u8, pps: u8) -> bool {
+    if env.dry_run {
+        return true;
+    }
+    let caps = PlatformCaps::probe_votables(env);
+    sync_protocol_disables_with_caps_unlocked(env, &caps, ufcs, vooc, pps)
 }
 
 pub fn sync_protocol_disables(env: &SysEnv, ufcs: u8, vooc: u8, pps: u8) -> bool {
