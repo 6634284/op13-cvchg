@@ -12,8 +12,10 @@ use std::thread;
 use std::time::Duration;
 
 use crate::config::{conf_update_keys, conf_write_default, load_config_and_policy, Config};
+use crate::control::read_effective_temp_bounds;
 use crate::device::DevicePolicy;
 use crate::power::cap_for_proto;
+use crate::units::{CellMa, CellMv};
 use crate::sys::{
     clear_all_forces, clear_control_forces, clear_kernel_hooks, cvchg_loaded, find_cmd,
     find_module_pids, find_module_pids_fast, find_shell_back_tz, format_compact_ts, format_ymd_hms,
@@ -143,24 +145,26 @@ fn read_module_version(env: &SysEnv) -> String {
 fn ht_hold_status(
     env: &SysEnv,
     cfg: &Config,
+    policy: &DevicePolicy,
     temp: Option<i64>,
     ctl_pid: u32,
     ht_active: bool,
 ) -> bool {
+    let tb = read_effective_temp_bounds(env, cfg, policy, None);
     let t = temp.or_else(|| read_battery_log(env).map(|b| b.batt_temp));
     if let Some(tv) = t {
-        if tv >= cfg.engage_max_temp {
+        if tv >= tb.engage_max.0 {
             return true;
         }
-        if tv <= cfg.engage_resume_temp {
+        if tv <= tb.engage_resume.0 {
             return false;
         }
-        if ht_hold_is_active(env, Some(tv), cfg.engage_max_temp, cfg.engage_resume_temp) {
+        if ht_hold_is_active(env, Some(tv), tb.engage_max.0, tb.engage_resume.0) {
             return true;
         }
         return ctl_pid != 0 && ht_active;
     }
-    if ht_hold_is_active(env, None, cfg.engage_max_temp, cfg.engage_resume_temp) {
+    if ht_hold_is_active(env, None, tb.engage_max.0, tb.engage_resume.0) {
         return true;
     }
     ctl_pid != 0 && ht_active
@@ -377,9 +381,10 @@ pub fn cmd_status(env: &SysEnv) -> String {
     }
 
     let ibat_abs = ibat_raw.unsigned_abs() as i64;
-    let series = i64::from(policy.cell_series.as_u8());
     let pack_mw = if vbat_mv > 0 && vbat_mv < 10_000 && ibat_abs < 100_000 {
-        series * vbat_mv * ibat_abs / 1000
+        policy
+            .cell_series
+            .pack_mw(CellMv(vbat_mv), CellMa(ibat_abs))
     } else {
         0
     };
@@ -397,6 +402,7 @@ pub fn cmd_status(env: &SysEnv) -> String {
     let ht_hold = ht_hold_status(
         env,
         &cfg,
+        &policy,
         batt_opt.as_ref().map(|b| b.batt_temp),
         pids.ctl_pid,
         ht_active,
@@ -713,7 +719,7 @@ pub fn cmd_set_conf(env: &SysEnv, args: &[String]) -> (i32, String) {
     } else {
         (false, false)
     };
-    let ht_hold = ht_hold_status(env, &cfg, None, pids.ctl_pid, ht_active);
+    let ht_hold = ht_hold_status(env, &cfg, &policy, None, pids.ctl_pid, ht_active);
 
     let mut replug = 0u8;
     let mut deferred_ht = 0u8;
@@ -765,14 +771,14 @@ pub fn cmd_reset_conf(env: &SysEnv) -> (i32, String) {
     if !conf_write_default(env, true) {
         return (1, err_out("write_failed", None));
     }
-    let (cfg, _) = load_config_and_policy(env);
+    let (cfg, policy) = load_config_and_policy(env);
     let pids = find_module_pids_fast(env);
     let (_, ht_active) = if pids.ctl_pid != 0 {
         read_log_phase_flags(&env.log_file())
     } else {
         (false, false)
     };
-    let ht_hold = ht_hold_status(env, &cfg, None, pids.ctl_pid, ht_active);
+    let ht_hold = ht_hold_status(env, &cfg, &policy, None, pids.ctl_pid, ht_active);
 
     let mut deferred_ht = 0u8;
     if ht_hold {

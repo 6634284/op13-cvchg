@@ -1341,6 +1341,73 @@ pub fn plc_bypass_status(env: &SysEnv) -> (bool, String) {
     (false, String::new())
 }
 
+/// Parsed line from `/proc/oplus-votable/<VOTABLE>/status`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VotableStatusLine<'a> {
+    Empty,
+    Summary,
+    Vote {
+        client: &'a str,
+        enabled: bool,
+        val: i64,
+    },
+    Malformed,
+}
+
+/// Parse one line from an Oplus votable `status` file.
+/// Supports both real kernel format (`<VOT>: <CLIENT>:\t\t\ten=<0|1> v=<int>`)
+/// and comma-separated test stub format (`<VOT>: <CLIENT>: en=1, v=9100`),
+/// while explicitly skipping summary lines (`<VOT>: effective=...`).
+pub fn parse_votable_status_line(raw: &str) -> VotableStatusLine<'_> {
+    let line = raw.trim();
+    if line.is_empty() {
+        return VotableStatusLine::Empty;
+    }
+    let Some((_, after_vot)) = line.split_once(':') else {
+        return VotableStatusLine::Malformed;
+    };
+    let rest = after_vot.trim();
+    if rest.starts_with("effective=") {
+        return VotableStatusLine::Summary;
+    }
+    let Some((client_raw, body)) = rest.split_once(':') else {
+        return VotableStatusLine::Malformed;
+    };
+    let client = client_raw.trim();
+    if client.is_empty() {
+        return VotableStatusLine::Malformed;
+    }
+
+    let mut enabled: Option<bool> = None;
+    let mut val: Option<i64> = None;
+    for tok in body.split(|c: char| c.is_ascii_whitespace() || c == ',') {
+        if tok.is_empty() {
+            continue;
+        }
+        if let Some(en_s) = tok.strip_prefix("en=") {
+            match en_s {
+                "0" => enabled = Some(false),
+                "1" => enabled = Some(true),
+                _ => return VotableStatusLine::Malformed,
+            }
+        } else if let Some(v_s) = tok.strip_prefix("v=") {
+            match parse_i64_strict(v_s) {
+                Some(v) => val = Some(v),
+                None => return VotableStatusLine::Malformed,
+            }
+        }
+    }
+
+    match (enabled, val) {
+        (Some(en), Some(v)) => VotableStatusLine::Vote {
+            client,
+            enabled: en,
+            val: v,
+        },
+        _ => VotableStatusLine::Malformed,
+    }
+}
+
 pub fn read_adapter_imax(env: &SysEnv) -> i64 {
     let path = env.vot_dir.join("UFCS_CURR/status");
     let content = match read_full(&path) {
@@ -1348,15 +1415,15 @@ pub fn read_adapter_imax(env: &SysEnv) -> i64 {
         None => return 0,
     };
     for line in content.lines() {
-        if line.contains("ADAPTER_IMAX_VOTER") {
-            if let Some(pos) = line.rfind("v=") {
-                let tail = line[pos + 2..].trim();
-                let num_tok = tail.split_whitespace().next().unwrap_or("");
-                if let Some(v) = parse_u64_strict(num_tok) {
-                    return v as i64;
-                }
+        if let VotableStatusLine::Vote {
+            client,
+            enabled,
+            val,
+        } = parse_votable_status_line(line)
+        {
+            if client == "ADAPTER_IMAX_VOTER" {
+                return if enabled && val > 0 { val } else { 0 };
             }
-            break;
         }
     }
     0

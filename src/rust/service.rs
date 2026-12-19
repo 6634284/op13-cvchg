@@ -11,6 +11,7 @@ use std::thread;
 use std::time::{Duration, UNIX_EPOCH};
 
 use crate::config::{conf_write_default, load_config_and_policy, Config};
+use crate::control::read_effective_temp_bounds;
 use crate::device::{resolve_device, select_ko_for_kernel, KoSelection, PlatformCaps};
 use crate::netlink::wait_for_charger;
 use crate::sys::{
@@ -292,17 +293,18 @@ fn apply_protocol_modes(env: &SysEnv, log_path: &Path) -> Config {
 }
 
 fn service_sync_lifecycle(env: &SysEnv, log_path: &Path, force_clear: bool) -> (bool, Config) {
-    let (cfg, _policy) = load_config_and_policy(env);
+    let (cfg, policy) = load_config_and_policy(env);
+    let tb = read_effective_temp_bounds(env, &cfg, &policy, None);
     let bt = read_battery_log(env).map(|b| b.batt_temp);
-    if ht_hold_is_active(env, bt, cfg.engage_max_temp, cfg.engage_resume_temp) {
+    if ht_hold_is_active(env, bt, tb.engage_max.0, tb.engage_resume.0) {
         if let Some(t) = bt {
-            if t >= cfg.engage_max_temp {
+            if t >= tb.engage_max.0 {
                 if !ht_hold_exists(env) {
                     append_log(
                         log_path,
                         &format!(
                             "HIGH_TEMP_HOLD_SERVICE temp={} >= {} -> stock",
-                            t, cfg.engage_max_temp
+                            t, tb.engage_max.0
                         ),
                     );
                 }
@@ -321,7 +323,7 @@ fn service_sync_lifecycle(env: &SysEnv, log_path: &Path, force_clear: bool) -> (
             &format!(
                 "HIGH_TEMP_RESUME_SERVICE temp={} <= {}",
                 bt.map(|v| v.to_string()).unwrap_or_else(|| "NA".into()),
-                cfg.engage_resume_temp
+                tb.engage_resume.0
             ),
         );
     }
@@ -669,8 +671,9 @@ pub fn run_service(mut env: SysEnv) -> i32 {
     if let Some(warn) = cfg0.above_device_fv_warning(&policy0) {
         append_log(&log_path, &warn);
     }
+    let tb0 = read_effective_temp_bounds(&env, &cfg0, &policy0, None);
     let boot_bt = read_battery_log(&env).map(|b| b.batt_temp);
-    if ht_hold_is_active(&env, boot_bt, cfg0.engage_max_temp, cfg0.engage_resume_temp) {
+    if ht_hold_is_active(&env, boot_bt, tb0.engage_max.0, tb0.engage_resume.0) {
         ht_hold_set(&env);
         let _ = sync_plc_force_buck(&env, false);
         clear_all_forces(&env, false);
@@ -679,8 +682,8 @@ pub fn run_service(mut env: SysEnv) -> i32 {
             &format!(
                 "HIGH_TEMP_BOOT_HOLD temp={} max={} resume={}",
                 boot_bt.map(|v| v.to_string()).unwrap_or_else(|| "NA".into()),
-                cfg0.engage_max_temp,
-                cfg0.engage_resume_temp
+                tb0.engage_max.0,
+                tb0.engage_resume.0
             ),
         );
     } else {

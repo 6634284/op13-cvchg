@@ -1,0 +1,588 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Effective voltage/temp thresholds, warm_stat 15-col parser, KernelSafetyVote shadow parser,
+// relative Timer Reset / full-charge termination trackers & ladder_hook gating.
+
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+
+use crate::config::Config;
+use crate::device::DevicePolicy;
+use crate::sys::{
+    cvchg_loaded, parse_i64_strict, parse_votable_status_line, read_full, read_trimmed, SysEnv,
+    VotableStatusLine,
+};
+use crate::units::{BusMa, CellMa, CellMv, CellSeries, Temp01C};
+
+/// OnePlus 13 third-party PPS DT last level is 4500mV; without ladder_hook clamp safely to 4480mV.
+#[cfg(test)]
+pub const PPS_SAFE_CLAMP_NO_LADDER_MV: i64 = 4480;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EffThresholds {
+    pub setpoint: i64,
+    pub warn: i64,
+    pub stop: i64,
+    pub volt_max: i64,
+    pub hard_red: i64,
+    pub vbat_cv_only: i64,
+    pub ladder_mv: i64,
+}
+
+impl EffThresholds {
+    pub const fn setpoint_mv(&self) -> CellMv {
+        CellMv(self.setpoint)
+    }
+}
+
+pub fn compute_eff_thresholds_full(
+    cfg: &Config,
+    chgtype: i64,
+    ladder_available: bool,
+    pps_no_ladder_clamp_mv: i64,
+) -> EffThresholds {
+    let (sp, warn, stop, vmax, hred, vcv) = if chgtype == 8 {
+        let mut sp = cfg.pps_setpoint.min(cfg.setpoint);
+        if !ladder_available && sp > pps_no_ladder_clamp_mv {
+            sp = pps_no_ladder_clamp_mv;
+        }
+        let warn = (sp - 55).min(cfg.warn_zone).max(4200);
+        let stop = (sp - 20).min(cfg.stop_zone).max(warn + 1);
+        let vmax = (sp + 5).min(cfg.volt_max);
+        let hred = (sp + 10).min(cfg.hard_red);
+        let vcv = cfg.vbat_cv_only.min(sp);
+        (sp, warn, stop, vmax, hred, vcv)
+    } else {
+        (
+            cfg.setpoint,
+            cfg.warn_zone,
+            cfg.stop_zone,
+            cfg.volt_max,
+            cfg.hard_red,
+            cfg.vbat_cv_only,
+        )
+    };
+
+    let mut ladder_mv = sp + cfg.ladder_mv_margin;
+    let fs_guard = cfg.failsafe - 5;
+    if ladder_mv > fs_guard {
+        ladder_mv = if fs_guard >= sp { fs_guard } else { sp };
+    }
+    ladder_mv = ladder_mv.clamp(4400, 4590);
+
+    EffThresholds {
+        setpoint: sp,
+        warn,
+        stop,
+        volt_max: vmax,
+        hard_red: hred,
+        vbat_cv_only: vcv,
+        ladder_mv,
+    }
+}
+
+#[cfg(test)]
+pub fn compute_eff_thresholds_with_ladder(
+    cfg: &Config,
+    chgtype: i64,
+    ladder_available: bool,
+) -> EffThresholds {
+    compute_eff_thresholds_full(cfg, chgtype, ladder_available, PPS_SAFE_CLAMP_NO_LADDER_MV)
+}
+
+#[cfg(test)]
+pub fn compute_eff_thresholds(cfg: &Config, chgtype: i64) -> EffThresholds {
+    compute_eff_thresholds_with_ladder(cfg, chgtype, true)
+}
+
+/// Shared availability check used by both `compute_eff_thresholds_full` and `sync_kernel_hooks`
+/// so threshold clamping and kernel hook activation never diverge.
+pub fn is_ladder_available(env: &SysEnv, cfg: &Config, ladder_dead: bool) -> bool {
+    cvchg_loaded(env) && cfg.ladder_hook_enable == 1 && !ladder_dead
+}
+
+/// Returns true when the active protocol's effective setpoint exceeds the device's stock
+/// no-ladder safe clamp (eliminates the legacy `>= 4500mV` hardcode that blocked 12 low-FV SKUs).
+pub const fn need_ladder_hook(eff_setpoint: CellMv, policy: &DevicePolicy, chgtype: i64) -> bool {
+    eff_setpoint.0 > policy.no_ladder_clamp_for_proto(chgtype).0
+}
+
+pub const fn high_v_mv(chgtype: i64) -> i64 {
+    match chgtype {
+        8 => 5500,
+        15 => 6500,
+        _ => 5000,
+    }
+}
+
+/// Convert cell-side charging current (`ibat_ma`, or its single-frame delta) into the
+/// 11V bus-current (IBUS) scale used by `UFCS_CURR` / `PPS_CURR` votables.
+pub const fn ibat_to_ibus_ma(ibat_ma: i64, cell_series: u8, v_high_ok: bool) -> i64 {
+    let series = match CellSeries::from_u8(cell_series) {
+        Some(s) => s,
+        None => CellSeries::S2,
+    };
+    series.cell_to_bus(CellMa(ibat_ma), v_high_ok).0
+}
+
+/// Parsed kernel `/sys/module/cvchg/parameters/warm_stat` (15-col extended or legacy 11-col).
+/// Format: `u_ok u_cap u_act u_orig p_ok p_cap p_act p_orig calls patched skipped [u_tgt u_hi p_tgt p_hi]`
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WarmStat {
+    pub u_ok: bool,
+    pub u_cap: bool,
+    pub u_act: bool,
+    pub u_orig: Temp01C,
+    pub p_ok: bool,
+    pub p_cap: bool,
+    pub p_act: bool,
+    pub p_orig: Temp01C,
+    pub calls: i64,
+    pub patched: i64,
+    pub skipped: i64,
+    pub u_tgt: Temp01C,
+    pub u_hi: Temp01C,
+    pub p_tgt: Temp01C,
+    pub p_hi: Temp01C,
+}
+
+impl WarmStat {
+    /// Return kernel-authoritative captured `warm_hook` target temperature if present in 15-col `warm_stat`.
+    /// Returns `None` on legacy 11-col `warm_stat` (where `u_tgt`/`p_tgt` are 0) or before capture.
+    pub fn captured_target_temp(&self, chgtype: Option<i64>) -> Option<Temp01C> {
+        let valid_t = |cap: bool, t: Temp01C| -> Option<Temp01C> {
+            if cap && (400..=550).contains(&t.0) {
+                Some(t)
+            } else {
+                None
+            }
+        };
+        let u = valid_t(self.u_cap, self.u_tgt);
+        let p = valid_t(self.p_cap, self.p_tgt);
+        match chgtype {
+            Some(15) => u.or(p),
+            Some(8) => p.or(u),
+            _ => match (u, p) {
+                (Some(a), Some(b)) => Some(Temp01C(a.0.min(b.0))),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            },
+        }
+    }
+}
+
+pub fn parse_warm_stat(raw: &str) -> Option<WarmStat> {
+    let parts: Vec<&str> = raw.split_whitespace().collect();
+    if parts.len() < 11 {
+        return None;
+    }
+    let num = |i: usize| -> Option<i64> { parse_i64_strict(parts.get(i).copied()?) };
+    let (u_tgt, u_hi, p_tgt, p_hi) = if parts.len() >= 15 {
+        (num(11)?, num(12)?, num(13)?, num(14)?)
+    } else {
+        (0, 0, 0, 0)
+    };
+    Some(WarmStat {
+        u_ok: num(0)? != 0,
+        u_cap: num(1)? != 0,
+        u_act: num(2)? != 0,
+        u_orig: Temp01C(num(3)?),
+        p_ok: num(4)? != 0,
+        p_cap: num(5)? != 0,
+        p_act: num(6)? != 0,
+        p_orig: Temp01C(num(7)?),
+        calls: num(8)?,
+        patched: num(9)?,
+        skipped: num(10)?,
+        u_tgt: Temp01C(u_tgt),
+        u_hi: Temp01C(u_hi),
+        p_tgt: Temp01C(p_tgt),
+        p_hi: Temp01C(p_hi),
+    })
+}
+
+pub fn read_warm_stat(env: &SysEnv) -> Option<WarmStat> {
+    let raw = read_trimmed(&env.cvchg_param_dir.join("warm_stat"))?;
+    parse_warm_stat(&raw)
+}
+
+/// Unified high-temperature handover & hook ceiling bounds (single source of truth across
+/// `control/`, `service.rs`, and `webui.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TempBounds {
+    pub engage_max: Temp01C,
+    pub engage_resume: Temp01C,
+    pub full_hook_max: Temp01C,
+}
+
+pub fn effective_temp_bounds_for_proto(
+    cfg: &Config,
+    policy: &DevicePolicy,
+    warm_stat: Option<&WarmStat>,
+    chgtype: Option<i64>,
+) -> TempBounds {
+    let warm_or_policy = warm_stat
+        .and_then(|w| w.captured_target_temp(chgtype))
+        .unwrap_or_else(|| policy.default_engage_max_temp_01c());
+    let engage_max = cfg.engage_max_temp.min(warm_or_policy.0).clamp(350, 500);
+    let full_hook_max = cfg.full_hook_max_temp.min(engage_max).max(300);
+    let engage_resume = cfg.engage_resume_temp.min(engage_max - 10).max(300);
+    TempBounds {
+        engage_max: Temp01C(engage_max),
+        engage_resume: Temp01C(engage_resume),
+        full_hook_max: Temp01C(full_hook_max),
+    }
+}
+
+pub fn effective_temp_bounds(
+    cfg: &Config,
+    policy: &DevicePolicy,
+    warm_stat: Option<&WarmStat>,
+) -> TempBounds {
+    effective_temp_bounds_for_proto(cfg, policy, warm_stat, None)
+}
+
+pub fn read_effective_temp_bounds(
+    env: &SysEnv,
+    cfg: &Config,
+    policy: &DevicePolicy,
+    chgtype: Option<i64>,
+) -> TempBounds {
+    let ws = read_warm_stat(env);
+    match chgtype {
+        Some(ct) => effective_temp_bounds_for_proto(cfg, policy, ws.as_ref(), Some(ct)),
+        None => effective_temp_bounds(cfg, policy, ws.as_ref()),
+    }
+}
+
+/// Active OEM hardware/connector safety vote extracted from `*_CURR/status`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KernelSafetyVote {
+    pub voter: String,
+    pub limit: BusMa,
+    pub hard_stop: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KernelSafetyParseResult {
+    pub vote: Option<KernelSafetyVote>,
+    pub malformed_lines: usize,
+    pub node_missing: bool,
+}
+
+fn is_kernel_safety_voter(client: &str) -> bool {
+    matches!(
+        client,
+        "BTB_TEMP_OVER_VOTER" | "USBTEMP_VOTER" | "VERITY_VOTER" | "CABLE_MAX_VOTER"
+    ) || client.contains("SUB_BTB")
+}
+
+/// Parse OEM hardware/connector thermal safety voters from `<UFCS|PPS>_CURR/status`.
+/// - Skips `effective=` summary lines, `DEBUG_FORCE_CLIENT`, and `ADAPTER_IMAX_VOTER` (handled by `power.rs`).
+/// - Ignores non-safety voters (`COOL_DOWN`, `SKIN`, `STEP`, `STRATEGY`, etc.) and `en=0` votes.
+/// - Treats `en=1 && v == 0` as a hard stop (`limit = BusMa(0)`, `hard_stop = true`).
+/// - Fails open on malformed lines (counts `malformed_lines` without freezing charging).
+pub fn parse_kernel_safety_votes(content: &str) -> KernelSafetyParseResult {
+    let mut res = KernelSafetyParseResult::default();
+    let mut best: Option<KernelSafetyVote> = None;
+
+    for raw in content.lines() {
+        match parse_votable_status_line(raw) {
+            VotableStatusLine::Empty | VotableStatusLine::Summary => {}
+            VotableStatusLine::Malformed => {
+                res.malformed_lines += 1;
+            }
+            VotableStatusLine::Vote {
+                client,
+                enabled,
+                val,
+            } => {
+                if client == "DEBUG_FORCE_CLIENT" || client == "ADAPTER_IMAX_VOTER" {
+                    continue;
+                }
+                if !is_kernel_safety_voter(client) {
+                    continue;
+                }
+                if !enabled {
+                    continue;
+                }
+                if val < 0 {
+                    res.malformed_lines += 1;
+                    continue;
+                }
+                let cand = KernelSafetyVote {
+                    voter: client.to_string(),
+                    limit: BusMa(val),
+                    hard_stop: val == 0,
+                };
+                let replace = match &best {
+                    None => true,
+                    Some(cur) => cand.limit.0 < cur.limit.0,
+                };
+                if replace {
+                    best = Some(cand);
+                }
+            }
+        }
+    }
+
+    res.vote = best;
+    res
+}
+
+pub fn read_kernel_safety_shadow(env: &SysEnv, chgtype: i64) -> KernelSafetyParseResult {
+    let node = match chgtype {
+        15 => "UFCS_CURR",
+        8 => "PPS_CURR",
+        _ => {
+            return KernelSafetyParseResult {
+                vote: None,
+                malformed_lines: 0,
+                node_missing: true,
+            };
+        }
+    };
+    let path = env.vot_dir.join(node).join("status");
+    match read_full(&path) {
+        Some(content) => parse_kernel_safety_votes(&content),
+        None => KernelSafetyParseResult {
+            vote: None,
+            malformed_lines: 0,
+            node_missing: true,
+        },
+    }
+}
+
+/// Deduplicates `KERNEL_SAFETY_SHADOW` and one-shot parse-malformed warning logs in shadow mode.
+#[derive(Clone, Debug, Default)]
+pub struct KernelSafetyShadowTracker {
+    last_sig: String,
+    malformed_warned: bool,
+    missing_warned: bool,
+}
+
+impl KernelSafetyShadowTracker {
+    pub fn reset(&mut self) {
+        self.last_sig.clear();
+        self.malformed_warned = false;
+        self.missing_warned = false;
+    }
+
+    /// Observe one shadow sample; returns log lines to emit (deduplicated).
+    pub fn observe(
+        &mut self,
+        chgtype: i64,
+        res: &KernelSafetyParseResult,
+        active_target: BusMa,
+    ) -> Vec<String> {
+        let mut logs = Vec::new();
+        if res.node_missing {
+            if !self.missing_warned {
+                self.missing_warned = true;
+                logs.push(format!(
+                    "KERNEL_SAFETY_SHADOW WARN status node missing proto={} (fail-open)",
+                    chgtype
+                ));
+            }
+            return logs;
+        }
+        self.missing_warned = false;
+
+        if res.malformed_lines > 0 && !self.malformed_warned {
+            self.malformed_warned = true;
+            logs.push(format!(
+                "KERNEL_SAFETY_SHADOW WARN malformed_lines={} proto={} (fail-open)",
+                res.malformed_lines, chgtype
+            ));
+        }
+
+        match &res.vote {
+            Some(v) => {
+                let sig = format!("{}|{}|{}|{}", chgtype, v.voter, v.limit.0, v.hard_stop);
+                if sig != self.last_sig {
+                    self.last_sig = sig;
+                    logs.push(format!(
+                        "KERNEL_SAFETY_SHADOW proto={} voter={} limit={}mA hard_stop={} cur_target={}mA (shadow-only)",
+                        chgtype,
+                        v.voter,
+                        v.limit.0,
+                        u8::from(v.hard_stop),
+                        active_target.0
+                    ));
+                }
+            }
+            None => {
+                if !self.last_sig.is_empty() {
+                    self.last_sig.clear();
+                    logs.push(format!(
+                        "KERNEL_SAFETY_SHADOW proto={} cleared (no active OEM safety voter)",
+                        chgtype
+                    ));
+                }
+            }
+        }
+        logs
+    }
+}
+
+/// Approved relative Timer Reset entry floor (`(cap * 55 / 100).clamp(4500, 5800)`).
+/// Covers 80W/100W/120W/150W adapters while blocking 33W/44W false triggers.
+pub const fn timer_reset_floor(cap: BusMa) -> BusMa {
+    let raw = cap.0 * 55 / 100;
+    let clamped = if raw < 4500 {
+        4500
+    } else if raw > 5800 {
+        5800
+    } else {
+        raw
+    };
+    BusMa(clamped)
+}
+
+/// Approved relative Timer Reset drop threshold from sustained peak:
+/// `(adapter_peak_ibus * 12 / 100).clamp(900, 1200)`.
+pub const fn timer_reset_peak_drop_req(adapter_peak_ibus: BusMa) -> i64 {
+    let raw = adapter_peak_ibus.0 * 12 / 100;
+    if raw < 900 {
+        900
+    } else if raw > 1200 {
+        1200
+    } else {
+        raw
+    }
+}
+
+/// Evaluate single-tick adapter throttle condition for on-demand UFCS Timer Reset.
+/// Removes the legacy `peak >= target - 800` deadlock (which broke 120W GT7 Pro cap=10909 / peak~9100).
+pub const fn eval_timer_reset_throttle(
+    cap: BusMa,
+    target: BusMa,
+    ceiling: BusMa,
+    adapter_peak_ibus: BusMa,
+    cur_ibus: BusMa,
+) -> bool {
+    let floor = timer_reset_floor(cap).0;
+    let peak_drop = timer_reset_peak_drop_req(adapter_peak_ibus);
+    target.0 >= floor
+        && ceiling.0 >= floor
+        && adapter_peak_ibus.0 >= floor
+        && cur_ibus.0 >= 2000
+        && target.0 - cur_ibus.0 >= 1000
+        && adapter_peak_ibus.0 - cur_ibus.0 >= peak_drop
+}
+
+/// Anti-glitch sustained peak tracker: updates `peak` with `min(prev_ibus, cur_ibus)`
+/// so a single-tick current spike can never pollute `adapter_peak_ibus`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SustainedPeakTracker {
+    pub prev_ibus: Option<BusMa>,
+    pub peak_ibus: BusMa,
+}
+
+impl SustainedPeakTracker {
+    pub fn reset(&mut self) {
+        self.prev_ibus = None;
+        self.peak_ibus = BusMa(0);
+    }
+
+    pub fn observe(&mut self, cur_ibus: BusMa) -> BusMa {
+        if let Some(prev) = self.prev_ibus {
+            let sustained = BusMa(prev.0.min(cur_ibus.0));
+            if sustained.0 > self.peak_ibus.0 {
+                self.peak_ibus = sustained;
+            }
+        }
+        self.prev_ibus = Some(cur_ibus);
+        self.peak_ibus
+    }
+}
+
+/// Outcome of dual-condition gentle full-charge termination evaluation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FullTermOutcome {
+    None,
+    /// Primary cutoff: `ui_soc >= term_soc && !discharging && ibat_ibus <= term_curr` for `term_count` ticks.
+    Primary,
+    /// Fallback anti-hang tail handover: `cv_only && ui_soc >= 98 && !discharging && vbat >= setpoint - 15 && ibat_ibus <= 350` for >=30s.
+    TailFallback { duration_ms: u64 },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FullTermTracker {
+    pub primary_hits: i64,
+    pub tail_since_ms: u64,
+}
+
+impl FullTermTracker {
+    pub const TAIL_HOLD_MS: u64 = 30_000;
+    pub const TAIL_MAX_IBUS_MA: i64 = 350;
+    pub const TAIL_MIN_SOC: i64 = 98;
+    pub const TAIL_VBAT_MARGIN_MV: i64 = 15;
+
+    pub fn reset(&mut self) {
+        self.primary_hits = 0;
+        self.tail_since_ms = 0;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn step(
+        &mut self,
+        cfg: &Config,
+        eff: &EffThresholds,
+        cv_only: bool,
+        ui_soc: i64,
+        discharging: bool,
+        vbat: CellMv,
+        ibat_ibus: BusMa,
+        now_ms: u64,
+    ) -> FullTermOutcome {
+        // 1. Primary termination (Scheme A: unified 11V bus-equivalent current `ibat_ibus <= cfg.term_curr`)
+        if ui_soc >= cfg.term_soc && !discharging && ibat_ibus.0 <= cfg.term_curr {
+            self.primary_hits += 1;
+            if self.primary_hits >= cfg.term_count {
+                return FullTermOutcome::Primary;
+            }
+        } else {
+            self.primary_hits = 0;
+        }
+
+        // 2. Fallback anti-hang tail handover to stock 5V Buck trickle
+        if cv_only
+            && ui_soc >= Self::TAIL_MIN_SOC
+            && !discharging
+            && vbat.0 >= eff.setpoint - Self::TAIL_VBAT_MARGIN_MV
+            && ibat_ibus.0 <= Self::TAIL_MAX_IBUS_MA
+        {
+            if self.tail_since_ms == 0 {
+                self.tail_since_ms = now_ms;
+            } else {
+                let dur = now_ms.saturating_sub(self.tail_since_ms);
+                if dur >= Self::TAIL_HOLD_MS {
+                    return FullTermOutcome::TailFallback { duration_ms: dur };
+                }
+            }
+        } else {
+            self.tail_since_ms = 0;
+        }
+
+        FullTermOutcome::None
+    }
+}
+
+/// High-risk ENGAGE gate: clear gauge freshness when starting at high voltage/SOC or zero/negative current.
+pub fn should_conservative_engage(
+    eff: &EffThresholds,
+    vbat_mv: i64,
+    ibat_ma: i64,
+    soc: i64,
+    discharging: bool,
+) -> bool {
+    ibat_ma <= 0 || discharging || vbat_mv >= eff.setpoint - 220 || soc >= 75
+}
+
+/// File metadata fingerprint `(mtime_sec, mtime_nsec, size)` for zero-cost config hot-reload.
+pub fn file_meta_sig(path: &Path) -> Option<(i64, i64, u64)> {
+    let m = fs::metadata(path).ok()?;
+    Some((m.mtime(), m.mtime_nsec(), m.len()))
+}

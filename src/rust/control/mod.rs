@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Constant-voltage & Velocity-PI thermal charging controller for OnePlus 13 (PJZ110).
+// Constant-voltage & Velocity-PI thermal charging controller orchestrator (multi-device).
 // Architecture inspired by mingzun09/op13-cvchg (GPL-2.0-only).
 
-use std::collections::VecDeque;
+pub mod arbiter;
+pub mod pid;
+pub mod thermal;
+pub mod thresholds;
+
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,24 +16,38 @@ use std::thread;
 use std::time::Duration;
 
 use crate::config::{load_config_and_policy, Config};
-use crate::device::{
-    resolve_device, DevicePolicy, PlatformCaps, ProtoDisableMode, ResolvedDevice,
-};
-use crate::power::cap_for_proto_scaled;
+use crate::device::{DevicePolicy, PlatformCaps, ProtoDisableMode};
+use crate::power::cap_for_proto_with_imax;
 use crate::sys::{
     classify_module_argv, clear_all_forces, clear_control_forces, clear_kernel_hooks, cv_set,
-    cvchg_loaded, epoch_secs, epoch_secs_f64, find_cmd, format_hms, ht_hold_clear, ht_hold_exists,
+    epoch_secs, epoch_secs_f64, find_cmd, format_hms, ht_hold_clear, ht_hold_exists,
     ht_hold_is_active, ht_hold_set, is_valid_cell_vbat_mv, mmi_restore, now_ms, parse_kernel_bool,
     pid_alive, plc_bypass_status, read_adapter_imax, read_battery_log, read_num_val,
     read_proc_argv, read_trimmed, set_disable_node, shell_temp_inject_active,
     shell_temp_inject_clear, shell_temp_inject_set, sync_plc_force_buck, sync_protocol_disables,
     vset, write_atomic, BatteryLog, SysEnv, MODULE_VERSION,
 };
+use crate::units::{BusMa, CellMa, CellMv, Temp01C};
 
-const INTEGRAL_CLAMP: i64 = 200;
-const MAX_STEP_EMERG_PCT: i64 = 8;
-/// OnePlus 13 third-party PPS DT last level is 4500mV; without ladder_hook clamp safely to 4480mV.
-pub const PPS_SAFE_CLAMP_NO_LADDER_MV: i64 = 4480;
+pub use arbiter::{StageBVotes, TwoStageArbiter, VoteSource};
+#[cfg(test)]
+pub use arbiter::{CandidateKind, StageACandidate};
+pub use pid::{compute_pps_envelope, GaugeTracker, PidState};
+pub use thermal::ThermalState;
+#[cfg(test)]
+pub use thermal::thermal_anti_windup_margin;
+pub use thresholds::{
+    compute_eff_thresholds_full, eval_timer_reset_throttle, file_meta_sig, high_v_mv,
+    is_ladder_available, need_ladder_hook, read_effective_temp_bounds, read_kernel_safety_shadow,
+    should_conservative_engage, EffThresholds, FullTermOutcome, FullTermTracker,
+    KernelSafetyShadowTracker, SustainedPeakTracker, TempBounds,
+};
+#[cfg(test)]
+pub use thresholds::{
+    compute_eff_thresholds, compute_eff_thresholds_with_ladder, effective_temp_bounds,
+    effective_temp_bounds_for_proto, ibat_to_ibus_ma, parse_kernel_safety_votes, parse_warm_stat,
+    timer_reset_floor, timer_reset_peak_drop_req, PPS_SAFE_CLAMP_NO_LADDER_MV,
+};
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -72,686 +89,34 @@ fn sleep_interruptible(ms: u64) {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct EffThresholds {
-    pub setpoint: i64,
-    pub warn: i64,
-    pub stop: i64,
-    pub volt_max: i64,
-    pub hard_red: i64,
-    pub vbat_cv_only: i64,
-    pub ladder_mv: i64,
-}
-
-pub fn compute_eff_thresholds_full(
-    cfg: &Config,
-    chgtype: i64,
-    ladder_available: bool,
-    pps_no_ladder_clamp_mv: i64,
-) -> EffThresholds {
-    let (sp, warn, stop, vmax, hred, vcv) = if chgtype == 8 {
-        let mut sp = cfg.pps_setpoint.min(cfg.setpoint);
-        if !ladder_available && sp > pps_no_ladder_clamp_mv {
-            sp = pps_no_ladder_clamp_mv;
-        }
-        let warn = (sp - 55).min(cfg.warn_zone).max(4200);
-        let stop = (sp - 20).min(cfg.stop_zone).max(warn + 1);
-        let vmax = (sp + 5).min(cfg.volt_max);
-        let hred = (sp + 10).min(cfg.hard_red);
-        let vcv = cfg.vbat_cv_only.min(sp);
-        (sp, warn, stop, vmax, hred, vcv)
-    } else {
-        (
-            cfg.setpoint,
-            cfg.warn_zone,
-            cfg.stop_zone,
-            cfg.volt_max,
-            cfg.hard_red,
-            cfg.vbat_cv_only,
-        )
-    };
-
-    let mut ladder_mv = sp + cfg.ladder_mv_margin;
-    let fs_guard = cfg.failsafe - 5;
-    if ladder_mv > fs_guard {
-        ladder_mv = if fs_guard >= sp { fs_guard } else { sp };
-    }
-    ladder_mv = ladder_mv.clamp(4400, 4590);
-
-    EffThresholds {
-        setpoint: sp,
-        warn,
-        stop,
-        volt_max: vmax,
-        hard_red: hred,
-        vbat_cv_only: vcv,
-        ladder_mv,
-    }
-}
-
-pub fn compute_eff_thresholds_with_ladder(
-    cfg: &Config,
-    chgtype: i64,
-    ladder_available: bool,
-) -> EffThresholds {
-    compute_eff_thresholds_full(cfg, chgtype, ladder_available, PPS_SAFE_CLAMP_NO_LADDER_MV)
-}
-
-pub fn compute_eff_thresholds(cfg: &Config, chgtype: i64) -> EffThresholds {
-    compute_eff_thresholds_with_ladder(cfg, chgtype, true)
-}
-
-pub fn high_v_mv(chgtype: i64) -> i64 {
-    match chgtype {
-        8 => 5500,
-        15 => 6500,
-        _ => 5000,
-    }
-}
-
-/// Convert cell-side charging current (`ibat_ma`, or its single-frame delta) into the
-/// 11V bus-current (IBUS) scale used by `UFCS_CURR` / `PPS_CURR` votables.
-/// On 2S packs (`VBUS ~ 2*Vbat`, 1:1 CP), `Ibus ~= Ibat`.
-/// On 1S packs under high-voltage 2:1 CP (`v_high_ok == true`), `Ibat ~= 2*Ibus`.
-pub fn ibat_to_ibus_ma(ibat_ma: i64, cell_series: u8, v_high_ok: bool) -> i64 {
-    if cell_series == 1 && v_high_ok {
-        ibat_ma / 2
-    } else {
-        ibat_ma
-    }
-}
-
-/// Critically damped Velocity-PI thermal closed-loop outer controller.
-#[derive(Clone, Debug, Default)]
-pub struct ThermalState {
-    pub init: bool,
-    pub ith_cur: i64,
-    pub ceil: i64,
-    pub pred: i64,
-    pub hist: VecDeque<(u64, i64)>,
-    pub hist_last_ms: u64,
-    pub last_ms: u64,
-    pub drop_ms: u64,
-}
-
-impl ThermalState {
-    pub fn reset_window(&mut self, temp: i64, now_t: u64) {
-        self.last_ms = now_t;
-        self.hist.clear();
-        self.hist.push_back((now_t, temp));
-        self.hist_last_ms = now_t;
-        self.pred = temp;
-    }
-
-    pub fn clear_all(&mut self) {
-        self.init = false;
-        self.ith_cur = 0;
-        self.ceil = 0;
-        self.pred = 0;
-        self.hist.clear();
-        self.hist_last_ms = 0;
-        self.last_ms = 0;
-        self.drop_ms = 0;
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn step(
-        &mut self,
-        t: i64,
-        cap: i64,
-        floor: i64,
-        target: i64,
-        now_t: u64,
-        cv_only: bool,
-        discharging: bool,
-        v_high_ok: bool,
-        ibat_ma: i64,
-    ) -> i64 {
-        if cap <= 0 {
-            self.ceil = 0;
-            self.pred = t;
-            return 0;
-        }
-        if cap < floor {
-            self.ceil = cap;
-            self.pred = t;
-            return cap;
-        }
-
-        if !self.init {
-            self.ith_cur = cap;
-            self.reset_window(t, now_t);
-            self.init = true;
-        } else if self.hist.is_empty() {
-            self.reset_window(t, now_t);
-        }
-
-        // 30s sliding window sampled every 5s
-        if now_t.saturating_sub(self.hist_last_ms) >= 5000 {
-            self.hist.push_back((now_t, t));
-            self.hist_last_ms = now_t;
-        }
-        while let Some(&(ts_e, _)) = self.hist.front() {
-            if now_t.saturating_sub(ts_e) > 30_000 {
-                self.hist.pop_front();
-            } else {
-                break;
-            }
-        }
-        if self.hist.is_empty() {
-            self.hist.push_back((now_t, t));
-        }
-
-        let (ref_ts, ref_t) = self.hist[0];
-        let span_ms = now_t.saturating_sub(ref_ts);
-        let mut slope60 = if span_ms >= 15_000 {
-            let denom = span_ms.max(20_000) as i64;
-            (t - ref_t) * 60_000 / denom
-        } else {
-            0
-        };
-        slope60 = slope60.clamp(-30, 40);
-
-        let pred_add = (slope60 * 25 / 60).clamp(0, 8);
-        self.pred = t + pred_add;
-
-        let dt_ms = now_t.saturating_sub(self.last_ms).min(5000) as i64;
-        self.last_ms = now_t;
-
-        const UP_MAX_S: i64 = 22;
-        const DN_MAX_S: i64 = 120;
-
-        if dt_ms > 0 {
-            let err = t - target;
-            let rate_ma_s = if err >= -8 || self.ith_cur < cap {
-                // Asymmetric deadzone [-4, +1] (target - 0.4C .. target + 0.1C)
-                let eff_err = if err >= 2 {
-                    err - 1
-                } else if err <= -5 {
-                    err + 4
-                } else {
-                    0
-                };
-
-                let slope_term = if slope60 > 0 {
-                    if err < -6 {
-                        0
-                    } else if err < -2 {
-                        5 * slope60 / 2
-                    } else {
-                        5 * slope60
-                    }
-                } else {
-                    10 * slope60
-                };
-
-                // Soft current scaling [0.5x .. 1.8x] matching Joule heat I^2*R
-                let scale10 = (self.ith_cur * 10 / 5000).clamp(5, 18);
-                let mut raw_rate = -(slope_term + 2 * eff_err) * scale10 / 10;
-
-                // Strict raise gating + anti-windup
-                if raw_rate > 0
-                    && (err > -3
-                        || span_ms < 15_000
-                        || slope60 > 0
-                        || cv_only
-                        || discharging
-                        || !v_high_ok
-                        || ibat_ma < self.ith_cur - 600)
-                {
-                    raw_rate = 0;
-                }
-
-                // Severe overheat floor: >= +1.5C above target and not cooling
-                if err >= 15 && slope60 >= 0 && raw_rate > -80 {
-                    raw_rate = -80;
-                }
-
-                raw_rate.clamp(-DN_MAX_S, UP_MAX_S)
-            } else {
-                0
-            };
-
-            let delta = rate_ma_s * dt_ms / 1000;
-            if delta < 0 {
-                self.drop_ms = now_t;
-            }
-            self.ith_cur += delta;
-        }
-
-        self.ith_cur = self.ith_cur.clamp(floor, cap);
-        self.ceil = self.ith_cur;
-        self.ceil
-    }
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct GaugeTracker {
-    pub last_vbat: i64,
-    pub last_ibat: i64,
-    pub change_ms: u64,
-    pub dv_mv: i64,
-    pub di_ma: i64,
-    pub dt_ms: u64,
-    pub fresh: bool,
-    pub seen_fresh: bool,
-    pub stale: bool,
-    pub slow_mode: bool,
-    pub rearm_ms: u64,
-    pub engage_ms: u64,
-}
-
-impl GaugeTracker {
-    pub fn reset(&mut self) {
-        self.last_vbat = 0;
-        self.last_ibat = -1;
-        self.change_ms = 0;
-        self.dv_mv = 0;
-        self.di_ma = 0;
-        self.dt_ms = 1000;
-        self.fresh = false;
-        self.seen_fresh = false;
-        self.stale = false;
-        self.slow_mode = false;
-        self.rearm_ms = 0;
-        self.engage_ms = 0;
-    }
-
-    /// Re-anchor baseline after an intentional interruption (e.g. TIMER_RESET)
-    /// without clearing `seen_fresh` or triggering false `slow_mode` / IR-drop deltas.
-    pub fn resync_baseline(&mut self, vbat_mv: i64, ibat_ma: i64, now_t: u64) {
-        self.last_vbat = vbat_mv;
-        self.last_ibat = ibat_ma;
-        self.change_ms = now_t;
-        self.dv_mv = 0;
-        self.di_ma = 0;
-        self.dt_ms = 1000;
-        self.fresh = false;
-        self.stale = false;
-    }
-
-    pub fn update(&mut self, vbat_mv: i64, ibat_ma: i64, now_t: u64) {
-        if self.change_ms == 0 {
-            self.last_vbat = vbat_mv;
-            self.last_ibat = ibat_ma;
-            self.change_ms = now_t;
-            self.dv_mv = 0;
-            self.di_ma = 0;
-            self.dt_ms = 1000;
-            self.fresh = false;
-            self.seen_fresh = false;
-            self.stale = false;
-            self.slow_mode = false;
-            return;
-        }
-        if vbat_mv != self.last_vbat || ibat_ma != self.last_ibat {
-            let dt = now_t.saturating_sub(self.change_ms).clamp(100, 60_000);
-            self.dv_mv = vbat_mv - self.last_vbat;
-            self.di_ma = ibat_ma - self.last_ibat;
-            self.dt_ms = dt;
-            self.last_vbat = vbat_mv;
-            self.last_ibat = ibat_ma;
-            self.change_ms = now_t;
-            self.fresh = true;
-            self.seen_fresh = true;
-            self.stale = false;
-            if self.engage_ms == 0 || now_t.saturating_sub(self.engage_ms) >= 6000 {
-                if dt >= 3500 {
-                    self.slow_mode = true;
-                } else if dt <= 2200 {
-                    self.slow_mode = false;
-                }
-            }
-        } else {
-            self.fresh = false;
-            let age = now_t.saturating_sub(self.change_ms);
-            self.stale = age >= 2500;
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct PidOutput {
-    pub adjust: i64,
-    pub should_write: bool,
-    pub target_current: i64,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct PidState {
-    pub integral: i64,
-    pub last_error: i64,
-    pub last_ms: u64,
-    pub warn_tick: i64,
-    pub freeze_raise: bool,
-    pub seen_warn_vbat: bool,
-    pub ir_drop_hold: bool,
-}
-
-impl PidState {
-    /// Re-sync IR-drop tracking and error baseline after an intentional TIMER_RESET pulse.
-    pub fn reset_after_timer_reset(&mut self, eff: &EffThresholds, vbat_mv: i64, now_t: u64) {
-        self.last_error = eff.setpoint - vbat_mv;
-        self.last_ms = now_t;
-        self.seen_warn_vbat = vbat_mv >= eff.warn;
-        self.ir_drop_hold = false;
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn step(
-        &mut self,
-        cfg: &Config,
-        eff: &EffThresholds,
-        gauge: &GaugeTracker,
-        chgtype: i64,
-        cell_series: u8,
-        vbat_mv: i64,
-        ibat_ibus_ma: i64,
-        soc: i64,
-        discharging: bool,
-        v_high_ok: bool,
-        cv_only: bool,
-        cap_current: i64,
-        ceiling: i64,
-        dt_ms: i64,
-        pps_env: i64,
-        mut target_current: i64,
-        last_written_ma: i64,
-    ) -> PidOutput {
-        let dt_ms = dt_ms.max(1);
-        let error = eff.setpoint - vbat_mv;
-
-        // Track whether this session has reached the high-voltage knee (eff.warn).
-        // If voltage subsequently collapses below eff.warn on a transient VBUS sag or
-        // sudden single-frame IR drop (dv <= -60mV with IBUS-scaled di <= -400mA), pause
-        // coarse +500mA steps and re-enable KD braking until vbat climbs back to eff.warn.
-        let di_ibus = ibat_to_ibus_ma(gauge.di_ma, cell_series, v_high_ok);
-        if vbat_mv >= eff.warn {
-            self.seen_warn_vbat = true;
-            self.ir_drop_hold = false;
-        } else if self.seen_warn_vbat
-            && (!v_high_ok || (gauge.fresh && gauge.dv_mv <= -60 && di_ibus <= -400))
-        {
-            self.ir_drop_hold = true;
-        }
-
-        let pps_db = chgtype == 8
-            && !discharging
-            && v_high_ok
-            && gauge.seen_fresh
-            && vbat_mv < eff.stop
-            && target_current < ibat_ibus_ma + 220
-            && (!gauge.slow_mode || vbat_mv < eff.warn);
-
-        if error > 0 && !self.freeze_raise && v_high_ok && (!gauge.stale || pps_db) {
-            self.integral += error * dt_ms / 1000;
-        } else if error < 0 {
-            if self.integral > 0 {
-                self.integral /= 4;
-            }
-            let mut int_step = error * dt_ms / 1000;
-            if int_step == 0 {
-                int_step = -1;
-            }
-            self.integral += int_step;
-        } else if error == 0 {
-            self.integral = self.integral * 3 / 4;
-        }
-        self.integral = self.integral.clamp(-INTEGRAL_CLAMP, INTEGRAL_CLAMP);
-
-        let mut deriv_dt = dt_ms;
-        if gauge.fresh && (gauge.dt_ms as i64) > deriv_dt {
-            deriv_dt = (gauge.dt_ms as i64).min(10_000);
-        }
-        let deriv = (error - self.last_error) * 10_000 / deriv_dt;
-        self.last_error = error;
-
-        // Below WARN_ZONE (including one-step upward extrapolation), ignore negative KD
-        // braking caused by normal battery IR voltage rise during initial ramp.
-        // Keep full KD braking active during IR-drop collapse recovery.
-        let suppress_neg_deriv =
-            !self.ir_drop_hold && vbat_mv < eff.warn && vbat_mv + gauge.dv_mv.max(0) < eff.warn;
-        let eff_deriv = if suppress_neg_deriv && deriv < 0 {
-            0
-        } else {
-            deriv
-        };
-        let p = cfg.kp * error + cfg.ki * self.integral + cfg.kd * eff_deriv;
-        let mut adjust = if p > 0 {
-            1
-        } else if p < 0 {
-            -1
-        } else {
-            0
-        };
-
-        if vbat_mv > eff.setpoint && adjust > 0 {
-            adjust = 0;
-        }
-        if vbat_mv < eff.setpoint
-            && adjust < 0
-            && (vbat_mv < eff.stop
-                || !gauge.fresh
-                || gauge.dv_mv < 8
-                || vbat_mv + gauge.dv_mv < eff.setpoint)
-        {
-            adjust = 0;
-        }
-        if adjust > 0 {
-            if !v_high_ok {
-                adjust = 0;
-            }
-            if vbat_mv >= eff.stop {
-                adjust = 0;
-            }
-            if vbat_mv >= eff.warn && !self.freeze_raise {
-                self.warn_tick = (self.warn_tick + 1) % 2;
-                if self.warn_tick == 1 {
-                    adjust = 0;
-                }
-            }
-            if gauge.stale && !pps_db {
-                adjust = 0;
-            }
-            if self.freeze_raise || cv_only {
-                adjust = 0;
-            }
-        }
-
-        let mut should_write = false;
-        let clamp_target = |mut t: i64| -> i64 {
-            if t > ceiling {
-                t = ceiling;
-            }
-            if t > cap_current {
-                t = cap_current;
-            }
-            if pps_env > 0 && t > pps_env {
-                t = pps_env;
-            }
-            t.max(0)
-        };
-
-        let pps_low_v_fast = chgtype == 8
-            && !discharging
-            && !cv_only
-            && cfg.ramp_coarse_ma > 0
-            && !gauge.slow_mode
-            && vbat_mv < eff.setpoint - 220
-            && soc < 75;
-        let pps_mid_v_hold = chgtype == 8
-            && !discharging
-            && !cv_only
-            && cfg.ramp_coarse_ma > 0
-            && !gauge.slow_mode
-            && !pps_low_v_fast
-            && vbat_mv < eff.warn;
-        let pps_hyst = if chgtype == 8 && vbat_mv < eff.warn && !gauge.slow_mode && !self.ir_drop_hold {
-            150
-        } else {
-            0
-        };
-        let pps_hold_floor = if pps_low_v_fast {
-            ibat_ibus_ma + 450
-        } else if pps_mid_v_hold {
-            ibat_ibus_ma + 250
-        } else {
-            i64::MAX
-        };
-        let pps_hold = adjust > 0
-            && pps_env > 0
-            && target_current <= pps_env + pps_hyst
-            && (((pps_low_v_fast || pps_mid_v_hold) && target_current >= pps_hold_floor)
-                || (pps_hyst > 0 && target_current >= pps_env));
-
-        if cv_only && target_current < 300 && vbat_mv < eff.setpoint && adjust == 0 {
-            target_current = clamp_target(300);
-            should_write = target_current != last_written_ma;
-        } else if pps_hold {
-            // Keep PPS_CURR steady while the kernel steps VBUS +40mV/500ms
-            // (now_curr == target_curr gate), while still honoring thermal/cap ceilings.
-            target_current = target_current.min(ceiling).min(cap_current).max(0);
-            should_write = last_written_ma < 0 || target_current != last_written_ma;
-        } else if adjust != 0 {
-            let mut coarse_ok = false;
-            let mut coarse_step = cfg.ramp_coarse_ma;
-            if adjust > 0
-                && coarse_step > 0
-                && !self.ir_drop_hold
-                && gauge.seen_fresh
-                && !gauge.stale
-                && cap_current > 0
-                && target_current < cap_current * cfg.ramp_coarse_below_pct / 100
-            {
-                if chgtype == 8 {
-                    if gauge.slow_mode {
-                        if gauge.fresh && vbat_mv < eff.warn {
-                            coarse_step = coarse_step.min(150);
-                            coarse_ok = true;
-                        }
-                    } else if vbat_mv < eff.setpoint - 220 && soc < 75 {
-                        coarse_step = (coarse_step * 2).min(1000);
-                        coarse_ok = true;
-                    } else if vbat_mv < eff.warn {
-                        coarse_step = coarse_step.min(250);
-                        coarse_ok = true;
-                    }
-                } else if vbat_mv < eff.setpoint - 120 {
-                    coarse_ok = true;
-                } else if vbat_mv < eff.warn {
-                    coarse_step = (coarse_step / 2).max(100);
-                    coarse_ok = true;
-                }
-            }
-
-            let mut next_curr = if coarse_ok {
-                target_current + coarse_step
-            } else {
-                target_current * (100 + adjust) / 100
-            };
-            if adjust > 0 && next_curr <= target_current {
-                next_curr = target_current + 1;
-            }
-            if adjust < 0 && next_curr >= target_current && target_current > 0 {
-                next_curr = target_current - 1;
-            }
-            target_current = next_curr;
-            if !cv_only && target_current < 500 {
-                target_current = 500;
-            } else if cv_only && target_current < 300 && vbat_mv < eff.setpoint {
-                target_current = 300;
-            }
-            target_current = clamp_target(target_current);
-            should_write = target_current != last_written_ma;
-        } else if pps_env > 0 && target_current > pps_env + pps_hyst {
-            target_current = clamp_target(pps_env);
-            should_write = target_current != last_written_ma;
-        } else if last_written_ma < 0 {
-            target_current = clamp_target(target_current);
-            should_write = true;
-        }
-
-        PidOutput {
-            adjust,
-            should_write,
-            target_current,
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn compute_pps_envelope(
-    eff: &EffThresholds,
-    gauge: &GaugeTracker,
-    chgtype: i64,
-    vbat_mv: i64,
-    ibat_ma: i64,
-    soc: i64,
+/// Pure helper to constrain `target_current` after a TIMER_RESET renegotiation so tick 1
+/// never slams straight back to pre-pulse high current before the adapter stabilizes.
+pub fn post_timer_reset_target(
+    prev_target: BusMa,
+    post_ibus: BusMa,
     discharging: bool,
-    v_high_ok: bool,
-) -> i64 {
-    if chgtype != 8 || discharging || !v_high_ok {
-        return 0;
-    }
-    if vbat_mv >= eff.stop
-        && ibat_ma >= 300
-        && gauge.fresh
-        && gauge.dv_mv >= 10
-        && vbat_mv + gauge.dv_mv >= eff.setpoint
-    {
-        return (ibat_ma - 250).max(500);
-    }
-    if gauge.slow_mode && vbat_mv >= eff.warn {
-        if ibat_ma >= 300 {
-            return ibat_ma + 100;
-        }
-        return 0;
-    }
-    if vbat_mv >= eff.stop {
-        if ibat_ma >= 300 {
-            return (ibat_ma + 100).max(500);
-        }
-        return 0;
-    }
-    if vbat_mv >= eff.warn {
-        if ibat_ma >= 300 {
-            return ibat_ma + 250;
-        }
-        return 0;
-    }
-    let mut env = if gauge.slow_mode {
-        ibat_ma + 300
-    } else if vbat_mv < eff.setpoint - 220 && soc < 75 {
-        ibat_ma + 1000
+    ramp_coarse_ma: i64,
+    cap_current: BusMa,
+    ceiling: BusMa,
+) -> BusMa {
+    let reclamp = if !discharging && post_ibus.0 > 0 {
+        (post_ibus.0 + ramp_coarse_ma.max(500)).max(2000)
     } else {
-        ibat_ma + 500
+        2000
     };
-    let min_floor = if vbat_mv >= eff.setpoint - 250 || soc >= 75 {
-        1200
-    } else {
-        1500
-    };
-    if env < min_floor {
-        env = min_floor;
+    let mut t = prev_target.0.min(reclamp);
+    if cap_current.0 > 0 {
+        t = t.min(cap_current.0);
     }
-    env
-}
-
-/// High-risk ENGAGE gate: clear gauge freshness when starting at high voltage/SOC or zero/negative current.
-pub fn should_conservative_engage(
-    eff: &EffThresholds,
-    vbat_mv: i64,
-    ibat_ma: i64,
-    soc: i64,
-    discharging: bool,
-) -> bool {
-    ibat_ma <= 0 || discharging || vbat_mv >= eff.setpoint - 220 || soc >= 75
-}
-
-/// File metadata fingerprint `(mtime_sec, mtime_nsec, size)` for zero-cost config hot-reload.
-pub fn file_meta_sig(path: &std::path::Path) -> Option<(i64, i64, u64)> {
-    let m = fs::metadata(path).ok()?;
-    Some((m.mtime(), m.mtime_nsec(), m.len()))
+    if ceiling.0 > 0 {
+        t = t.min(ceiling.0);
+    }
+    let floor = if cap_current.0 > 0 {
+        500.min(cap_current.0)
+    } else {
+        500
+    };
+    BusMa(t.max(floor).max(0))
 }
 
 struct InstanceLock {
@@ -827,13 +192,14 @@ fn log_line(msg: &str) {
     println!("[{}] {}", format_hms(), msg);
 }
 
-struct Controller {
+pub(crate) struct Controller {
     env: SysEnv,
     cfg: Config,
     conf_meta: Option<(i64, i64, u64)>,
     log_csv: PathBuf,
     csv_file: Option<File>,
-    dev: ResolvedDevice,
+    policy: DevicePolicy,
+    caps: PlatformCaps,
     thermal: ThermalState,
     gauge: GaugeTracker,
     pid: PidState,
@@ -841,9 +207,10 @@ struct Controller {
 
     target_current: i64,
     last_written_ma: i64,
+    last_win_voter: Option<VoteSource>,
     engaged: bool,
     active_proto: i64,
-    term_hits: i64,
+    full_term: FullTermTracker,
     dropped_to_5v: bool,
     ceiling: i64,
     proto_lost_hits: i64,
@@ -859,7 +226,7 @@ struct Controller {
     gate_log_ms: u64,
     last_timer_reset_ms: u64,
     timer_reset_count: i64,
-    adapter_peak_ibat: i64,
+    peak_tracker: SustainedPeakTracker,
     throttle_hits: i64,
     renegotiate_until_ms: u64,
     vooc_temp_disabled: bool,
@@ -873,6 +240,7 @@ struct Controller {
     failsafe_since_ms: u64,
     failsafe_last_hit_ms: u64,
     preserve_chg_disable: bool,
+    clean_unplug_exit: bool,
     zero_ibat_hits: i64,
     write_fail: bool,
     last_chgtype: i64,
@@ -887,6 +255,7 @@ struct Controller {
     fv_last: i64,
     gauge_last: i64,
     ladder_mv_last: i64,
+    cell_series_cfg_last: u8,
 
     proto_safety_logged: bool,
     high_temp_hold: bool,
@@ -910,19 +279,20 @@ struct Controller {
     adapter_power: i64,
     cpa_power: i64,
 
+    safety_shadow: KernelSafetyShadowTracker,
     last_thermal_line: String,
     last_state_line: String,
     cleanup_done: bool,
 }
 
 impl Controller {
-    fn new(env: SysEnv) -> Self {
+    pub(crate) fn new(env: SysEnv) -> Self {
         let _ = fs::create_dir_all(&env.log_dir);
         let _ = fs::create_dir_all(env.mod_dir.join("logs"));
         let log_csv = env.log_dir.join(format!("cvchg-run-{}.csv", epoch_secs()));
         let conf_meta = file_meta_sig(&env.conf_path);
         let (mut cfg, policy) = load_config_and_policy(&env);
-        let dev = resolve_device(&env, cfg.cell_series);
+        let caps = PlatformCaps::probe(&env);
         if let Some(warn) = cfg.above_device_fv_warning(&policy) {
             log_line(&warn);
         }
@@ -931,13 +301,15 @@ impl Controller {
             log_line("ALL_PROTOCOLS_DISABLED fail-closed -> PPS_ENABLE=1");
             proto_safety_logged = true;
         }
-        let eff = compute_eff_thresholds(&cfg, 15);
+        let ladder_avail = is_ladder_available(&env, &cfg, false);
+        let eff = compute_eff_thresholds_full(&cfg, 15, ladder_avail, policy.pps_no_ladder_clamp.0);
         let ufcs_last = cfg.ufcs_enable;
         let vooc_last = cfg.vooc_enable;
         let pps_last = cfg.pps_enable;
         let bypass_buck_last = cfg.bypass_force_buck;
         let fv_last = cfg.fv_target;
         let gauge_last = cfg.gauge_rate;
+        let cell_series_cfg_last = cfg.cell_series;
 
         Self {
             env,
@@ -945,16 +317,18 @@ impl Controller {
             conf_meta,
             log_csv,
             csv_file: None,
-            dev,
+            policy,
+            caps,
             thermal: ThermalState::default(),
             gauge: GaugeTracker::default(),
             pid: PidState::default(),
             eff,
             target_current: 0,
             last_written_ma: -1,
+            last_win_voter: None,
             engaged: false,
             active_proto: 0,
-            term_hits: 0,
+            full_term: FullTermTracker::default(),
             dropped_to_5v: false,
             ceiling: 0,
             proto_lost_hits: 0,
@@ -970,7 +344,7 @@ impl Controller {
             gate_log_ms: 0,
             last_timer_reset_ms: 0,
             timer_reset_count: 0,
-            adapter_peak_ibat: 0,
+            peak_tracker: SustainedPeakTracker::default(),
             throttle_hits: 0,
             renegotiate_until_ms: 0,
             vooc_temp_disabled: false,
@@ -984,6 +358,7 @@ impl Controller {
             failsafe_since_ms: 0,
             failsafe_last_hit_ms: 0,
             preserve_chg_disable: false,
+            clean_unplug_exit: false,
             zero_ibat_hits: 0,
             write_fail: false,
             last_chgtype: 0,
@@ -997,6 +372,7 @@ impl Controller {
             fv_last,
             gauge_last,
             ladder_mv_last: 0,
+            cell_series_cfg_last,
             proto_safety_logged,
             high_temp_hold: false,
             high_temp_logged: false,
@@ -1016,10 +392,35 @@ impl Controller {
             batt: BatteryLog::default(),
             adapter_power: 0,
             cpa_power: 0,
+            safety_shadow: KernelSafetyShadowTracker::default(),
             last_thermal_line: String::new(),
             last_state_line: String::new(),
             cleanup_done: false,
         }
+    }
+
+    fn temp_bounds(&self) -> TempBounds {
+        let proto = if self.batt.charge_type == 8 || self.batt.charge_type == 15 {
+            Some(self.batt.charge_type)
+        } else {
+            None
+        };
+        read_effective_temp_bounds(&self.env, &self.cfg, &self.policy, proto)
+    }
+
+    fn refresh_eff(&mut self) {
+        let chgtype = if self.batt.charge_type == 8 || self.batt.charge_type == 15 {
+            self.batt.charge_type
+        } else {
+            15
+        };
+        let ladder_avail = is_ladder_available(&self.env, &self.cfg, self.ladder_dead);
+        self.eff = compute_eff_thresholds_full(
+            &self.cfg,
+            chgtype,
+            ladder_avail,
+            self.policy.pps_no_ladder_clamp.0,
+        );
     }
 
     fn compress_old_csvs(&self) {
@@ -1032,7 +433,6 @@ impl Controller {
                 }
                 let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
                 if name.starts_with("cvchg-run-") && name.ends_with(".csv") {
-                    // Prune old 1-row unengaged CSVs (header + at most 1 init line) instead of archiving.
                     let line_count = fs::read_to_string(&p)
                         .map(|s| s.lines().count())
                         .unwrap_or(0);
@@ -1075,7 +475,6 @@ impl Controller {
                 return;
             }
         }
-        // Fallback reopen once if underlying fd was invalidated
         self.open_csv_handle();
         if let Some(ref mut f) = self.csv_file {
             let _ = f.write_all(line.as_bytes());
@@ -1187,16 +586,29 @@ impl Controller {
         }
     }
 
-    /// Only re-read and re-parse cvchg.conf when file metadata (mtime, nsec, size) changes.
-    fn reload_conf_if_changed(&mut self) {
+    /// Only re-read and re-parse `cvchg.conf` when file metadata (mtime, nsec, size) changes.
+    /// Hot-reloads `self.policy` and recomputes `self.eff` whenever `CELL_SERIES` changes.
+    pub(crate) fn reload_conf_if_changed(&mut self) {
         let cur_meta = file_meta_sig(&self.env.conf_path);
         if cur_meta == self.conf_meta {
             return;
         }
         self.conf_meta = cur_meta;
-        let policy = DevicePolicy::from_resolved(&self.dev);
-        self.cfg = Config::parse_file_for(&self.env.conf_path, &policy);
-        if let Some(warn) = self.cfg.above_device_fv_warning(&policy) {
+        let (cfg, new_policy) = load_config_and_policy(&self.env);
+        let series_changed = cfg.cell_series != self.cell_series_cfg_last
+            || new_policy.cell_series != self.policy.cell_series;
+        self.cfg = cfg;
+        if series_changed {
+            self.cell_series_cfg_last = self.cfg.cell_series;
+            self.policy = new_policy;
+            log_line(&format!(
+                "CELL_SERIES hot-reloaded cfg={} -> {} (source={})",
+                self.cfg.cell_series,
+                self.policy.cell_series.as_str(),
+                self.policy.cell_series_source
+            ));
+        }
+        if let Some(warn) = self.cfg.above_device_fv_warning(&self.policy) {
             log_line(&warn);
         }
         if !self.cfg.enforce_protocol_safety() {
@@ -1207,11 +619,12 @@ impl Controller {
         } else {
             self.proto_safety_logged = false;
         }
+        self.refresh_eff();
     }
 
-    fn check_nodes(&self) -> bool {
-        let caps = PlatformCaps::probe_votables(&self.env);
-        if let Err(reason) = caps.check_support(&self.env.vot_dir) {
+    fn check_nodes(&mut self) -> bool {
+        self.caps = PlatformCaps::probe(&self.env);
+        if let Err(reason) = self.caps.check_support(&self.env.vot_dir) {
             log_line(&format!("NODE_CHECK unsupported: {}", reason));
             return false;
         }
@@ -1280,14 +693,13 @@ impl Controller {
         } else {
             0
         };
-        match cap_for_proto_scaled(
+        match cap_for_proto_with_imax(
             self.batt.charge_type,
             self.adapter_power,
             self.cpa_power,
             self.cfg.cap_max,
             self.cfg.pps_cap_max,
             aimax,
-            (self.dev.current_scale_num, self.dev.current_scale_den),
         ) {
             Some(pc) => {
                 self.cap_current = pc.cap_ma;
@@ -1317,8 +729,10 @@ impl Controller {
         self.batt.wired_vbus_mv > high_v_mv(self.batt.charge_type)
     }
 
-    fn ibat_ibus_ma(&self) -> i64 {
-        ibat_to_ibus_ma(self.batt.ibat_ma, self.dev.cell_series, self.v_high_ok())
+    fn ibat_ibus(&self) -> BusMa {
+        self.policy
+            .cell_series
+            .cell_to_bus(CellMa(self.batt.ibat_ma), self.v_high_ok())
     }
 
     fn apply_protocol_switches(&self) {
@@ -1360,15 +774,17 @@ impl Controller {
         if !vset(&self.env, &vot.join("FV_MAX/force_active"), "1") {
             self.write_fail = true;
         }
-        if !vset(
-            &self.env,
-            &vot.join("GAUGE_UPDATE/force_val"),
-            &self.cfg.gauge_rate.to_string(),
-        ) {
-            self.write_fail = true;
-        }
-        if !vset(&self.env, &vot.join("GAUGE_UPDATE/force_active"), "1") {
-            self.write_fail = true;
+        if self.caps.has_gauge_update {
+            if !vset(
+                &self.env,
+                &vot.join("GAUGE_UPDATE/force_val"),
+                &self.cfg.gauge_rate.to_string(),
+            ) {
+                self.write_fail = true;
+            }
+            if !vset(&self.env, &vot.join("GAUGE_UPDATE/force_active"), "1") {
+                self.write_fail = true;
+            }
         }
         self.apply_protocol_switches();
     }
@@ -1414,12 +830,13 @@ impl Controller {
     }
 
     fn sync_kernel_hooks(&mut self) {
+        let tb = self.temp_bounds();
         let allow = self.engaged
             && !self.high_temp_hold
             && !self.plc_hold
             && !self.failsafe_latched
-            && self.batt.batt_temp < self.cfg.full_hook_max_temp
-            && (self.batt.charge_type == 8 || self.batt.charge_type == 15);
+            && self.batt.batt_temp < tb.full_hook_max.0
+            && self.caps.supports_proto(self.batt.charge_type);
 
         let warm_allow = self.batt.wired_online == 1
             && !self.high_temp_hold
@@ -1427,8 +844,8 @@ impl Controller {
             && !self.failsafe_latched
             && !self.done_full
             && self.batt.charge_type != 14
-            && self.batt.batt_temp < self.cfg.engage_max_temp
-            && self.batt.batt_temp < self.cfg.full_hook_max_temp;
+            && self.batt.batt_temp < tb.engage_max.0
+            && self.batt.batt_temp < tb.full_hook_max.0;
 
         // full_hook
         let fh_path = self.env.cvchg_param_dir.join("full_hook");
@@ -1439,7 +856,7 @@ impl Controller {
                     self.full_hook_on = true;
                     log_line(&format!(
                         "FULL_HOOK on type={} max_temp={} (kernel full-vote suppressed)",
-                        self.batt.charge_type, self.cfg.full_hook_max_temp
+                        self.batt.charge_type, tb.full_hook_max.0
                     ));
                 }
             } else if self.full_hook_on || cur_fh {
@@ -1458,15 +875,15 @@ impl Controller {
             self.full_hook_on = false;
         }
 
-        // ladder_hook & ladder_vbat
+        // ladder_hook & ladder_vbat (policy-driven gate, zero >=4500mV hardcoding)
         let lh_path = self.env.cvchg_param_dir.join("ladder_hook");
         if lh_path.exists() {
             let cur_lh = parse_kernel_bool(&read_trimmed(&lh_path).unwrap_or_default());
-            if allow
-                && self.cfg.ladder_hook_enable == 1
-                && self.eff.setpoint >= 4500
-                && !self.ladder_dead
-            {
+            let ladder_avail = is_ladder_available(&self.env, &self.cfg, self.ladder_dead);
+            let want_ladder = allow
+                && ladder_avail
+                && need_ladder_hook(self.eff.setpoint_mv(), &self.policy, self.batt.charge_type);
+            if want_ladder {
                 let lmv = self.eff.ladder_mv;
                 if lmv != self.ladder_mv_last
                     && cv_set(&self.env, "ladder_vbat", &lmv.to_string())
@@ -1484,8 +901,13 @@ impl Controller {
                         self.ladder_hook_on = true;
                         self.ladder_fail_logged = false;
                         log_line(&format!(
-                            "LADDER_HOOK on type={} last_level={} setpoint={}",
-                            self.batt.charge_type, lmv, self.eff.setpoint
+                            "LADDER_HOOK on type={} last_level={} setpoint={} clamp={}",
+                            self.batt.charge_type,
+                            lmv,
+                            self.eff.setpoint,
+                            self.policy
+                                .no_ladder_clamp_for_proto(self.batt.charge_type)
+                                .0
                         ));
                         self.ladder_health();
                     } else if !self.ladder_fail_logged {
@@ -1522,8 +944,8 @@ impl Controller {
                 if (!self.warm_hook_on || !cur_wh) && cv_set(&self.env, "warm_hook", "1") {
                     self.warm_hook_on = true;
                     log_line(&format!(
-                        "WARM_HOOK on type={} temp={} (UFCS/PPS WARM 44.0->50.0C)",
-                        self.batt.charge_type, self.batt.batt_temp
+                        "WARM_HOOK on type={} temp={} target={}",
+                        self.batt.charge_type, self.batt.batt_temp, tb.engage_max.0
                     ));
                 }
             } else if self.warm_hook_on || cur_wh {
@@ -1570,7 +992,7 @@ impl Controller {
         }
 
         // shell_back injection
-        if warm_allow && self.cfg.shell_temp_inject == 1 {
+        if warm_allow && self.cfg.shell_temp_inject == 1 && self.caps.has_shell_back_tz {
             if !self.shell_inject_on
                 || self.cfg.shell_temp_inject_val != self.shell_inject_val_last
                 || !shell_temp_inject_active(&self.env)
@@ -1632,13 +1054,9 @@ impl Controller {
         self.engaged = false;
         self.cv_only = false;
         self.cv_unlock_hits = 0;
-        self.term_hits = 0;
+        self.full_term.reset();
         self.drop_lo_since_ms = 0;
-        self.pid.freeze_raise = false;
-        self.pid.integral = 0;
-        self.pid.last_error = 0;
-        self.pid.seen_warn_vbat = false;
-        self.pid.ir_drop_hold = false;
+        self.pid.reset_for_proto_switch(0);
         self.failsafe_hits = 0;
         self.failsafe_since_ms = 0;
         self.failsafe_last_hit_ms = 0;
@@ -1652,10 +1070,12 @@ impl Controller {
         self.active_proto = 0;
         self.drop_limit_logged = false;
         self.saw_high_v = false;
-        self.adapter_peak_ibat = 0;
+        self.peak_tracker.reset();
         self.throttle_hits = 0;
         self.renegotiate_until_ms = 0;
         self.last_written_ma = -1;
+        self.last_win_voter = None;
+        self.safety_shadow.reset();
         self.thermal.hist.clear();
         self.thermal.hist_last_ms = 0;
         self.thermal.pred = 0;
@@ -1742,6 +1162,21 @@ impl Controller {
         true
     }
 
+    fn note_win_voter(&mut self, win_voter: VoteSource, target: BusMa, wrote: bool) {
+        if self.last_win_voter != Some(win_voter) {
+            self.last_win_voter = Some(win_voter);
+            if wrote {
+                log_line(&format!(
+                    "ARBITER win={} target={}mA cap={} ceiling={}",
+                    win_voter.as_str(),
+                    target.0,
+                    self.cap_current,
+                    self.ceiling
+                ));
+            }
+        }
+    }
+
     fn rearm_active_forces(&mut self, now_t: u64) {
         if self.env.dry_run || !self.engaged || self.failsafe_latched || self.high_temp_hold {
             return;
@@ -1800,12 +1235,11 @@ impl Controller {
         }
         if self.batt.ui_soc >= self.cfg.soc_cv_only || self.batt.vbat_mv >= self.eff.vbat_cv_only {
             self.cv_only = true;
+            self.pid.soft_cap_ma = None;
+            self.pid.soft_cap_stable_hits = 0;
             if self.engaged {
-                let ibat_ibus = self.ibat_ibus_ma();
-                if !self.batt.discharging
-                    && ibat_ibus > 0
-                    && self.target_current > ibat_ibus
-                {
+                let ibat_ibus = self.ibat_ibus().0;
+                if !self.batt.discharging && ibat_ibus > 0 && self.target_current > ibat_ibus {
                     self.target_current = ibat_ibus;
                 }
                 if self.target_current > self.cap_current {
@@ -1831,12 +1265,15 @@ impl Controller {
 
     fn run_thermal_step(&mut self, now_t: u64) -> i64 {
         let v_high = self.v_high_ok();
-        let ibat_ibus = ibat_to_ibus_ma(self.batt.ibat_ma, self.dev.cell_series, v_high);
-        let ceil = self.thermal.step(
-            self.batt.batt_temp,
-            self.cap_current,
-            self.cfg.derate_floor_ma,
-            self.cfg.thermal_target,
+        let ibat_ibus = self
+            .policy
+            .cell_series
+            .cell_to_bus(CellMa(self.batt.ibat_ma), v_high);
+        let ceil = self.thermal.step_typed(
+            Temp01C(self.batt.batt_temp),
+            BusMa(self.cap_current),
+            BusMa(self.cfg.derate_floor_ma),
+            Temp01C(self.cfg.thermal_target),
             now_t,
             self.cv_only,
             self.batt.discharging,
@@ -1844,15 +1281,19 @@ impl Controller {
             ibat_ibus,
         );
         self.write_thermal_file();
-        ceil
+        ceil.0
     }
 
     fn set_initial_target(&mut self, now_t: u64) {
         let ceiling_init = self.run_thermal_step(now_t);
         self.ceiling = ceiling_init;
-        let hi_v = high_v_mv(self.batt.charge_type);
-        let high_bus = self.batt.wired_vbus_mv >= hi_v;
-        let ibat_ibus = ibat_to_ibus_ma(self.batt.ibat_ma, self.dev.cell_series, high_bus);
+        // Unified `v_high_ok()` (`>`), eliminating `>=` divergence.
+        let high_bus = self.v_high_ok();
+        let ibat_ibus = self
+            .policy
+            .cell_series
+            .cell_to_bus(CellMa(self.batt.ibat_ma), high_bus)
+            .0;
         if high_bus && !self.batt.discharging && ibat_ibus > 0 {
             self.target_current = ibat_ibus;
         } else {
@@ -1860,7 +1301,8 @@ impl Controller {
         }
         if !self.cv_only {
             if self.batt.charge_type == 8 {
-                if self.batt.vbat_mv >= 4300 || self.batt.ui_soc >= 75 {
+                // Relative PPS high-voltage initial gate: `eff.setpoint - 250` (4300mV on OP13, 4210mV on OP12).
+                if self.batt.vbat_mv >= self.eff.setpoint - 250 || self.batt.ui_soc >= 75 {
                     let pps_init = (ibat_ibus + 500).clamp(1200, 2000);
                     if self.target_current < pps_init {
                         self.target_current = pps_init;
@@ -1881,9 +1323,63 @@ impl Controller {
             .max(0);
     }
 
+    /// Handle direct protocol transition (`8 <-> 15` or exiting to another protocol):
+    /// clears old `*_CURR`, resets protocol-scoped PID/gauge/peak/soft-ratchet state, and
+    /// re-initializes `target_current` cleanly for the new protocol if engaged.
+    pub(crate) fn handle_proto_switch(&mut self, now: u64) -> bool {
+        let prev = self.last_chgtype;
+        let next = self.batt.charge_type;
+        if prev == 8 {
+            if !vset(
+                &self.env,
+                &self.env.vot_dir.join("PPS_CURR/force_active"),
+                "0",
+            ) || !vset(&self.env, &self.env.vot_dir.join("PPS_CURR/force_val"), "0")
+            {
+                self.write_fail = true;
+            }
+        } else if prev == 15
+            && (!vset(
+                &self.env,
+                &self.env.vot_dir.join("UFCS_CURR/force_active"),
+                "0",
+            ) || !vset(
+                &self.env,
+                &self.env.vot_dir.join("UFCS_CURR/force_val"),
+                "0",
+            ))
+        {
+            self.write_fail = true;
+        }
+        log_line(&format!(
+            "PROTO_SWITCH {} -> {}; old CURR cleared & protocol state reset",
+            prev, next
+        ));
+        self.last_chgtype = next;
+        self.drop_lo_since_ms = 0;
+        self.last_written_ma = -1;
+        self.last_win_voter = None;
+        self.pid.reset_for_proto_switch(now);
+        self.gauge.slow_mode = false;
+        self.peak_tracker.reset();
+        self.throttle_hits = 0;
+        self.full_term.reset();
+        self.safety_shadow.reset();
+
+        if self.engaged {
+            self.active_proto = next;
+            if self.caps.supports_proto(next) && self.cap_valid {
+                self.refresh_eff();
+                self.set_initial_target(now);
+                return self.write_current(self.target_current, false);
+            }
+        }
+        true
+    }
+
     fn timer_reset(&mut self, reason: &str) -> bool {
         log_line(&format!(
-            "TIMER_RESET #{} start reason={} type={} soc={} temp={} vbat={} ibat={} peak={} tgt={} vbus={}",
+            "TIMER_RESET #{} start reason={} type={} soc={} temp={} vbat={} ibat={} peak_ibus={} tgt={} vbus={}",
             self.timer_reset_count + 1,
             reason,
             self.batt.charge_type,
@@ -1891,11 +1387,17 @@ impl Controller {
             self.batt.batt_temp,
             self.batt.vbat_mv,
             self.batt.ibat_ma,
-            self.adapter_peak_ibat,
+            self.peak_tracker.peak_ibus.0,
             self.target_current,
             self.batt.wired_vbus_mv
         ));
         self.csv_row("TIMER_START");
+
+        // Disable pdo_hook prior to intentional MMI disconnect pulse; sync_kernel_hooks() re-enables it afterward.
+        if self.pdo_hook_on || self.env.cvchg_param_dir.join("pdo_hook").exists() {
+            let _ = cv_set(&self.env, "pdo_hook", "0");
+            self.pdo_hook_on = false;
+        }
 
         let _ = vset(
             &self.env,
@@ -1970,9 +1472,7 @@ impl Controller {
                         self.renegotiate_until_ms = 0;
                         break;
                     }
-                    if (self.batt.charge_type == 8 || self.batt.charge_type == 15)
-                        && self.v_high_ok()
-                    {
+                    if self.caps.supports_proto(self.batt.charge_type) && self.v_high_ok() {
                         renego_ok = true;
                         self.saw_high_v = true;
                         self.renegotiate_until_ms = 0;
@@ -1994,13 +1494,32 @@ impl Controller {
             self.renegotiate_until_ms = 0;
         }
         self.last_timer_reset_ms = now_end;
-        self.adapter_peak_ibat = 0;
+        self.peak_tracker.reset();
         self.throttle_hits = 0;
         self.thermal.reset_window(self.batt.batt_temp, now_end);
-        self.gauge
-            .resync_baseline(self.batt.vbat_mv, self.batt.ibat_ma, now_end);
+        let v_high = self.v_high_ok();
+        let post_ibus = self
+            .policy
+            .cell_series
+            .cell_to_bus(CellMa(self.batt.ibat_ma), v_high);
+        self.gauge.resync_baseline_sample(
+            CellMv(self.batt.vbat_mv),
+            CellMa(self.batt.ibat_ma),
+            self.policy.cell_series,
+            v_high,
+            now_end,
+        );
         self.pid
             .reset_after_timer_reset(&self.eff, self.batt.vbat_mv, now_end);
+        self.target_current = post_timer_reset_target(
+            BusMa(self.target_current),
+            post_ibus,
+            self.batt.discharging,
+            self.cfg.ramp_coarse_ma,
+            BusMa(self.cap_current),
+            BusMa(self.ceiling),
+        )
+        .0;
 
         let ramp_tag = if renego_ok && self.batt.wired_vbus_mv < 8000 {
             " (ramping)"
@@ -2008,18 +1527,32 @@ impl Controller {
             ""
         };
         log_line(&format!(
-            "TIMER_RESET done pulse={:.3}s poll={}s renego={} count={} vbus={} ibat={} type={}{}",
+            "TIMER_RESET done pulse={:.3}s poll={}s renego={} count={} vbus={} ibat={} post_tgt={} type={}{}",
             pulse_ms as f64 / 1000.0,
             poll,
             u8::from(renego_ok),
             self.timer_reset_count,
             self.batt.wired_vbus_mv,
             self.batt.ibat_ma,
+            self.target_current,
             self.batt.charge_type,
             ramp_tag
         ));
         self.csv_row("TIMER_DONE");
         true
+    }
+
+    fn observe_kernel_safety_shadow(&mut self) {
+        if !self.engaged || !self.caps.supports_proto(self.batt.charge_type) {
+            return;
+        }
+        let res = read_kernel_safety_shadow(&self.env, self.batt.charge_type);
+        for line in self
+            .safety_shadow
+            .observe(self.batt.charge_type, &res, BusMa(self.target_current))
+        {
+            log_line(&line);
+        }
     }
 
     fn cleanup(&mut self) {
@@ -2040,6 +1573,9 @@ impl Controller {
         self.restore_vooc_temp_disable();
         if self.preserve_chg_disable {
             self.release_all("keep_chg_disable");
+        } else if self.clean_unplug_exit && !self.high_temp_hold {
+            // Normal unplug exit: clear control nodes only so service's post-exit sync causes zero 1->0->1 glitch.
+            self.release_forces("full", false);
         } else {
             self.release_all("full");
         }
@@ -2056,26 +1592,27 @@ impl Controller {
         }
         self.compress_old_csvs();
 
+        let tb_init = self.temp_bounds();
         log_line(&format!(
-            "cvchg {} (Rust / {} {}S soc={} kmi={} profile={}) start DRY_RUN={} thermal_tgt={} floor={} setpoint={} pps_sp={} pps_clamp={} fv={} red={} failsafe={} hold={} max_temp={} resume_temp={} cv_soc={} cv_vbat={} ufcs={} vooc={} pps={} bypass_buck={} ladder={}/+{}mv full_hook={} cap_max={} pps_cap={} div={}",
+            "cvchg {} (Rust / {} {} soc={} kmi={} profile={}) start DRY_RUN={} thermal_tgt={} floor={} setpoint={} pps_sp={} pps_clamp={} fv={} red={} failsafe={} hold={} max_temp={} resume_temp={} cv_soc={} cv_vbat={} ufcs={} vooc={} pps={} bypass_buck={} ladder={}/+{}mv full_hook={} cap_max={} pps_cap={} div={}",
             MODULE_VERSION,
-            self.dev.model,
-            self.dev.cell_series,
-            self.dev.soc_vendor.as_str(),
-            self.dev.kmi_key,
-            self.dev.profile_label,
+            self.policy.model,
+            self.policy.cell_series.as_str(),
+            self.policy.soc_vendor.as_str(),
+            self.policy.kmi_key,
+            self.policy.profile_label,
             u8::from(self.env.dry_run),
             self.cfg.thermal_target,
             self.cfg.derate_floor_ma,
             self.cfg.setpoint,
             self.cfg.pps_setpoint,
-            self.dev.pps_no_ladder_clamp_mv,
+            self.policy.pps_no_ladder_clamp.0,
             self.cfg.fv_target,
             self.cfg.hard_red,
             self.cfg.failsafe,
             self.cfg.failsafe_hold_ticks,
-            self.cfg.engage_max_temp,
-            self.cfg.engage_resume_temp,
+            tb_init.engage_max.0,
+            tb_init.engage_resume.0,
             self.cfg.soc_cv_only,
             self.cfg.vbat_cv_only,
             self.cfg.ufcs_enable,
@@ -2103,15 +1640,15 @@ impl Controller {
         let ht_active = ht_hold_is_active(
             &self.env,
             init_temp,
-            self.cfg.engage_max_temp,
-            self.cfg.engage_resume_temp,
+            tb_init.engage_max.0,
+            tb_init.engage_resume.0,
         );
         log_line("STARTUP_CLEANUP stale forces");
         if ht_active {
             self.high_temp_hold = true;
             self.high_temp_logged = true;
             if let Some(t) = init_temp {
-                if t >= self.cfg.engage_max_temp {
+                if t >= tb_init.engage_max.0 {
                     ht_hold_set(&self.env);
                 }
             }
@@ -2120,8 +1657,8 @@ impl Controller {
             log_line(&format!(
                 "STARTUP_HIGH_TEMP_HOLD temp={} max={} resume={} -> stock (protocol switches deferred)",
                 init_temp.map(|v| v.to_string()).unwrap_or_else(|| "NA".into()),
-                self.cfg.engage_max_temp,
-                self.cfg.engage_resume_temp
+                tb_init.engage_max.0,
+                tb_init.engage_resume.0
             ));
         } else if ht_hold_exists(&self.env) {
             ht_hold_clear(&self.env);
@@ -2129,7 +1666,7 @@ impl Controller {
             log_line(&format!(
                 "HIGH_TEMP_RESUME_STARTUP temp={} <= {} ufcs={} vooc={} pps={}",
                 init_temp.map(|v| v.to_string()).unwrap_or_else(|| "NA".into()),
-                self.cfg.engage_resume_temp,
+                tb_init.engage_resume.0,
                 self.cfg.ufcs_enable,
                 self.cfg.vooc_enable,
                 self.cfg.pps_enable
@@ -2224,7 +1761,7 @@ impl Controller {
             }
             if self.cfg.gauge_rate != self.gauge_last {
                 self.gauge_last = self.cfg.gauge_rate;
-                if self.engaged {
+                if self.engaged && self.caps.has_gauge_update {
                     if !vset(
                         &self.env,
                         &self.env.vot_dir.join("GAUGE_UPDATE/force_val"),
@@ -2274,15 +1811,7 @@ impl Controller {
             }
 
             self.update_cap();
-            let ladder_available = cvchg_loaded(&self.env)
-                && self.cfg.ladder_hook_enable == 1
-                && !self.ladder_dead;
-            self.eff = compute_eff_thresholds_full(
-                &self.cfg,
-                self.batt.charge_type,
-                ladder_available,
-                self.dev.pps_no_ladder_clamp_mv,
-            );
+            self.refresh_eff();
 
             if self.write_fail {
                 let usb_on = read_trimmed(&self.env.usb_online_file).unwrap_or_default();
@@ -2298,14 +1827,21 @@ impl Controller {
             }
 
             let now = now_ms();
-            self.gauge
-                .update(self.batt.vbat_mv, self.batt.ibat_ma, now);
+            let v_high_sample = self.v_high_ok();
+            self.gauge.update_sample(
+                CellMv(self.batt.vbat_mv),
+                CellMa(self.batt.ibat_ma),
+                self.policy.cell_series,
+                v_high_sample,
+                now,
+            );
 
             // Re-arm GAUGE_UPDATE if refresh degraded to >= 3.5s
             if self.engaged
+                && self.caps.has_gauge_update
                 && !self.failsafe_latched
                 && self.batt.wired_online == 1
-                && (self.batt.charge_type == 8 || self.batt.charge_type == 15)
+                && self.caps.supports_proto(self.batt.charge_type)
                 && self.gauge.slow_mode
                 && (self.gauge.engage_ms == 0 || now.saturating_sub(self.gauge.engage_ms) >= 6000)
                 && (self.gauge.rearm_ms == 0 || now.saturating_sub(self.gauge.rearm_ms) >= 15_000)
@@ -2366,8 +1902,9 @@ impl Controller {
             if self.batt.wired_online != 1 {
                 let usb_on = read_trimmed(&self.env.usb_online_file).unwrap_or_default();
                 if usb_on.is_empty() || usb_on == "0" {
+                    self.clean_unplug_exit = true;
                     if self.engaged {
-                        self.release_all("full");
+                        self.release_forces("full", self.high_temp_hold);
                     }
                     log_line(&format!(
                         "unplugged (usb_online={}), exit",
@@ -2474,7 +2011,7 @@ impl Controller {
             }
 
             if self.engaged && self.batt.vbat_mv >= self.cfg.failsafe {
-                let ibat_ibus = self.ibat_ibus_ma();
+                let ibat_ibus = self.ibat_ibus().0;
                 if self.batt.charge_type == 8 {
                     if self.failsafe_hits == 0 || self.gauge.fresh {
                         let fs_tgt = if !self.batt.discharging && ibat_ibus > 0 {
@@ -2499,12 +2036,14 @@ impl Controller {
                 if self.cap_current > 0 && self.target_current > self.cap_current {
                     self.target_current = self.cap_current;
                 }
-                if self.batt.charge_type == 8 || self.batt.charge_type == 15 {
+                if self.caps.supports_proto(self.batt.charge_type) {
                     let _ = self.write_current(self.target_current, false);
                 }
                 self.pid.integral = 0;
                 self.pid.freeze_raise = true;
                 self.cv_only = true;
+                self.pid.soft_cap_ma = None;
+                self.pid.soft_cap_stable_hits = 0;
 
                 let fs_instant = (self.cfg.failsafe + 25).min(4610);
                 let mut fs_counted = false;
@@ -2570,12 +2109,13 @@ impl Controller {
                 self.failsafe_last_hit_ms = 0;
             }
 
-            // High-temp fallback to stock
-            if self.batt.batt_temp >= self.cfg.engage_max_temp {
+            // High-temp fallback to stock (single unified entry `effective_temp_bounds`)
+            let tb = self.temp_bounds();
+            if self.batt.batt_temp >= tb.engage_max.0 {
                 if self.engaged {
                     log_line(&format!(
                         "HIGH_TEMP_RELEASE temp={} >= {} (proto={}) -> stock",
-                        self.batt.batt_temp, self.cfg.engage_max_temp, self.active_proto
+                        self.batt.batt_temp, tb.engage_max.0, self.active_proto
                     ));
                     self.csv_row("HIGH_TEMP_RELEASE");
                     self.high_temp_logged = false;
@@ -2584,9 +2124,7 @@ impl Controller {
                     if !self.engaged {
                         log_line(&format!(
                             "HIGH_TEMP_HOLD temp={} >= {} -> wait <= {}",
-                            self.batt.batt_temp,
-                            self.cfg.engage_max_temp,
-                            self.cfg.engage_resume_temp
+                            self.batt.batt_temp, tb.engage_max.0, tb.engage_resume.0
                         ));
                         self.csv_row("HIGH_TEMP_HOLD");
                     }
@@ -2597,9 +2135,7 @@ impl Controller {
                 } else if !ht_hold_exists(&self.env) {
                     log_line(&format!(
                         "HIGH_TEMP_HOLD temp={} >= {} -> wait <= {} (re-hold)",
-                        self.batt.batt_temp,
-                        self.cfg.engage_max_temp,
-                        self.cfg.engage_resume_temp
+                        self.batt.batt_temp, tb.engage_max.0, tb.engage_resume.0
                     ));
                     self.csv_row("HIGH_TEMP_HOLD");
                     self.release_all("full");
@@ -2620,7 +2156,7 @@ impl Controller {
                 sleep_interruptible(5000);
                 continue;
             } else if self.high_temp_hold {
-                if self.batt.batt_temp <= self.cfg.engage_resume_temp {
+                if self.batt.batt_temp <= tb.engage_resume.0 {
                     ht_hold_clear(&self.env);
                     self.high_temp_hold = false;
                     self.high_temp_logged = false;
@@ -2628,7 +2164,7 @@ impl Controller {
                     log_line(&format!(
                         "HIGH_TEMP_RESUME temp={} <= {} ufcs={} vooc={} pps={}",
                         self.batt.batt_temp,
-                        self.cfg.engage_resume_temp,
+                        tb.engage_resume.0,
                         self.cfg.ufcs_enable,
                         self.cfg.vooc_enable,
                         self.cfg.pps_enable
@@ -2716,7 +2252,7 @@ impl Controller {
                 let res_soc = self.cfg.term_soc - 5;
                 if self.batt.ui_soc < res_soc {
                     self.done_full = false;
-                    self.term_hits = 0;
+                    self.full_term.reset();
                     log_line(&format!(
                         "DONE_FULL_RESUME soc={} < {} (TERM_SOC={}) -> re-allow engage",
                         self.batt.ui_soc, res_soc, self.cfg.term_soc
@@ -2732,9 +2268,7 @@ impl Controller {
             if self.engaged && self.renegotiate_until_ms != 0 {
                 if now >= self.renegotiate_until_ms || self.batt.charge_type == 14 {
                     self.renegotiate_until_ms = 0;
-                } else if (self.batt.charge_type == 8 || self.batt.charge_type == 15)
-                    && self.cap_valid
-                {
+                } else if self.caps.supports_proto(self.batt.charge_type) && self.cap_valid {
                     // ready
                 } else {
                     self.write_state_file();
@@ -2743,45 +2277,13 @@ impl Controller {
                 }
             }
 
-            // Protocol switch handling
+            // Protocol switch handling (complete protocol-state reset + fresh initial target)
             if self.last_chgtype == 0 {
                 self.last_chgtype = self.batt.charge_type;
-            } else if self.batt.charge_type != self.last_chgtype {
-                if self.last_chgtype == 8 {
-                    if !vset(&self.env, &self.env.vot_dir.join("PPS_CURR/force_active"), "0")
-                        || !vset(&self.env, &self.env.vot_dir.join("PPS_CURR/force_val"), "0")
-                    {
-                        self.write_fail = true;
-                    }
-                } else if self.last_chgtype == 15
-                    && (!vset(
-                        &self.env,
-                        &self.env.vot_dir.join("UFCS_CURR/force_active"),
-                        "0",
-                    ) || !vset(&self.env, &self.env.vot_dir.join("UFCS_CURR/force_val"), "0"))
-                {
-                    self.write_fail = true;
-                }
-                log_line(&format!(
-                    "PROTO_SWITCH {} -> {}; old CURR cleared",
-                    self.last_chgtype, self.batt.charge_type
-                ));
-                self.last_chgtype = self.batt.charge_type;
-                self.drop_lo_since_ms = 0;
-                self.last_written_ma = -1;
-                if self.engaged {
-                    self.active_proto = self.batt.charge_type;
-                    if (self.batt.charge_type == 8 || self.batt.charge_type == 15)
-                        && self.cap_valid
-                    {
-                        if self.target_current > self.cap_current {
-                            self.target_current = self.cap_current;
-                        }
-                        if !self.write_current(self.target_current, false) {
-                            continue;
-                        }
-                    }
-                }
+            } else if self.batt.charge_type != self.last_chgtype
+                && !self.handle_proto_switch(now)
+            {
+                continue;
             }
 
             // drop_count recovery
@@ -2816,8 +2318,8 @@ impl Controller {
                 self.drop_temp_ref = self.batt.batt_temp;
             }
 
-            // Protocol filter (only engage PPS=8 & UFCS=15)
-            if self.batt.charge_type != 8 && self.batt.charge_type != 15 {
+            // Protocol filter (respect PlatformCaps so single-protocol trimmed devices never mis-engage)
+            if !self.caps.supports_proto(self.batt.charge_type) {
                 if self.engaged {
                     log_line(&format!(
                         "unsupported protocol type={} -> release",
@@ -2864,33 +2366,30 @@ impl Controller {
                 }
                 self.set_cv_only();
                 self.set_initial_target(now);
-                self.pid.integral = 0;
-                self.pid.last_error = 0;
-                self.pid.seen_warn_vbat = false;
-                self.pid.ir_drop_hold = false;
                 let now_eng = now_ms();
-                self.pid.last_ms = now_eng;
+                self.pid.reset_for_proto_switch(now_eng);
                 self.last_written_ma = -1;
+                self.last_win_voter = None;
                 if !self.write_current(self.target_current, false) {
                     continue;
                 }
                 self.engaged = true;
                 self.active_proto = self.batt.charge_type;
-                self.term_hits = 0;
+                self.full_term.reset();
                 self.saw_high_v = false;
-                self.pid.freeze_raise = false;
                 self.failsafe_hits = 0;
                 self.failsafe_since_ms = 0;
                 self.failsafe_last_hit_ms = 0;
                 self.drop_lo_since_ms = 0;
                 self.ladder_dead = false;
-                self.adapter_peak_ibat = 0;
+                self.peak_tracker.reset();
                 self.throttle_hits = 0;
                 self.last_timer_reset_ms = now_eng;
                 self.gauge.engage_ms = now_eng;
                 self.gauge.rearm_ms = 0;
                 self.gauge.stale = false;
                 self.gauge.slow_mode = false;
+                self.safety_shadow.reset();
                 if should_conservative_engage(
                     &self.eff,
                     self.batt.vbat_mv,
@@ -2901,8 +2400,6 @@ impl Controller {
                     self.gauge.fresh = false;
                     self.gauge.seen_fresh = false;
                 } else {
-                    // Low-V/low-SOC with positive current: allow coarse ramp on tick-1 ENGAGE
-                    // (stale >= 2.5s still gates raise if gauge stops updating).
                     self.gauge.seen_fresh = true;
                 }
                 if self.dropped_to_5v {
@@ -2935,6 +2432,9 @@ impl Controller {
                 self.sync_kernel_hooks();
             }
 
+            // Shadow-only observation of OEM hardware/connector thermal safety voters
+            self.observe_kernel_safety_shadow();
+
             self.set_cv_only();
             if self.batt.vbat_mv >= self.eff.warn {
                 self.pid.seen_warn_vbat = true;
@@ -2953,17 +2453,16 @@ impl Controller {
                 self.zero_ibat_hits = 0;
             }
 
-            let ibat_ibus = self.ibat_ibus_ma();
+            let ibat_ibus = self.ibat_ibus();
             if self.engaged
                 && self.batt.charge_type == 15
                 && !self.batt.discharging
                 && self.v_high_ok()
-                && ibat_ibus > self.adapter_peak_ibat
             {
-                self.adapter_peak_ibat = ibat_ibus;
+                self.peak_tracker.observe(ibat_ibus);
             }
 
-            // On-demand UFCS Timer Reset + 180min fallback
+            // On-demand UFCS Timer Reset + 180min fallback (relative thresholds + anti-glitch sustained peak)
             let now_tr = now_ms();
             if self.cfg.timer_reset_enable == 1
                 && self.engaged
@@ -2977,7 +2476,7 @@ impl Controller {
                 && self.batt.vbat_mv < self.eff.setpoint - self.cfg.timer_reset_vbat_margin
                 && self.batt.ui_soc < self.cfg.timer_reset_soc
                 && self.timer_reset_count < self.cfg.timer_reset_max
-                && self.batt.batt_temp < self.cfg.engage_max_temp - 20
+                && self.batt.batt_temp < tb.engage_max.0 - 20
                 && (self.thermal.drop_ms == 0
                     || now_tr.saturating_sub(self.thermal.drop_ms) >= 30_000)
             {
@@ -2989,12 +2488,13 @@ impl Controller {
                     self.write_state_file();
                     continue;
                 } else if tr_elapsed >= tr_min_ms
-                    && self.target_current >= 5800
-                    && self.ceiling >= 5800
-                    && ibat_ibus >= 2000
-                    && self.target_current - ibat_ibus >= 1200
-                    && self.adapter_peak_ibat >= self.target_current - 800
-                    && self.adapter_peak_ibat - ibat_ibus >= 1000
+                    && eval_timer_reset_throttle(
+                        BusMa(self.cap_current),
+                        BusMa(self.target_current),
+                        BusMa(self.ceiling),
+                        self.peak_tracker.peak_ibus,
+                        ibat_ibus,
+                    )
                 {
                     self.throttle_hits += 1;
                     if self.throttle_hits >= 3 {
@@ -3017,33 +2517,39 @@ impl Controller {
             let now_th = now_ms();
             self.ceiling = self.run_thermal_step(now_th);
 
-            // HARD_RED emergency current cut
+            // HARD_RED emergency current cut (Stage A OverVoltCut -> Stage B Min-Vote + soft ratchet)
             if self.batt.vbat_mv >= self.eff.hard_red {
-                let mut red_base = self.target_current;
-                if !self.batt.discharging && ibat_ibus > 0 && red_base > ibat_ibus {
-                    red_base = ibat_ibus;
-                }
-                let mut next_curr = red_base * (100 - MAX_STEP_EMERG_PCT) / 100;
-                if self.batt.charge_type == 8
-                    && !self.batt.discharging
-                    && ibat_ibus > 550
-                {
-                    next_curr = next_curr.min(ibat_ibus - 250);
-                } else if self.batt.charge_type == 15 && self.last_written_ma >= 350 {
-                    next_curr = next_curr.min(self.last_written_ma - 50);
-                }
-                if next_curr >= self.target_current && self.target_current > 0 {
-                    next_curr = self.target_current - 1;
-                }
-                self.target_current = next_curr.min(self.ceiling).min(self.cap_current).max(300);
+                let cand = TwoStageArbiter::build_hard_red_cut(
+                    self.batt.charge_type,
+                    self.batt.discharging,
+                    ibat_ibus,
+                    BusMa(self.target_current),
+                    BusMa(self.last_written_ma),
+                );
+                let dec = TwoStageArbiter::arbitrate(
+                    cand,
+                    StageBVotes {
+                        cap: Some(BusMa(self.cap_current.max(300))),
+                        thermal: Some(BusMa(self.ceiling.max(300))),
+                        pps_env: None,
+                        kernel_safety: None,
+                    },
+                    BusMa(self.last_written_ma),
+                );
+                self.target_current = dec.target.0.max(300).min(self.cap_current.max(300));
                 if !self.write_current(self.target_current, false) {
                     continue;
                 }
-                self.pid.integral = 0;
-                self.pid.freeze_raise = true;
+                self.pid
+                    .latch_overvolt_soft_cap(BusMa(self.target_current), self.cv_only);
+                self.note_win_voter(dec.win_voter, BusMa(self.target_current), true);
                 log_line(&format!(
-                    "HARD_RED vbat={} red={} ibat={} -> target={} (raise frozen)",
-                    self.batt.vbat_mv, self.eff.hard_red, self.batt.ibat_ma, self.target_current
+                    "HARD_RED vbat={} red={} ibat={} -> target={} win={} (raise frozen)",
+                    self.batt.vbat_mv,
+                    self.eff.hard_red,
+                    self.batt.ibat_ma,
+                    self.target_current,
+                    dec.win_voter.as_str()
                 ));
                 self.csv_row("HARD_RED");
                 self.write_state_file();
@@ -3107,24 +2613,38 @@ impl Controller {
                 continue;
             }
 
-            // Full-charge termination
-            if self.batt.ui_soc >= self.cfg.term_soc
-                && !self.batt.discharging
-                && self.batt.ibat_ma <= self.cfg.term_curr
-            {
-                self.term_hits += 1;
-                if self.term_hits >= self.cfg.term_count {
+            // Dual-condition gentle full-charge termination (Scheme A unified ibat_ibus + 30s CV tail fallback)
+            match self.full_term.step(
+                &self.cfg,
+                &self.eff,
+                self.cv_only,
+                self.batt.ui_soc,
+                self.batt.discharging,
+                CellMv(self.batt.vbat_mv),
+                ibat_ibus,
+                now_th,
+            ) {
+                FullTermOutcome::Primary => {
                     log_line(&format!(
-                        "TERMINATE soc={} ibat={} -> release all",
-                        self.batt.ui_soc, self.batt.ibat_ma
+                        "TERMINATE soc={} ibat={} ibat_ibus={} term_curr={} -> release to stock",
+                        self.batt.ui_soc, self.batt.ibat_ma, ibat_ibus.0, self.cfg.term_curr
                     ));
                     self.done_full = true;
                     self.release_and_sync_proto("full");
                     self.write_state_file();
                     continue;
                 }
-            } else {
-                self.term_hits = 0;
+                FullTermOutcome::TailFallback { duration_ms } => {
+                    log_line(&format!(
+                        "TERMINATE_TAIL soc={} vbat={} ibat_ibus={} dur={}ms -> gentle handover to stock buck",
+                        self.batt.ui_soc, self.batt.vbat_mv, ibat_ibus.0, duration_ms
+                    ));
+                    self.done_full = true;
+                    self.release_and_sync_proto("full");
+                    self.write_state_file();
+                    continue;
+                }
+                FullTermOutcome::None => {}
             }
 
             if self.target_current > self.ceiling {
@@ -3132,6 +2652,7 @@ impl Controller {
                 if !self.write_current(self.target_current, false) {
                     continue;
                 }
+                self.note_win_voter(VoteSource::Thermal, BusMa(self.target_current), true);
                 log_line(&format!(
                     "THERMAL t={} pred={} tgt={} ith={} ceiling={} target={}",
                     self.batt.batt_temp,
@@ -3143,7 +2664,7 @@ impl Controller {
                 ));
             }
 
-            // EMERG over-volt_max step-down
+            // EMERG over-volt_max step-down (Stage A OverVoltCut -> Stage B Min-Vote + soft ratchet)
             let now_pid = now_ms();
             let dt_ms = now_pid.saturating_sub(self.pid.last_ms).max(1) as i64;
             self.pid.last_ms = now_pid;
@@ -3151,33 +2672,39 @@ impl Controller {
 
             if self.batt.vbat_mv > self.eff.volt_max {
                 let exceed = self.batt.vbat_mv - self.eff.volt_max;
-                let step_pct = (1 + exceed / 3).clamp(1, 8);
-                let mut em_base = self.target_current;
-                if !self.batt.discharging && ibat_ibus > 0 && em_base > ibat_ibus {
-                    em_base = ibat_ibus;
-                }
-                let mut next_curr = em_base * (100 - step_pct) / 100;
-                if self.batt.charge_type == 8
-                    && !self.batt.discharging
-                    && ibat_ibus > 550
-                    && exceed >= 3
-                {
-                    next_curr = next_curr.min(ibat_ibus - 250);
-                } else if self.batt.charge_type == 15 && self.last_written_ma >= 350 {
-                    next_curr = next_curr.min(self.last_written_ma - 50);
-                }
-                if next_curr >= self.target_current && self.target_current > 0 {
-                    next_curr = self.target_current - 1;
-                }
-                self.target_current = next_curr.max(300);
-                self.pid.integral = 0;
-                self.pid.freeze_raise = true;
+                let (step_pct, cand) = TwoStageArbiter::build_emerg_cut(
+                    self.batt.charge_type,
+                    self.batt.discharging,
+                    exceed,
+                    ibat_ibus,
+                    BusMa(self.target_current),
+                    BusMa(self.last_written_ma),
+                );
+                let dec = TwoStageArbiter::arbitrate(
+                    cand,
+                    StageBVotes {
+                        cap: Some(BusMa(self.cap_current.max(300))),
+                        thermal: Some(BusMa(self.ceiling.max(300))),
+                        pps_env: None,
+                        kernel_safety: None,
+                    },
+                    BusMa(self.last_written_ma),
+                );
+                self.target_current = dec.target.0.max(300);
+                self.pid
+                    .latch_overvolt_soft_cap(BusMa(self.target_current), self.cv_only);
                 if !self.write_current(self.target_current, false) {
                     continue;
                 }
+                self.note_win_voter(dec.win_voter, BusMa(self.target_current), true);
                 log_line(&format!(
-                    "EMERG vbat={} vmax={} exceed={} mV step={} percent -> {}",
-                    self.batt.vbat_mv, self.eff.volt_max, exceed, step_pct, self.target_current
+                    "EMERG vbat={} vmax={} exceed={} mV step={} percent -> {} win={}",
+                    self.batt.vbat_mv,
+                    self.eff.volt_max,
+                    exceed,
+                    step_pct,
+                    self.target_current,
+                    dec.win_voter.as_str()
                 ));
                 self.csv_row("EMERG");
                 self.write_state_file();
@@ -3191,7 +2718,7 @@ impl Controller {
                 &self.gauge,
                 self.batt.charge_type,
                 self.batt.vbat_mv,
-                ibat_ibus,
+                ibat_ibus.0,
                 self.batt.ui_soc,
                 self.batt.discharging,
                 v_high,
@@ -3203,9 +2730,9 @@ impl Controller {
                 &self.eff,
                 &self.gauge,
                 self.batt.charge_type,
-                self.dev.cell_series,
+                self.policy.cell_series.as_u8(),
                 self.batt.vbat_mv,
-                ibat_ibus,
+                ibat_ibus.0,
                 self.batt.ui_soc,
                 self.batt.discharging,
                 v_high,
@@ -3219,11 +2746,11 @@ impl Controller {
             );
             if !was_ir_hold && self.pid.ir_drop_hold {
                 log_line(&format!(
-                    "IR_DROP_HOLD vbat={} dv={} ibat={} di={} vbus={} -> coarse paused until >= {}",
+                    "IR_DROP_HOLD vbat={} dv={} ibat={} di_ibus={} vbus={} -> coarse paused until >= {}",
                     self.batt.vbat_mv,
                     self.gauge.dv_mv,
                     self.batt.ibat_ma,
-                    self.gauge.di_ma,
+                    self.gauge.effective_di_ibus(self.policy.cell_series.as_u8(), v_high),
                     self.batt.wired_vbus_mv,
                     self.eff.warn
                 ));
@@ -3232,6 +2759,7 @@ impl Controller {
             if out.should_write && !self.write_current(self.target_current, false) {
                 continue;
             }
+            self.note_win_voter(out.win_voter, BusMa(self.target_current), out.should_write);
             self.write_state_file();
             self.csv_row(&format!(
                 "adj={} err={} int={}",
@@ -3249,6 +2777,46 @@ impl Controller {
         }
 
         0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_policy(&self) -> &DevicePolicy {
+        &self.policy
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_eff(&self) -> EffThresholds {
+        self.eff
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_state_mut(
+        &mut self,
+    ) -> (
+        &mut BatteryLog,
+        &mut PidState,
+        &mut GaugeTracker,
+        &mut i64,
+        &mut i64,
+        &mut i64,
+        &mut bool,
+        &mut bool,
+    ) {
+        (
+            &mut self.batt,
+            &mut self.pid,
+            &mut self.gauge,
+            &mut self.target_current,
+            &mut self.cap_current,
+            &mut self.last_chgtype,
+            &mut self.engaged,
+            &mut self.cap_valid,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_disarm_cleanup(&mut self) {
+        self.cleanup_done = true;
     }
 }
 

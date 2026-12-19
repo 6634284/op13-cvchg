@@ -310,17 +310,17 @@ impl CellSeries {
    - **双条件温和满充交还**：
      1. 主截止：`ui_soc >= cfg.term_soc` 且非放电态且电流达截止阈值（连续 `term_count` 拍）；
      2. 兜底防挂死收尾（借鉴原厂 `sw_full + iterm`）：`cv_only == true && ui_soc >= 98 && !discharging && vbat_mv >= eff.setpoint - 15 && ibat_ibus <= 350` 持续 30 秒以上时温和释放回原厂 Buck 完成最后 1–2% 涓流截止。
-7. **控制门槛相对化（待回放标定参数表）**：
-   - 下列相对标尺旨在替换原 OP13 100W/55W 绝对常数；其中带“**待回放标定**”标记的新比例常数在 Phase 3 切正前必须通过多功率样本回放（33W / 55W / 65W / 100W / 150W）确认无误触发（特别防止 33W 等无 3 分钟降档机制的适配器误触 `TIMER_RESET`）：
+7. **控制门槛相对化（已拍板参数表）**：
+   - 下列相对标尺替换原 OP13 100W/55W 绝对常数，已结合多功率样本（33W / 44W / 55W / 80W / 100W / 120W / 150W）与真我 GT7 Pro 120W 实机日志拍板定型：
 
-   | 参数项 | 现行绝对常数 | 候选相对表达式 | 状态 / 标定约束 |
+   | 参数项 | 现行绝对常数 | 拍板相对表达式 | 状态 / 标定说明 |
    | :--- | :--- | :--- | :--- |
-   | **Timer Reset 激活门槛** | `target >= 5800 && ceiling >= 5800` | `target >= (cap * 60 / 100).max(4000)`（高功率 ≥65W 档；33W/55W 是否启用待定） | **待回放标定**（100W 档等价于 `5460–5800mA`；33W 档禁止下探至 2500mA 防误触） |
-   | **Timer Reset 跌落差值** | `target - ibat >= 1200`, `peak - ibat >= 1000` | `delta_tgt >= (cap * 15 / 100).clamp(600, 1200)`, `delta_peak >= (cap * 12 / 100).clamp(500, 1000)` | **待回放标定** |
-   | **温控反饱和门限** | `ibat_ibus < ith_cur - 600` | `ibat_ibus < ith_cur - (cap * 12 / 100).clamp(300, 600)` | **待回放标定**（100W 维持 600mA；3A PPS 缩至 360mA） |
-   | **PPS 高压初值门限** | `vbat_mv >= 4300` | `vbat_mv >= eff.setpoint - 250` | **已推导可落地**（OP13 `4550-250=4300` 零偏差；OP12 `4460-250=4210`） |
-   | **`v_high_ok` 边界一致性** | `v_high_ok` 用 `>`，`set_initial_target` 用 `>=` | 统一收口调用 `v_high_ok()`（`>`） | **已确认可落地** |
-   | **满充截止电流 `TERM_CURR`** | 电芯侧 `ibat_ma <= 1100` | 优先统一为总线侧 `ibat_ibus <= term_curr`（1S/2S 同 ~10W 收尾）或在 `DevicePolicy` 按拓扑分设默认 | **待维护者拍板确认口径** |
+   | **Timer Reset 激活门槛** | `target >= 5800 && ceiling >= 5800 && peak >= target - 800` | 删除 `peak >= target - 800`；新增抗毛刺持续峰值 `sustained_ibus = prev_ibus.min(cur_ibus)` 更新 `adapter_peak_ibus`；准入 `tr_floor = (cap * 55 / 100).clamp(4500, 5800)`，要求 `target >= tr_floor && ceiling >= tr_floor && adapter_peak_ibus >= tr_floor` | **已拍板落地**（修复 GT7 Pro 120W `cap=10909 / peak≈9100` 永久死锁；自然覆盖 80W/100W/120W/150W，屏蔽 33W/44W 误触） |
+   | **Timer Reset 跌落差值** | `target - ibat >= 1200`, `peak - ibat >= 1000` | `adapter_peak_ibus - ibat_ibus >= (adapter_peak_ibus * 12 / 100).clamp(900, 1200)` 且 `target - ibat_ibus >= 1000` 且 `ibat_ibus >= 2000` 连续 3 拍 | **已拍板落地** |
+   | **温控反饱和门限** | `ibat_ibus < ith_cur - 600` | `ibat_ibus < ith_cur - (cap * 12 / 100).clamp(300, 600)` | **已拍板落地**（100W/55W 维持 600mA；3A PPS / 33W 缩至 360mA） |
+   | **PPS 高压初值门限** | `vbat_mv >= 4300` | `vbat_mv >= eff.setpoint - 250` | **已拍板落地**（OP13 `4550-250=4300` 零偏差；OP12 `4460-250=4210`） |
+   | **`v_high_ok` 边界一致性** | `v_high_ok` 用 `>`，`set_initial_target` 用 `>=` | 统一收口调用 `v_high_ok()`（`>`） | **已拍板落地** |
+   | **满充截止电流 `TERM_CURR`** | 电芯侧 `ibat_ma <= 1100` | **方案 A**：统一 11V 总线等效电流 `ibat_ibus <= cfg.term_curr` | **已拍板落地**（1S/2S 同 ~10W / ~0.28–0.37C 优雅交还原厂 5V Buck 收尾，避免 1S CP 欠流退出） |
 
 8. **状态机转换完整清理**：
    - `PROTO_SWITCH`（8 ↔ 15 直切）：清旧 `*_CURR`，重置协议态（`pid.integral = 0`、`pid.last_error = 0`、`pid.seen_warn_vbat = false`、`pid.ir_drop_hold = false`、`gauge.slow_mode = false`、清除旧协议软封顶），按新协议重新执行 `set_initial_target`；

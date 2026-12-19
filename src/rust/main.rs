@@ -113,8 +113,14 @@ mod tests {
     };
     use crate::control::{
         compute_eff_thresholds, compute_eff_thresholds_full, compute_eff_thresholds_with_ladder,
-        compute_pps_envelope, file_meta_sig, ibat_to_ibus_ma, should_conservative_engage,
-        GaugeTracker, PidState, ThermalState, PPS_SAFE_CLAMP_NO_LADDER_MV,
+        compute_pps_envelope, effective_temp_bounds, effective_temp_bounds_for_proto,
+        eval_timer_reset_throttle, file_meta_sig, ibat_to_ibus_ma, need_ladder_hook,
+        parse_kernel_safety_votes, parse_warm_stat, post_timer_reset_target,
+        should_conservative_engage, thermal_anti_windup_margin, timer_reset_floor,
+        timer_reset_peak_drop_req, CandidateKind, Controller, EffThresholds, FullTermOutcome,
+        FullTermTracker, GaugeTracker, KernelSafetyShadowTracker, PidState, StageACandidate,
+        StageBVotes, SustainedPeakTracker, ThermalState, TwoStageArbiter, VoteSource,
+        PPS_SAFE_CLAMP_NO_LADDER_MV,
     };
     use crate::device::{
         check_platform_support, find_elf64_defined_symbols, lookup_profile, parse_kmi_key,
@@ -130,9 +136,9 @@ mod tests {
     use crate::sys::{
         classify_module_argv, clear_all_forces, clear_control_forces, find_shell_back_tz,
         get_device_model, has_other_service_in_tree, is_valid_cell_vbat_mv, normalize_dir,
-        parse_tz_offset_hhmm, plc_bypass_status, read_battery_log, set_disable_node,
-        sync_protocol_disables, unix_to_civil_with_offset, SysEnv, SysEnvOverrides,
-        CONTROL_VOT_NODES, PROTO_DISABLE_NODES, VOT_NODES,
+        parse_tz_offset_hhmm, plc_bypass_status, read_adapter_imax, read_battery_log,
+        set_disable_node, sync_protocol_disables, unix_to_civil_with_offset, SysEnv,
+        SysEnvOverrides, CONTROL_VOT_NODES, PROTO_DISABLE_NODES, VOT_NODES,
     };
     use crate::units::{BusMa, CellMa, CellMv, CellSeries, Temp01C};
     use crate::webui::{dispatch_webui, validate_csv_name};
@@ -2214,5 +2220,753 @@ mod tests {
         );
         // Killed by SIGTERM -> exit code is None -> mapped to -1
         assert_eq!(rc, -1);
+    }
+
+    #[test]
+    fn test_phase3_two_stage_arbiter_priority_and_op13_differential_replay() {
+        // 1. Stage B tie-break priority: KernelSafety > Cap > Thermal > PpsEnv > OverVoltCut > Candidate
+        let cand_pid = StageACandidate {
+            kind: CandidateKind::PidStep,
+            target: BusMa(5000),
+            adjust: 1,
+            wants_write: true,
+            force_write: false,
+        };
+        let d_ks = TwoStageArbiter::arbitrate(
+            cand_pid,
+            StageBVotes {
+                cap: Some(BusMa(5000)),
+                thermal: Some(BusMa(5000)),
+                pps_env: Some(BusMa(5000)),
+                kernel_safety: Some(BusMa(5000)),
+            },
+            BusMa(4500),
+        );
+        assert_eq!((d_ks.target, d_ks.win_voter, d_ks.should_write), (BusMa(5000), VoteSource::KernelSafety, true));
+
+        let d_cap = TwoStageArbiter::arbitrate(
+            cand_pid,
+            StageBVotes {
+                cap: Some(BusMa(5000)),
+                thermal: Some(BusMa(5000)),
+                pps_env: Some(BusMa(5000)),
+                kernel_safety: None,
+            },
+            BusMa(4500),
+        );
+        assert_eq!(d_cap.win_voter, VoteSource::Cap);
+
+        let d_th = TwoStageArbiter::arbitrate(
+            cand_pid,
+            StageBVotes {
+                cap: Some(BusMa(6000)),
+                thermal: Some(BusMa(5000)),
+                pps_env: Some(BusMa(5000)),
+                kernel_safety: None,
+            },
+            BusMa(4500),
+        );
+        assert_eq!(d_th.win_voter, VoteSource::Thermal);
+
+        let d_env = TwoStageArbiter::arbitrate(
+            cand_pid,
+            StageBVotes {
+                cap: Some(BusMa(6000)),
+                thermal: Some(BusMa(6000)),
+                pps_env: Some(BusMa(5000)),
+                kernel_safety: None,
+            },
+            BusMa(4500),
+        );
+        assert_eq!(d_env.win_voter, VoteSource::PpsEnv);
+
+        let cand_ov = StageACandidate {
+            kind: CandidateKind::OverVoltCut,
+            target: BusMa(4200),
+            adjust: -1,
+            wants_write: true,
+            force_write: true,
+        };
+        let d_ov = TwoStageArbiter::arbitrate(
+            cand_ov,
+            StageBVotes {
+                cap: Some(BusMa(5000)),
+                thermal: Some(BusMa(5000)),
+                pps_env: Some(BusMa(3000)), // ignored for OverVoltCut
+                kernel_safety: None,
+            },
+            BusMa(4500),
+        );
+        assert_eq!((d_ov.target, d_ov.win_voter), (BusMa(4200), VoteSource::OverVoltCut));
+
+        // PpsHold ignores PpsEnv hysteresis pullback while immediately obeying Thermal drop
+        let cand_hold = StageACandidate {
+            kind: CandidateKind::PpsHold,
+            target: BusMa(2376),
+            adjust: 1,
+            wants_write: true,
+            force_write: false,
+        };
+        let d_hold_ok = TwoStageArbiter::arbitrate(
+            cand_hold,
+            StageBVotes {
+                cap: Some(BusMa(5000)),
+                thermal: Some(BusMa(5000)),
+                pps_env: Some(BusMa(2340)),
+                kernel_safety: None,
+            },
+            BusMa(2376),
+        );
+        assert_eq!((d_hold_ok.target, d_hold_ok.should_write), (BusMa(2376), false));
+        let d_hold_th = TwoStageArbiter::arbitrate(
+            cand_hold,
+            StageBVotes {
+                cap: Some(BusMa(5000)),
+                thermal: Some(BusMa(2200)),
+                pps_env: Some(BusMa(2340)),
+                kernel_safety: None,
+            },
+            BusMa(2376),
+        );
+        assert_eq!(
+            (d_hold_th.target, d_hold_th.should_write, d_hold_th.win_voter),
+            (BusMa(2200), true, VoteSource::Thermal)
+        );
+
+        // 2. Differential replay gate: pre-Phase-3 legacy OP13 decision stream vs new Two-Stage Arbiter
+        //    across 100W UFCS, 55W PPS, and 33W UFCS sequences (asserting 0 unexpected target deviations).
+        #[derive(Clone, Default)]
+        struct LegacyPid {
+            integral: i64,
+            last_error: i64,
+            warn_tick: i64,
+            seen_warn_vbat: bool,
+            ir_drop_hold: bool,
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn legacy_step(
+            st: &mut LegacyPid,
+            cfg: &Config,
+            eff: &EffThresholds,
+            g: &GaugeTracker,
+            chgtype: i64,
+            vbat: i64,
+            ibat: i64,
+            soc: i64,
+            cv_only: bool,
+            cap: i64,
+            ceil: i64,
+            dt_ms: i64,
+            pps_env: i64,
+            mut tgt: i64,
+            last_wr: i64,
+        ) -> (i64, bool, i64) {
+            let err = eff.setpoint - vbat;
+            if vbat >= eff.warn {
+                st.seen_warn_vbat = true;
+                st.ir_drop_hold = false;
+            } else if st.seen_warn_vbat && g.fresh && g.dv_mv <= -60 && g.di_ma <= -400 {
+                st.ir_drop_hold = true;
+            }
+            let pps_db = chgtype == 8
+                && g.seen_fresh
+                && vbat < eff.stop
+                && tgt < ibat + 220
+                && (!g.slow_mode || vbat < eff.warn);
+            if err > 0 && (!g.stale || pps_db) {
+                st.integral += err * dt_ms / 1000;
+            } else if err < 0 {
+                if st.integral > 0 {
+                    st.integral /= 4;
+                }
+                let mut s = err * dt_ms / 1000;
+                if s == 0 {
+                    s = -1;
+                }
+                st.integral += s;
+            } else if err == 0 {
+                st.integral = st.integral * 3 / 4;
+            }
+            st.integral = st.integral.clamp(-200, 200);
+            let mut ddt = dt_ms;
+            if g.fresh && (g.dt_ms as i64) > ddt {
+                ddt = (g.dt_ms as i64).min(10_000);
+            }
+            let deriv = (err - st.last_error) * 10_000 / ddt;
+            st.last_error = err;
+            let sup = !st.ir_drop_hold && vbat < eff.warn && vbat + g.dv_mv.max(0) < eff.warn;
+            let ed = if sup && deriv < 0 { 0 } else { deriv };
+            let p = cfg.kp * err + cfg.ki * st.integral + cfg.kd * ed;
+            let mut adj = if p > 0 { 1 } else if p < 0 { -1 } else { 0 };
+            if vbat > eff.setpoint && adj > 0 {
+                adj = 0;
+            }
+            if vbat < eff.setpoint
+                && adj < 0
+                && (vbat < eff.stop || !g.fresh || g.dv_mv < 8 || vbat + g.dv_mv < eff.setpoint)
+            {
+                adj = 0;
+            }
+            if adj > 0 {
+                if vbat >= eff.stop {
+                    adj = 0;
+                }
+                if vbat >= eff.warn {
+                    st.warn_tick = (st.warn_tick + 1) % 2;
+                    if st.warn_tick == 1 {
+                        adj = 0;
+                    }
+                }
+                if g.stale && !pps_db {
+                    adj = 0;
+                }
+                if cv_only {
+                    adj = 0;
+                }
+            }
+            let clamp_t = |mut t: i64| -> i64 {
+                t = t.min(ceil).min(cap);
+                if pps_env > 0 {
+                    t = t.min(pps_env);
+                }
+                t.max(0)
+            };
+            let low_f = chgtype == 8 && !cv_only && cfg.ramp_coarse_ma > 0 && !g.slow_mode && vbat < eff.setpoint - 220 && soc < 75;
+            let mid_h = chgtype == 8 && !cv_only && cfg.ramp_coarse_ma > 0 && !g.slow_mode && !low_f && vbat < eff.warn;
+            let hyst = if chgtype == 8 && vbat < eff.warn && !g.slow_mode && !st.ir_drop_hold { 150 } else { 0 };
+            let floor = if low_f { ibat + 450 } else if mid_h { ibat + 250 } else { i64::MAX };
+            let hold = adj > 0 && pps_env > 0 && tgt <= pps_env + hyst && (((low_f || mid_h) && tgt >= floor) || (hyst > 0 && tgt >= pps_env));
+            let mut sw = false;
+            if cv_only && tgt < 300 && vbat < eff.setpoint && adj == 0 {
+                tgt = clamp_t(300);
+                sw = tgt != last_wr;
+            } else if hold {
+                tgt = tgt.min(ceil).min(cap).max(0);
+                sw = last_wr < 0 || tgt != last_wr;
+            } else if adj != 0 {
+                let mut cok = false;
+                let mut cstep = cfg.ramp_coarse_ma;
+                if adj > 0 && cstep > 0 && !st.ir_drop_hold && g.seen_fresh && !g.stale && cap > 0 && tgt < cap * cfg.ramp_coarse_below_pct / 100 {
+                    if chgtype == 8 {
+                        if g.slow_mode {
+                            if g.fresh && vbat < eff.warn { cstep = cstep.min(150); cok = true; }
+                        } else if vbat < eff.setpoint - 220 && soc < 75 {
+                            cstep = (cstep * 2).min(1000); cok = true;
+                        } else if vbat < eff.warn {
+                            cstep = cstep.min(250); cok = true;
+                        }
+                    } else if vbat < eff.setpoint - 120 {
+                        cok = true;
+                    } else if vbat < eff.warn {
+                        cstep = (cstep / 2).max(100); cok = true;
+                    }
+                }
+                let mut nxt = if cok { tgt + cstep } else { tgt * (100 + adj) / 100 };
+                if adj > 0 && nxt <= tgt { nxt = tgt + 1; }
+                if adj < 0 && nxt >= tgt && tgt > 0 { nxt = tgt - 1; }
+                tgt = nxt;
+                if !cv_only && tgt < 500 { tgt = 500; } else if cv_only && tgt < 300 && vbat < eff.setpoint { tgt = 300; }
+                tgt = clamp_t(tgt);
+                sw = tgt != last_wr;
+            } else if pps_env > 0 && tgt > pps_env + hyst {
+                tgt = clamp_t(pps_env);
+                sw = tgt != last_wr;
+            } else if last_wr < 0 {
+                tgt = clamp_t(tgt);
+                sw = true;
+            }
+            (adj, sw, tgt)
+        }
+
+        let cfg = Config::default();
+
+        // Replay A: 100W UFCS (cap=9100) full ramp -> warn -> stop -> CV -> thermal derate
+        let eff15 = compute_eff_thresholds(&cfg, 15);
+        let frames_100w: &[(i64, i64, i64, bool, i64)] = &[
+            (4060, 2100, 30, false, 9100),
+            (4110, 2800, 31, false, 9100),
+            (4190, 4200, 33, false, 9100),
+            (4310, 6200, 40, false, 9100),
+            (4455, 8100, 50, false, 9100),
+            (4495, 8600, 55, false, 9100),
+            (4510, 8800, 60, false, 9100),
+            (4535, 8800, 70, false, 9100),
+            (4558, 7200, 82, false, 9100),
+            (4562, 6500, 86, true, 9100),
+            (4550, 5200, 88, true, 4800),
+        ];
+        let mut g_l = GaugeTracker::default();
+        let mut g_n = GaugeTracker::default();
+        let mut leg = LegacyPid::default();
+        let mut newp = PidState::default();
+        let mut tgt_l = 2100;
+        let mut tgt_n = 2100;
+        let mut wr_l = 2100;
+        let mut wr_n = 2100;
+        g_l.update(4020, 1800, 1000);
+        g_n.update_sample(CellMv(4020), CellMa(1800), CellSeries::S2, true, 1000);
+        for (i, &(vbat, ibat, soc, cv, ceil)) in frames_100w.iter().enumerate() {
+            let ts = 2000 + (i as u64) * 1000;
+            g_l.update(vbat, ibat, ts);
+            g_n.update_sample(CellMv(vbat), CellMa(ibat), CellSeries::S2, true, ts);
+            let (al, swl, tl) = legacy_step(&mut leg, &cfg, &eff15, &g_l, 15, vbat, ibat, soc, cv, 9100, ceil, 1000, 0, tgt_l, wr_l);
+            let out = newp.step(&cfg, &eff15, &g_n, 15, 2, vbat, ibat, soc, false, true, cv, 9100, ceil, 1000, 0, tgt_n, wr_n);
+            // Note: on thermal drop with adj=0 (frame 10), new arbiter also directly clamps to ceiling (4800)
+            // whereas old control.rs did `if target > ceiling { target = ceiling; }` right before pid.step.
+            let expected_t = tl.min(ceil);
+            assert_eq!(out.target_current, expected_t, "100W UFCS mismatch at tick {}", i);
+            assert_eq!(out.adjust, al, "100W UFCS adjust mismatch at tick {}", i);
+            if tl <= ceil {
+                assert_eq!(out.should_write, swl, "100W UFCS write mismatch at tick {}", i);
+            }
+            tgt_l = expected_t;
+            tgt_n = out.target_current;
+            if swl || tl > ceil { wr_l = expected_t; }
+            if out.should_write { wr_n = out.target_current; }
+        }
+
+        // Replay B: 55W PPS (cap=5000) lookahead -> jitter hold -> climb -> warn -> pre-brake -> thermal drop
+        let eff8 = compute_eff_thresholds(&cfg, 8);
+        let frames_55w: &[(i64, i64, i64, bool, i64)] = &[
+            (3978, 1376, 43, false, 5000),
+            (3978, 1340, 43, false, 5000),
+            (4015, 1850, 44, false, 5000),
+            (4026, 1950, 44, false, 5000),
+            (4498, 2700, 70, false, 5000),
+            (4548, 3200, 80, false, 5000),
+            (4540, 2900, 82, false, 2400),
+        ];
+        let mut g_l = GaugeTracker::default();
+        let mut g_n = GaugeTracker::default();
+        let mut leg = LegacyPid::default();
+        let mut newp = PidState::default();
+        let mut tgt_l = 1500;
+        let mut tgt_n = 1500;
+        let mut wr_l = 1500;
+        let mut wr_n = 1500;
+        g_l.update(3925, 171, 1000);
+        g_n.update_sample(CellMv(3925), CellMa(171), CellSeries::S2, true, 1000);
+        for (i, &(vbat, ibat, soc, cv, ceil)) in frames_55w.iter().enumerate() {
+            let ts = 2000 + (i as u64) * 1000;
+            g_l.update(vbat, ibat, ts);
+            g_n.update_sample(CellMv(vbat), CellMa(ibat), CellSeries::S2, true, ts);
+            let env_l = compute_pps_envelope(&eff8, &g_l, 8, vbat, ibat, soc, false, true);
+            let env_n = compute_pps_envelope(&eff8, &g_n, 8, vbat, ibat, soc, false, true);
+            assert_eq!(env_l, env_n);
+            let (al, swl, tl) = legacy_step(&mut leg, &cfg, &eff8, &g_l, 8, vbat, ibat, soc, cv, 5000, ceil, 1000, env_l, tgt_l, wr_l);
+            let out = newp.step(&cfg, &eff8, &g_n, 8, 2, vbat, ibat, soc, false, true, cv, 5000, ceil, 1000, env_n, tgt_n, wr_n);
+            let expected_t = tl.min(ceil);
+            assert_eq!(out.target_current, expected_t, "55W PPS mismatch at tick {}", i);
+            assert_eq!(out.adjust, al, "55W PPS adjust mismatch at tick {}", i);
+            if tl <= ceil {
+                assert_eq!(out.should_write, swl, "55W PPS write mismatch at tick {}", i);
+            }
+            tgt_l = expected_t;
+            tgt_n = out.target_current;
+            if swl || tl > ceil { wr_l = expected_t; }
+            if out.should_write { wr_n = out.target_current; }
+        }
+
+        // Replay C: 33W UFCS (cap=3000) 2-tick coarse ramp -> steady cap
+        let mut g_l = GaugeTracker::default();
+        let mut g_n = GaugeTracker::default();
+        let mut leg = LegacyPid::default();
+        let mut newp = PidState::default();
+        g_l.update(3901, 0, 1000);
+        g_n.update_sample(CellMv(3901), CellMa(0), CellSeries::S2, true, 1000);
+        let mut tgt_l = 2476;
+        let mut tgt_n = 2476;
+        let mut wr_l = 2476;
+        let mut wr_n = 2476;
+        for (i, &(vbat, ibat)) in [(4079, 2476), (4082, 2600), (4120, 2980)].iter().enumerate() {
+            let ts = 2000 + (i as u64) * 1000;
+            g_l.update(vbat, ibat, ts);
+            g_n.update_sample(CellMv(vbat), CellMa(ibat), CellSeries::S2, true, ts);
+            let (al, swl, tl) = legacy_step(&mut leg, &cfg, &eff15, &g_l, 15, vbat, ibat, 47, false, 3000, 3000, 1000, 0, tgt_l, wr_l);
+            let out = newp.step(&cfg, &eff15, &g_n, 15, 2, vbat, ibat, 47, false, true, false, 3000, 3000, 1000, 0, tgt_n, wr_n);
+            assert_eq!((out.adjust, out.should_write, out.target_current), (al, swl, tl), "33W UFCS mismatch at tick {}", i);
+            tgt_l = tl;
+            tgt_n = out.target_current;
+            if swl { wr_l = tl; }
+            if out.should_write { wr_n = out.target_current; }
+        }
+        assert_eq!(tgt_n, 3000);
+    }
+
+    #[test]
+    fn test_phase3_warm_stat_15col_and_unified_temp_bounds_mt6993() {
+        // 1. Parse 15-col extended warm_stat & legacy 11-col warm_stat
+        let ws15 = parse_warm_stat("1 1 1 440 1 1 1 440 50 2 0 495 500 495 500").unwrap();
+        assert_eq!(ws15.u_tgt, Temp01C(495));
+        assert_eq!(ws15.u_hi, Temp01C(500));
+        assert_eq!(ws15.p_tgt, Temp01C(495));
+        assert_eq!(ws15.p_hi, Temp01C(500));
+        assert_eq!(ws15.captured_target_temp(Some(15)), Some(Temp01C(495)));
+        assert_eq!(ws15.captured_target_temp(Some(8)), Some(Temp01C(495)));
+
+        let ws11 = parse_warm_stat("1 1 1 440 1 0 0 0 20 2 0").unwrap();
+        assert_eq!(ws11.u_tgt, Temp01C(0));
+        assert_eq!(ws11.captured_target_temp(Some(15)), None);
+        assert!(parse_warm_stat("short 1 2").is_none());
+
+        // 2. MT6993 (PLG110, OVER_HIGH=500) eliminates 49.5-50.0C conflict band even if raw cfg=500
+        let (base, env) = make_temp_env("mt6993_temp");
+        fs::write(env.device_model_cache_file(), "PLG110\n").unwrap();
+        let pol_plg = DevicePolicy::resolve(&env, 0);
+        let cfg_high = Config {
+            engage_max_temp: 500,
+            engage_resume_temp: 490,
+            full_hook_max_temp: 500,
+            ..Config::default()
+        };
+
+        let tb_no_ws = effective_temp_bounds(&cfg_high, &pol_plg, None);
+        assert_eq!(tb_no_ws.engage_max, Temp01C(495));
+        assert_eq!(tb_no_ws.full_hook_max, Temp01C(495));
+        assert_eq!(tb_no_ws.engage_resume, Temp01C(485)); // clamped to engage_max - 10
+
+        let tb_15 = effective_temp_bounds_for_proto(&cfg_high, &pol_plg, Some(&ws15), Some(15));
+        assert_eq!(tb_15.engage_max, Temp01C(495));
+        assert_eq!(tb_15.full_hook_max, Temp01C(495));
+
+        // 3. Unknown device (policy default=500) honors kernel-captured warm_stat target=495
+        let _ = fs::remove_file(env.device_model_cache_file());
+        fs::write(env.device_model_cache_file(), "UNKNOWN_MTK\n").unwrap();
+        let pol_unk = DevicePolicy::resolve(&env, 0);
+        assert_eq!(pol_unk.default_engage_max_temp_01c(), Temp01C(500));
+        let tb_unk_from_ko = effective_temp_bounds(&cfg_high, &pol_unk, Some(&ws15));
+        assert_eq!(tb_unk_from_ko.engage_max, Temp01C(495));
+
+        // 4. WebUI status uses unified effective_temp_bounds: at batt_temp=495, HT_HOLD=1
+        fs::write(
+            env.cvchg_param_dir.join("warm_stat"),
+            "1 1 1 440 1 1 1 440 50 2 0 495 500 495 500\n",
+        )
+        .unwrap();
+        fs::write(
+            &env.content_file,
+            ",495,480,4420,4418,-6800,62,64,1,15,0,3400,10800,64,1,4550,6000,3000,1,98,3800,5900\n",
+        )
+        .unwrap();
+        let (rc, st) = dispatch_webui(&env, &["status".into()]);
+        assert_eq!(rc, 0);
+        assert!(st.contains("HT_HOLD=1\n"), "expected HT_HOLD=1 at 49.5C on warm_stat target=495");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_phase3_low_fv_ladder_hook_and_single_proto_caps() {
+        let (base, env) = make_temp_env("low_fv_ladder");
+
+        // Low-FV 4470mV device (PJD110): PPS setpoint=4460 > clamp=4450 -> MUST enable ladder_hook!
+        fs::write(env.device_model_cache_file(), "PJD110\n").unwrap();
+        let pol_op12 = DevicePolicy::resolve(&env, 0);
+        let cfg_op12 = Config::default_for(&pol_op12);
+        let eff_pps = compute_eff_thresholds_full(&cfg_op12, 8, true, pol_op12.pps_no_ladder_clamp.0);
+        assert_eq!(eff_pps.setpoint, 4460);
+        assert!(need_ladder_hook(eff_pps.setpoint_mv(), &pol_op12, 8));
+        let eff_ufcs = compute_eff_thresholds_full(&cfg_op12, 15, true, pol_op12.pps_no_ladder_clamp.0);
+        assert_eq!(eff_ufcs.setpoint, 4470);
+        assert!(need_ladder_hook(eff_ufcs.setpoint_mv(), &pol_op12, 15));
+
+        // High-clamp device (PMB110, pps_clamp=4550): PPS 4550 needs NO ladder_hook, UFCS 4560 DOES.
+        fs::write(env.device_model_cache_file(), "PMB110\n").unwrap();
+        let pol_pmb = DevicePolicy::resolve(&env, 0);
+        assert!(!need_ladder_hook(CellMv(4550), &pol_pmb, 8));
+        assert!(need_ladder_hook(CellMv(4560), &pol_pmb, 15));
+
+        // Single-protocol trimmed caps
+        fs::remove_dir_all(env.vot_dir.join("PPS_CURR")).unwrap();
+        let caps = PlatformCaps::probe(&env);
+        assert!(caps.is_supported());
+        assert!(caps.supports_proto(15));
+        assert!(!caps.supports_proto(8));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_phase3_timer_reset_relative_thresholds_and_anti_glitch_peak() {
+        // 1. Floor & peak-drop scaling
+        assert_eq!(timer_reset_floor(BusMa(10909)), BusMa(5800)); // 120W GT7 Pro
+        assert_eq!(timer_reset_floor(BusMa(9100)), BusMa(5005));  // 100W
+        assert_eq!(timer_reset_floor(BusMa(7300)), BusMa(4500));  // 80W
+        assert_eq!(timer_reset_floor(BusMa(3000)), BusMa(4500));  // 33W blocked
+        assert_eq!(timer_reset_peak_drop_req(BusMa(9100)), 1092);
+        assert_eq!(timer_reset_peak_drop_req(BusMa(10500)), 1200);
+        assert_eq!(timer_reset_peak_drop_req(BusMa(7000)), 900);
+
+        // 2. GT7 Pro 120W (cap=10909, peak=9100, target=10909): previously deadlocked by peak >= target - 800!
+        assert!(eval_timer_reset_throttle(
+            BusMa(10909),
+            BusMa(10909),
+            BusMa(10909),
+            BusMa(9100),
+            BusMa(7800), // drop=1300 >= 1092, tgt-cur=3109 >= 1000
+        ));
+        assert!(!eval_timer_reset_throttle(
+            BusMa(10909),
+            BusMa(10909),
+            BusMa(10909),
+            BusMa(9100),
+            BusMa(8100), // drop=1000 < 1092 -> no trigger
+        ));
+
+        // 3. 80W UFCS triggers cleanly when adapter throttles from 7000 -> 5800
+        assert!(eval_timer_reset_throttle(
+            BusMa(7300),
+            BusMa(7300),
+            BusMa(7300),
+            BusMa(7000),
+            BusMa(5800),
+        ));
+
+        // 4. 33W and 44W adapters NEVER trigger Timer Reset
+        assert!(!eval_timer_reset_throttle(
+            BusMa(3000),
+            BusMa(3000),
+            BusMa(3000),
+            BusMa(3000),
+            BusMa(1800),
+        ));
+        assert!(!eval_timer_reset_throttle(
+            BusMa(4000),
+            BusMa(4000),
+            BusMa(4000),
+            BusMa(4000),
+            BusMa(2500),
+        ));
+
+        // 5. Anti-glitch sustained peak tracker rejects 1-tick spike
+        let mut pt = SustainedPeakTracker::default();
+        assert_eq!(pt.observe(BusMa(7000)), BusMa(0));
+        assert_eq!(pt.observe(BusMa(7100)), BusMa(7000));
+        assert_eq!(pt.observe(BusMa(12_000)), BusMa(7100)); // 1-tick glitch does NOT pollute peak!
+        assert_eq!(pt.observe(BusMa(7100)), BusMa(7100));
+        assert_eq!(pt.observe(BusMa(9100)), BusMa(7100));
+        assert_eq!(pt.observe(BusMa(9100)), BusMa(9100)); // sustained 2 ticks updates peak
+
+        // 6. Post-TIMER_RESET target re-clamp prevents tick-1 surge back to pre-pulse high current
+        assert_eq!(
+            post_timer_reset_target(BusMa(9100), BusMa(0), false, 500, BusMa(9100), BusMa(9100)),
+            BusMa(2000)
+        );
+        assert_eq!(
+            post_timer_reset_target(BusMa(9100), BusMa(4200), false, 500, BusMa(9100), BusMa(9100)),
+            BusMa(4700)
+        );
+    }
+
+    #[test]
+    fn test_phase3_kernel_safety_vote_parser_and_adapter_imax_en1() {
+        // Real kernel tab format + summary + DEBUG_FORCE_CLIENT + ADAPTER_IMAX + non-safety voters
+        let status_norm = "\
+UFCS_CURR: DEBUG_FORCE_CLIENT:\t\t\ten=1 v=9100\n\
+UFCS_CURR: ADAPTER_IMAX_VOTER:\t\t\ten=1 v=9100\n\
+UFCS_CURR: COOL_DOWN_VOTER:\t\t\ten=1 v=3000\n\
+UFCS_CURR: SKIN_VOTER:\t\t\ten=1 v=2500\n\
+UFCS_CURR: BTB_TEMP_OVER_VOTER:\t\t\ten=0 v=1000\n\
+UFCS_CURR: effective=DEBUG_FORCE_CLIENT type=MIN v=9100\n";
+        let r0 = parse_kernel_safety_votes(status_norm);
+        assert_eq!(r0.vote, None);
+        assert_eq!(r0.malformed_lines, 0);
+
+        // Active OEM hardware safety voters: lowest positive wins; SUB_BTB matched; en=1 v=0 is hard_stop
+        let status_active = "\
+UFCS_CURR: CABLE_MAX_VOTER:\t\t\ten=1 v=5000\n\
+UFCS_CURR: SUB_BTB_TEMP_VOTER: en=1, v=3200\n\
+UFCS_CURR: USBTEMP_VOTER:\t\t\ten=0 v=0\n\
+UFCS_CURR: effective=SUB_BTB_TEMP_VOTER type=MIN v=3200\n";
+        let r1 = parse_kernel_safety_votes(status_active);
+        let v1 = r1.vote.as_ref().unwrap();
+        assert_eq!(v1.voter, "SUB_BTB_TEMP_VOTER");
+        assert_eq!(v1.limit, BusMa(3200));
+        assert!(!v1.hard_stop);
+
+        let status_stop = "\
+PPS_CURR: VERITY_VOTER:\t\t\ten=1 v=4000\n\
+PPS_CURR: BTB_TEMP_OVER_VOTER:\t\t\ten=1 v=0\n";
+        let r2 = parse_kernel_safety_votes(status_stop);
+        let v2 = r2.vote.as_ref().unwrap();
+        assert_eq!(v2.voter, "BTB_TEMP_OVER_VOTER");
+        assert_eq!(v2.limit, BusMa(0));
+        assert!(v2.hard_stop);
+
+        // Malformed lines fail-open (count malformed, never freeze charging)
+        let r_bad = parse_kernel_safety_votes("GARBAGE LINE\nUFCS_CURR: BTB_TEMP_OVER_VOTER: en=2 v=abc\n");
+        assert_eq!(r_bad.vote, None);
+        assert_eq!(r_bad.malformed_lines, 2);
+
+        // Shadow tracker deduplicates identical observations
+        let mut shadow = KernelSafetyShadowTracker::default();
+        let l1 = shadow.observe(15, &r1, BusMa(8000));
+        assert_eq!(l1.len(), 1);
+        assert!(l1[0].contains("KERNEL_SAFETY_SHADOW") && l1[0].contains("SUB_BTB_TEMP_VOTER"));
+        assert!(shadow.observe(15, &r1, BusMa(7500)).is_empty());
+        let l_clr = shadow.observe(15, &r0, BusMa(7500));
+        assert_eq!(l_clr.len(), 1);
+        assert!(l_clr[0].contains("cleared"));
+
+        // read_adapter_imax enforces en=1 check
+        let (base, env) = make_temp_env("imax_en1");
+        fs::write(
+            env.vot_dir.join("UFCS_CURR/status"),
+            "UFCS_CURR: ADAPTER_IMAX_VOTER:\t\t\ten=0 v=9100\n",
+        )
+        .unwrap();
+        assert_eq!(read_adapter_imax(&env), 0);
+        fs::write(
+            env.vot_dir.join("UFCS_CURR/status"),
+            "UFCS_CURR: ADAPTER_IMAX_VOTER:\t\t\ten=1 v=9100\n",
+        )
+        .unwrap();
+        assert_eq!(read_adapter_imax(&env), 9100);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_phase3_cv_deadband_soft_ratchet_dual_term_and_1s_di_ibus() {
+        // 1. CV steady-state deadband [setpoint - 5, setpoint] suppresses +1% raise even if stop_zone is tight
+        let cfg = Config {
+            stop_zone: 4558, // tight stop_zone to verify explicit CV deadband
+            ..Config::default()
+        };
+        let eff = compute_eff_thresholds(&cfg, 15); // sp=4560, deadband=[4555, 4560]
+        let mut g = GaugeTracker::default();
+        g.update_sample(CellMv(4550), CellMa(3000), CellSeries::S2, true, 1000);
+        g.update_sample(CellMv(4556), CellMa(3000), CellSeries::S2, true, 2000);
+        let mut pid = PidState {
+            integral: 100,
+            last_error: 10,
+            ..PidState::default()
+        };
+        let out_db = pid.step(&cfg, &eff, &g, 15, 2, 4556, 3000, 70, false, true, false, 9100, 9100, 1000, 0, 3000, 3000);
+        assert_eq!(out_db.adjust, 0);
+        assert_eq!(out_db.target_current, 3000);
+        assert!(!out_db.should_write);
+
+        // Above setpoint still steps down normally
+        g.update_sample(CellMv(4562), CellMa(3000), CellSeries::S2, true, 3000);
+        let out_dn = pid.step(&cfg, &eff, &g, 15, 2, 4562, 3000, 70, false, true, false, 9100, 9100, 1000, 0, 3000, 3000);
+        assert_eq!(out_dn.adjust, -1);
+        assert!(out_dn.target_current < 3000);
+
+        // 2. Tiered soft ratchet on low/mid-SOC overvolt: caps raise, then smoothly releases below eff.warn
+        let cfg_std = Config::default();
+        let eff_std = compute_eff_thresholds(&cfg_std, 15);
+        let mut pid_r = PidState::default();
+        pid_r.latch_overvolt_soft_cap(BusMa(4500), false);
+        assert_eq!(pid_r.soft_cap_ma, Some(BusMa(4500)));
+        pid_r.freeze_raise = false;
+        let mut gr = GaugeTracker::default();
+        gr.update_sample(CellMv(4440), CellMa(4200), CellSeries::S2, true, 1000);
+        // Frame 1 below warn: soft_cap stays at 4500, coarse ramp paused -> capped <= 4500
+        gr.update_sample(CellMv(4450), CellMa(4250), CellSeries::S2, true, 2000);
+        let r1 = pid_r.step(&cfg_std, &eff_std, &gr, 15, 2, 4450, 4250, 50, false, true, false, 9100, 9100, 1000, 0, 4480, 4480);
+        assert!(r1.target_current <= 4500);
+        // Frame 2 below warn (2nd fresh stable hit): soft_cap gently lifts by 400mA -> 4900
+        gr.update_sample(CellMv(4455), CellMa(4300), CellSeries::S2, true, 3000);
+        let _ = pid_r.step(&cfg_std, &eff_std, &gr, 15, 2, 4455, 4300, 50, false, true, false, 9100, 9100, 1000, 0, r1.target_current, r1.target_current);
+        assert_eq!(pid_r.soft_cap_ma, Some(BusMa(4900)));
+
+        // 3. Dual-condition full-charge termination (Scheme A unified ibat_ibus + 30s CV tail fallback)
+        let mut ft = FullTermTracker::default();
+        // 1S cell 2600mA -> ibat_ibus=1300 > 1100 -> no primary cutoff
+        assert_eq!(
+            ft.step(&cfg_std, &eff_std, true, 100, false, CellMv(4555), BusMa(1300), 1000),
+            FullTermOutcome::None
+        );
+        // 1S cell 2000mA -> ibat_ibus=1000 <= 1100 -> Primary after 3 ticks
+        assert_eq!(ft.step(&cfg_std, &eff_std, true, 100, false, CellMv(4555), BusMa(1000), 2000), FullTermOutcome::None);
+        assert_eq!(ft.step(&cfg_std, &eff_std, true, 100, false, CellMv(4555), BusMa(1000), 3000), FullTermOutcome::None);
+        assert_eq!(ft.step(&cfg_std, &eff_std, true, 100, false, CellMv(4555), BusMa(1000), 4000), FullTermOutcome::Primary);
+
+        // Tail fallback at SOC=98, cv_only=true, vbat >= setpoint - 15, ibat_ibus <= 350 for 30s
+        ft.reset();
+        assert_eq!(ft.step(&cfg_std, &eff_std, true, 98, false, CellMv(4545), BusMa(340), 10_000), FullTermOutcome::None);
+        assert_eq!(ft.step(&cfg_std, &eff_std, true, 98, false, CellMv(4548), BusMa(320), 39_000), FullTermOutcome::None);
+        assert_eq!(
+            ft.step(&cfg_std, &eff_std, true, 98, false, CellMv(4550), BusMa(310), 40_000),
+            FullTermOutcome::TailFallback { duration_ms: 30_000 }
+        );
+
+        // 4. 1S GaugeTracker cross-regime 5V <-> 11V transition produces exact di_ibus=0
+        let mut g1s = GaugeTracker::default();
+        g1s.update_sample(CellMv(4100), CellMa(2000), CellSeries::S1, false, 1000); // 5V buck: ibus=2000
+        assert_eq!(g1s.last_ibus, BusMa(2000));
+        g1s.update_sample(CellMv(4150), CellMa(4000), CellSeries::S1, true, 2000);  // 11V 2:1 CP: ibus=2000
+        assert_eq!(g1s.last_ibus, BusMa(2000));
+        assert_eq!(g1s.di_ma, 2000);
+        assert_eq!(g1s.di_ibus, 0);
+
+        // 5. Relative thermal anti-windup margin
+        assert_eq!(thermal_anti_windup_margin(BusMa(9100)), 600);
+        assert_eq!(thermal_anti_windup_margin(BusMa(5000)), 600);
+        assert_eq!(thermal_anti_windup_margin(BusMa(3000)), 360);
+        assert_eq!(thermal_anti_windup_margin(BusMa(2000)), 300);
+    }
+
+    #[test]
+    fn test_phase3_proto_switch_and_cell_series_hot_reload() {
+        let (base, env) = make_temp_env("p3_state_trans");
+        let mut ctl = Controller::new(env.clone());
+        assert_eq!(ctl.test_policy().cell_series, CellSeries::S2);
+
+        // 1. Hot-reload CELL_SERIES=0 -> CELL_SERIES=1 updates controller policy & eff
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        assert!(conf_update_keys(&env, &["CELL_SERIES=1".to_string()], false));
+        ctl.reload_conf_if_changed();
+        assert_eq!(ctl.test_policy().cell_series, CellSeries::S1);
+        assert_eq!(ctl.test_policy().cell_series_source, "conf");
+
+        // 2. Direct PROTO_SWITCH (UFCS 15 -> PPS 8) clears UFCS_CURR, resets PID/gauge state & re-initializes PPS target
+        assert!(set_disable_node(&env, "UFCS_CURR", 1));
+        {
+            let (batt, pid, gauge, tgt, cap, last_ct, engaged, cap_valid) = ctl.test_state_mut();
+            batt.charge_type = 8;
+            batt.vbat_mv = 4320; // >= 4550 - 250 = 4300 -> PPS high-V initial target clamp [1200, 2000]
+            batt.ibat_ma = 2400; // 1S high-V => ibat_ibus = 1200 => init = (1200+500).clamp(1200,2000) = 1700
+            batt.wired_vbus_mv = 9000;
+            batt.ui_soc = 50;
+            batt.batt_temp = 350;
+            pid.integral = 180;
+            pid.seen_warn_vbat = true;
+            pid.ir_drop_hold = true;
+            pid.soft_cap_ma = Some(BusMa(4000));
+            gauge.slow_mode = true;
+            *tgt = 8500;
+            *cap = 5000;
+            *last_ct = 15;
+            *engaged = true;
+            *cap_valid = true;
+        }
+        assert!(ctl.handle_proto_switch(50_000));
+        assert_eq!(
+            fs::read_to_string(env.vot_dir.join("UFCS_CURR/force_active"))
+                .unwrap()
+                .trim(),
+            "0"
+        );
+        assert_eq!(
+            fs::read_to_string(env.vot_dir.join("PPS_CURR/force_active"))
+                .unwrap()
+                .trim(),
+            "1"
+        );
+        assert_eq!(ctl.test_eff().setpoint, 4550);
+        {
+            let (_, pid, gauge, tgt, _, last_ct, _, _) = ctl.test_state_mut();
+            assert_eq!(*last_ct, 8);
+            assert_eq!(pid.integral, 0);
+            assert!(!pid.seen_warn_vbat);
+            assert!(!pid.ir_drop_hold);
+            assert_eq!(pid.soft_cap_ma, None);
+            assert!(!gauge.slow_mode);
+            assert_eq!(*tgt, 1700);
+        }
+
+        ctl.test_disarm_cleanup();
+        let _ = fs::remove_dir_all(&base);
     }
 }

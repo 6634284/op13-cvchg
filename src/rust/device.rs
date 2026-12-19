@@ -90,12 +90,10 @@ pub struct PlatformCaps {
     pub has_pps_disable: bool,
     pub has_fv_max: bool,
     pub has_cool_down: bool,
-    #[allow(dead_code)]
     pub has_gauge_update: bool,
     pub has_chg_disable: bool,
     #[allow(dead_code)]
     pub has_plc_force_buck: bool,
-    #[allow(dead_code)]
     pub has_shell_back_tz: bool,
 }
 
@@ -132,7 +130,6 @@ impl PlatformCaps {
             && self.has_chg_disable
     }
 
-    #[allow(dead_code)]
     pub const fn supports_proto(&self, chgtype: i64) -> bool {
         match chgtype {
             15 => self.has_ufcs_curr,
@@ -383,7 +380,6 @@ pub struct DevicePolicy {
     pub model: String,
     pub soc_vendor: SocVendor,
     pub cell_series: CellSeries,
-    #[allow(dead_code)]
     pub cell_series_source: &'static str,
     pub kmi_key: String,
     #[allow(dead_code)]
@@ -395,7 +391,6 @@ pub struct DevicePolicy {
     pub setpoint: CellMv,
     pub pps_setpoint: CellMv,
     pub pps_no_ladder_clamp: CellMv,
-    #[allow(dead_code)]
     pub ufcs_no_ladder_clamp: CellMv,
     pub warn_zone: CellMv,
     pub stop_zone: CellMv,
@@ -527,7 +522,6 @@ impl DevicePolicy {
         Temp01C(self.default_engage_max_temp_01c().0 - 20)
     }
 
-    #[allow(dead_code)]
     pub const fn no_ladder_clamp_for_proto(&self, chgtype: i64) -> CellMv {
         match chgtype {
             15 => self.ufcs_no_ladder_clamp,

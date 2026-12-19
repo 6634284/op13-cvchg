@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::fs;
+#[cfg(test)]
 use std::path::Path;
 
 use crate::device::{DevicePolicy, ResolvedDevice};
@@ -265,6 +266,7 @@ impl Config {
         cfg
     }
 
+    #[cfg(test)]
     pub fn parse_file_for(path: &Path, policy: &DevicePolicy) -> Self {
         let content = fs::read_to_string(path).unwrap_or_default();
         Self::parse_str_for(&content, policy)
