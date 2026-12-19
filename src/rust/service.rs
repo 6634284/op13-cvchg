@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, UNIX_EPOCH};
 
-use crate::config::{conf_write_default, Config};
+use crate::config::{conf_write_default, load_config_and_policy, Config};
 use crate::device::{resolve_device, select_ko_for_kernel, KoSelection, PlatformCaps};
 use crate::netlink::wait_for_charger;
 use crate::sys::{
@@ -248,7 +248,7 @@ impl Drop for ServiceLock {
 }
 
 fn apply_protocol_modes(env: &SysEnv, log_path: &Path) -> Config {
-    let mut cfg = Config::parse_file(&env.conf_path);
+    let (mut cfg, _policy) = load_config_and_policy(env);
     if !cfg.enforce_protocol_safety() {
         append_log(log_path, "ALL_PROTOCOLS_DISABLED fail-closed -> PPS_ENABLE=1");
     }
@@ -258,7 +258,7 @@ fn apply_protocol_modes(env: &SysEnv, log_path: &Path) -> Config {
 }
 
 fn service_sync_lifecycle(env: &SysEnv, log_path: &Path, force_clear: bool) -> (bool, Config) {
-    let cfg = Config::parse_file(&env.conf_path);
+    let (cfg, _policy) = load_config_and_policy(env);
     let bt = read_battery_log(env).map(|b| b.batt_temp);
     if ht_hold_is_active(env, bt, cfg.engage_max_temp, cfg.engage_resume_temp) {
         if let Some(t) = bt {
@@ -631,7 +631,10 @@ pub fn run_service(mut env: SysEnv) -> i32 {
 
     service_clear_hooks(&env);
 
-    let cfg0 = Config::parse_file(&env.conf_path);
+    let (cfg0, policy0) = load_config_and_policy(&env);
+    if let Some(warn) = cfg0.above_device_fv_warning(&policy0) {
+        append_log(&log_path, &warn);
+    }
     let boot_bt = read_battery_log(&env).map(|b| b.batt_temp);
     if ht_hold_is_active(&env, boot_bt, cfg0.engage_max_temp, cfg0.engage_resume_temp) {
         ht_hold_set(&env);

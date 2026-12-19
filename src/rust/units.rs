@@ -56,7 +56,6 @@ impl Temp01C {
     }
 }
 
-#[allow(dead_code)]
 impl CellSeries {
     pub const fn from_u8(v: u8) -> Option<Self> {
         match v {
@@ -79,6 +78,7 @@ impl CellSeries {
 
     /// Convert single-tick cell-side current to 11V bus IBUS scale.
     /// Must be applied per-sample (never to cross-regime current deltas).
+    #[allow(dead_code)]
     pub const fn cell_to_bus(self, cell: CellMa, high_v_cp: bool) -> BusMa {
         match (self, high_v_cp) {
             (CellSeries::S1, true) => BusMa(cell.0 / 2),
@@ -87,6 +87,7 @@ impl CellSeries {
     }
 
     /// Compute total battery pack power in milliwatts (mW).
+    #[allow(dead_code)]
     pub const fn pack_mw(self, vbat: CellMv, cell: CellMa) -> i64 {
         (self as i64) * vbat.0 * cell.0 / 1000
     }

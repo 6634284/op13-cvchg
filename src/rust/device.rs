@@ -189,7 +189,6 @@ pub struct DeviceProfile {
     pub calibrated: bool,
 }
 
-#[allow(dead_code)]
 impl DeviceProfile {
     /// Kernel `warm_hook` adaptive target temperature (mirrors `cvchg.c`: `v_hi > 500 ? 500 : v_hi - 5`).
     pub const fn warm_target_temp_01c(&self) -> i64 {
@@ -201,6 +200,7 @@ impl DeviceProfile {
     }
 
     /// Default userspace high-temp handover threshold (`min(500, warm_target_temp)`).
+    #[allow(dead_code)]
     pub const fn default_engage_max_temp_01c(&self) -> i64 {
         let wt = self.warm_target_temp_01c();
         if wt < 500 {
@@ -370,21 +370,24 @@ pub fn lookup_profile(model: &str) -> Option<&'static DeviceProfile> {
 /// Single source of truth for per-device voltage, current, topology & thermal policy.
 /// Derived from `BUILTIN_PROFILES` when matched, or conservative runtime factory FV / DT guardrails
 /// for unknown Oplus devices (never blindly assumes 4560 mV).
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DevicePolicy {
     pub model: String,
     pub soc_vendor: SocVendor,
     pub cell_series: CellSeries,
+    #[allow(dead_code)]
     pub cell_series_source: &'static str,
     pub kmi_key: String,
+    #[allow(dead_code)]
     pub profile: Option<&'static DeviceProfile>,
     pub profile_label: String,
+    #[allow(dead_code)]
     pub factory_fv: Option<CellMv>,
     pub fv_default: CellMv,
     pub setpoint: CellMv,
     pub pps_setpoint: CellMv,
     pub pps_no_ladder_clamp: CellMv,
+    #[allow(dead_code)]
     pub ufcs_no_ladder_clamp: CellMv,
     pub warn_zone: CellMv,
     pub stop_zone: CellMv,
@@ -398,8 +401,26 @@ pub struct DevicePolicy {
     pub warm_target_temp: Temp01C,
 }
 
-#[allow(dead_code)]
 impl DevicePolicy {
+    /// Reference calibrated policy for OnePlus 13 (`PJZ110`).
+    pub fn op13_baseline() -> Self {
+        let p = &BUILTIN_PROFILES[0];
+        let dev = ResolvedDevice {
+            model: p.model.to_string(),
+            soc_vendor: p.soc_vendor,
+            cell_series: p.cell_series,
+            cell_series_source: "profile",
+            kmi_key: "6.6-android15-8-4k".to_string(),
+            profile_label: format!("{} (calibrated)", p.model),
+            profile: Some(p),
+            factory_fv_mv: Some(p.fv_default_mv),
+            pps_no_ladder_clamp_mv: p.pps_no_ladder_clamp_mv,
+            current_scale_num: 1,
+            current_scale_den: 1,
+        };
+        Self::from_resolved(&dev)
+    }
+
     pub fn from_resolved(dev: &ResolvedDevice) -> Self {
         let cell_series = CellSeries::from_u8(dev.cell_series).unwrap_or(CellSeries::S2);
         let factory_fv = dev.factory_fv_mv.map(CellMv);
@@ -443,7 +464,7 @@ impl DevicePolicy {
             .unwrap_or(4450);
         let sp = fv;
         let pps_sp = (sp - 10).max(4300);
-        let pps_clamp = (fv - 20).clamp(4350, 4480).min(pps_sp);
+        let pps_clamp = (fv - 20).clamp(4300, 4480).min(pps_sp);
         let warn = (sp - 60).max(4200);
         let stop = (sp - 30).max(warn + 1);
         let vmax = (sp + 5).min(4585);
@@ -498,6 +519,7 @@ impl DevicePolicy {
         Temp01C(self.default_engage_max_temp_01c().0 - 20)
     }
 
+    #[allow(dead_code)]
     pub const fn no_ladder_clamp_for_proto(&self, chgtype: i64) -> CellMv {
         match chgtype {
             15 => self.ufcs_no_ladder_clamp,
@@ -508,6 +530,7 @@ impl DevicePolicy {
     /// Verify strict cross-device voltage protection hierarchy:
     /// `FAILSAFE_RECOVER <= WARN_ZONE < STOP_ZONE < SETPOINT <= VOLT_MAX < HARD_RED < FAILSAFE`,
     /// `FV_DEFAULT >= SETPOINT`, and `PPS_NO_LADDER_CLAMP <= PPS_SETPOINT <= SETPOINT`.
+    #[allow(dead_code)]
     pub const fn is_valid_voltage_hierarchy(&self) -> bool {
         self.failsafe_recover.0 <= self.warn_zone.0
             && self.warn_zone.0 < self.stop_zone.0
@@ -880,9 +903,11 @@ pub fn resolve_device(env: &SysEnv, cell_series_override: u8) -> ResolvedDevice 
     let pps_no_ladder_clamp_mv = if let Some(p) = profile {
         p.pps_no_ladder_clamp_mv
     } else if let Some(fv) = factory_fv_mv {
-        (fv - 20).clamp(4350, 4480)
+        let fv_clamped = fv.clamp(4350, 4560);
+        let pps_sp = (fv_clamped - 10).max(4300);
+        (fv_clamped - 20).clamp(4300, 4480).min(pps_sp)
     } else {
-        4480
+        4430
     };
 
     // All 54 audited QCOM/MTK models use 11V-bus IBUS 1:1 scaling; kept on ResolvedDevice for Phase 1a compatibility.

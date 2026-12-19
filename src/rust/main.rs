@@ -14,9 +14,9 @@ mod webui;
 
 use std::process::ExitCode;
 
-use crate::config::conf_write_default;
+use crate::config::{check_conf_file, conf_write_default_for_policy};
 use crate::control::run_controller;
-use crate::device::{resolve_device, run_recon};
+use crate::device::{run_recon, DevicePolicy};
 use crate::netlink::wait_for_charger;
 use crate::service::{run_post_fs_data, run_service, run_service_daemon, run_uninstall};
 use crate::sys::{SysEnv, MODULE_VERSION};
@@ -34,6 +34,7 @@ fn usage_text() -> String {
            cvchg uninstall        Stop service, restore nodes/hooks, rmmod\n  \
            cvchg recon            Read-only hardware, topology, FV & GKI CRC reconnaissance\n  \
            cvchg init-conf        Generate device-calibrated default cvchg.conf\n  \
+           cvchg check-conf       Read-only safety check of cvchg.conf against active device policy\n  \
            cvchg webui <cmd> ...  WebUI backend CLI (status/nodes/diag/set_conf/...)\n  \
            cvchg --version        Print version\n  \
            cvchg --help           Show this help\n",
@@ -61,17 +62,25 @@ fn main() -> ExitCode {
             0
         }
         "init-conf" => {
-            let dev = resolve_device(&env, 0);
-            if conf_write_default(&env, false) {
+            let policy = DevicePolicy::resolve(&env, 0);
+            if conf_write_default_for_policy(&env, &policy, false) {
                 println!(
-                    "init-conf ok: model={} series={}S profile={}",
-                    dev.model, dev.cell_series, dev.profile_label
+                    "init-conf ok: model={} series={} profile={} fv={}mV",
+                    policy.model,
+                    policy.cell_series.as_str(),
+                    policy.profile_label,
+                    policy.fv_default.0
                 );
                 0
             } else {
                 eprintln!("init-conf failed: cannot write {}", env.conf_path.display());
                 1
             }
+        }
+        "check-conf" => {
+            let (code, output) = check_conf_file(&env);
+            print!("{}", output);
+            code
         }
         "webui" => {
             let (code, output) = dispatch_webui(&env, &args[2..]);
@@ -98,12 +107,14 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use crate::config::{
-        conf_update_keys, conf_write_default, render_default_conf_for_device, Config,
+        check_conf_file, conf_update_keys, conf_write_default, conf_write_default_for_policy,
+        load_config_and_policy, render_default_conf_for_device, render_default_conf_for_policy,
+        Config,
     };
     use crate::control::{
-        compute_eff_thresholds, compute_eff_thresholds_with_ladder, compute_pps_envelope,
-        file_meta_sig, ibat_to_ibus_ma, should_conservative_engage, GaugeTracker, PidState,
-        ThermalState, PPS_SAFE_CLAMP_NO_LADDER_MV,
+        compute_eff_thresholds, compute_eff_thresholds_full, compute_eff_thresholds_with_ladder,
+        compute_pps_envelope, file_meta_sig, ibat_to_ibus_ma, should_conservative_engage,
+        GaugeTracker, PidState, ThermalState, PPS_SAFE_CLAMP_NO_LADDER_MV,
     };
     use crate::device::{
         check_platform_support, find_elf64_defined_symbols, lookup_profile, parse_kmi_key,
@@ -1794,6 +1805,301 @@ mod tests {
         let expected_full = format!("{}{}", expected_prefix, cfg.emit_cfg_kv());
         assert_eq!(status, expected_full);
 
+        // 4. Unified template & check-conf pass cleanly on OP13
+        let raw_conf = fs::read_to_string(&env.conf_path).unwrap();
+        assert!(raw_conf.contains("# ---- 智能温控"));
+        assert!(raw_conf.contains("FULL_HOOK_ENABLE=1\n"));
+        assert!(raw_conf.contains("LADDER_HOOK_ENABLE=1\n"));
+        let (chk_rc, chk_out) = check_conf_file(&env);
+        assert_eq!(chk_rc, 0, "expected clean OP13 check-conf, got: {}", chk_out);
+        assert!(chk_out.contains("check-conf ok: model=PJZ110 series=2S"));
+
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_phase1b_seven_virtual_device_simulation_matrix() {
+        // --------------------------------------------------------------------
+        // Class 1: OnePlus 13 (PJZ110) — 2S / 4560mV / Qcom / 5A PPS / OVER_HIGH=510
+        // --------------------------------------------------------------------
+        {
+            let (base, env) = make_temp_env("vdev1_pjz110");
+            let (cfg, pol) = load_config_and_policy(&env);
+            assert_eq!(pol.cell_series, CellSeries::S2);
+            assert_eq!(cfg, Config::default());
+            assert_eq!(Config::pps_no_ladder_validate_max(&pol), 4490);
+            assert!(cfg.validate_for(&pol).is_ok());
+
+            // Validate tolerance (+10mV => 4490) vs strict sanitize clamp (exact 4480)
+            let mut tol_ok = cfg.clone();
+            tol_ok.ladder_hook_enable = 0;
+            tol_ok.pps_setpoint = 4490;
+            assert!(tol_ok.validate_for(&pol).is_ok());
+            tol_ok.sanitize_for(&pol);
+            assert_eq!(tol_ok.pps_setpoint, 4490);
+
+            let mut tol_over = cfg.clone();
+            tol_over.ladder_hook_enable = 0;
+            tol_over.pps_setpoint = 4491;
+            assert_eq!(
+                tol_over.validate_for(&pol).unwrap_err().code,
+                "pps_sp_needs_ladder"
+            );
+            tol_over.sanitize_for(&pol);
+            assert_eq!(tol_over.pps_setpoint, 4480);
+
+            let (rc, out) = check_conf_file(&env);
+            assert_eq!(rc, 0, "{}", out);
+            let _ = fs::remove_dir_all(&base);
+        }
+
+        // --------------------------------------------------------------------
+        // Class 2: OnePlus 12 / Find X7 (PJD110 / PHZ110) — 2S / 4470mV / 3A PPS / pps_clamp=4450
+        // --------------------------------------------------------------------
+        for model in ["PJD110", "PHZ110"] {
+            let (base, env) = make_temp_env(&format!("vdev2_{}", model));
+            fs::write(env.device_model_cache_file(), format!("{}\n", model)).unwrap();
+            let pol = DevicePolicy::resolve(&env, 0);
+            assert_eq!(pol.cell_series, CellSeries::S2);
+            assert_eq!(pol.fv_default, CellMv(4470));
+            assert_eq!(pol.pps_no_ladder_clamp, CellMv(4450));
+            assert_eq!(pol.pps_cap_max, BusMa(3000));
+            assert_eq!(Config::pps_no_ladder_validate_max(&pol), 4460);
+
+            assert!(conf_write_default_for_policy(&env, &pol, false));
+            let rendered = fs::read_to_string(&env.conf_path).unwrap();
+            // Unified template: full commented sections + explicit hook switches + calibrated 4470mV
+            assert!(rendered.contains("# ---- 智能温控"));
+            assert!(rendered.contains("FULL_HOOK_ENABLE=1\n"));
+            assert!(rendered.contains("LADDER_HOOK_ENABLE=1\n"));
+            assert!(rendered.contains("SETPOINT=4470\n"));
+            assert!(rendered.contains("PPS_CAP_MAX=3000\n"));
+            assert!(rendered.contains("FAILSAFE=4490\n"));
+
+            let (cfg, _) = load_config_and_policy(&env);
+            assert_eq!(cfg.setpoint, 4470);
+            assert_eq!(cfg.pps_setpoint, 4460);
+            assert_eq!(cfg.pps_cap_max, 3000);
+            assert!(cfg.validate_for(&pol).is_ok());
+            assert_eq!(check_conf_file(&env).0, 0);
+
+            // 3A PPS hardware guard via validate_for & WebUI set_conf
+            let (rc_cap, out_cap) = dispatch_webui(&env, &["set_conf".into(), "PPS_CAP_MAX=5000".into()]);
+            assert_eq!(rc_cap, 1);
+            assert!(out_cap.contains("DETAIL=PPS_CAP_MAX"));
+
+            // Without ladder_hook, out-of-range PPS_SETPOINT rejected & strictly clamped to exact 4450 (not 4460)
+            let mut no_lad = cfg.clone();
+            no_lad.ladder_hook_enable = 0;
+            no_lad.pps_setpoint = 4461;
+            assert_eq!(
+                no_lad.validate_for(&pol).unwrap_err().code,
+                "pps_sp_needs_ladder"
+            );
+            no_lad.sanitize_for(&pol);
+            assert_eq!(no_lad.pps_setpoint, 4450);
+
+            // Migrated OP13 4560mV conf onto 4470mV device MUST trigger CONF_ABOVE_DEVICE_FV & check-conf warn
+            let op13_text = render_default_conf_for_policy(&DevicePolicy::op13_baseline());
+            fs::write(&env.conf_path, &op13_text).unwrap();
+            let (chk_rc, chk_out) = check_conf_file(&env);
+            assert_eq!(chk_rc, 1, "expected warn on OP13 conf migrated to {}", model);
+            assert!(chk_out.contains("CONF_ABOVE_DEVICE_FV"));
+            assert!(chk_out.contains("PPS_CAP_MAX"));
+
+            let _ = fs::remove_dir_all(&base);
+        }
+
+        // --------------------------------------------------------------------
+        // Class 3: OPPO Find X8s (PKT110) — 1S / 4540mV / MTK MT6991 / OVER_HIGH=510
+        // --------------------------------------------------------------------
+        {
+            let (base, env) = make_temp_env("vdev3_pkt110");
+            fs::write(env.device_model_cache_file(), "PKT110\n").unwrap();
+            let pol = DevicePolicy::resolve(&env, 0);
+            assert_eq!(pol.soc_vendor, SocVendor::Mtk);
+            assert_eq!(pol.cell_series, CellSeries::S1);
+            assert_eq!(pol.fv_default, CellMv(4540));
+            assert_eq!(pol.pps_no_ladder_clamp, CellMv(4480));
+            assert_eq!(pol.over_high_temp, Temp01C(510));
+            assert_eq!(pol.default_engage_max_temp_01c(), Temp01C(500));
+
+            assert!(conf_write_default(&env, false));
+            let txt = fs::read_to_string(&env.conf_path).unwrap();
+            assert!(txt.contains("PKT110 / 1S"));
+            assert!(txt.contains("SETPOINT=4540\n"));
+            assert!(txt.contains("PPS_SETPOINT=4530\n"));
+            let (cfg, _) = load_config_and_policy(&env);
+            assert_eq!(cfg.setpoint, 4540);
+            assert_eq!(cfg.engage_max_temp, 500);
+            assert_eq!(check_conf_file(&env).0, 0);
+            assert_eq!(pol.cell_series.cell_to_bus(CellMa(12000), true), BusMa(6000));
+            let _ = fs::remove_dir_all(&base);
+        }
+
+        // --------------------------------------------------------------------
+        // Class 4: OPPO Find X9 Pro (PLG110) — 1S / 4550mV / MTK MT6993 / OVER_HIGH=500
+        // --------------------------------------------------------------------
+        {
+            let (base, env) = make_temp_env("vdev4_plg110");
+            fs::write(env.device_model_cache_file(), "PLG110\n").unwrap();
+            let pol = DevicePolicy::resolve(&env, 0);
+            assert_eq!(pol.soc_vendor, SocVendor::Mtk);
+            assert_eq!(pol.cell_series, CellSeries::S1);
+            assert_eq!(pol.over_high_temp, Temp01C(500));
+            assert_eq!(pol.warm_target_temp, Temp01C(495));
+            assert_eq!(pol.default_engage_max_temp_01c(), Temp01C(495));
+
+            assert!(conf_write_default(&env, false));
+            let (cfg, _) = load_config_and_policy(&env);
+            assert_eq!(cfg.setpoint, 4550);
+            assert_eq!(cfg.engage_max_temp, 495);
+            assert_eq!(cfg.engage_resume_temp, 475);
+            assert_eq!(cfg.full_hook_max_temp, 495);
+            assert_eq!(check_conf_file(&env).0, 0);
+
+            // Setting ENGAGE_MAX_TEMP=500 on MT6993 OVER_HIGH=500 MUST be rejected to prevent 49.5-50.0C conflict
+            let (rc_t, out_t) =
+                dispatch_webui(&env, &["set_conf".into(), "ENGAGE_MAX_TEMP=500".into()]);
+            assert_eq!(rc_t, 1);
+            assert!(out_t.contains("CODE=invalid_temp_bounds"));
+
+            let mut over_t = cfg.clone();
+            over_t.engage_max_temp = 500;
+            over_t.full_hook_max_temp = 500;
+            over_t.sanitize_for(&pol);
+            assert_eq!(over_t.engage_max_temp, 495);
+            assert_eq!(over_t.full_hook_max_temp, 495);
+
+            let _ = fs::remove_dir_all(&base);
+        }
+
+        // --------------------------------------------------------------------
+        // Class 5: OnePlus Ace 6 Ultra (PMB110) — 2S / 4560mV / MTK MT6993 / OVER_HIGH=500 / pps_clamp=4550
+        // --------------------------------------------------------------------
+        {
+            let (base, env) = make_temp_env("vdev5_pmb110");
+            fs::write(env.device_model_cache_file(), "PMB110\n").unwrap();
+            let pol = DevicePolicy::resolve(&env, 0);
+            assert_eq!(pol.cell_series, CellSeries::S2);
+            assert_eq!(pol.over_high_temp, Temp01C(500));
+            assert_eq!(pol.pps_no_ladder_clamp, CellMv(4550));
+            assert_eq!(Config::pps_no_ladder_validate_max(&pol), 4550);
+
+            assert!(conf_write_default(&env, false));
+            // Disabling ladder_hook with PPS_SETPOINT=4550 MUST succeed on PMB110 (not falsely blocked by 4490)
+            let (rc_ok, out_ok) = dispatch_webui(
+                &env,
+                &[
+                    "set_conf".into(),
+                    "LADDER_HOOK_ENABLE=0".into(),
+                    "PPS_SETPOINT=4550".into(),
+                ],
+            );
+            assert_eq!(rc_ok, 0, "PMB110 should allow PPS_SETPOINT=4550 without ladder: {}", out_ok);
+            assert_eq!(check_conf_file(&env).0, 0);
+
+            // Above 4550 without ladder MUST still be rejected & clamped to 4550
+            let (mut cfg_hi, _) = load_config_and_policy(&env);
+            cfg_hi.ladder_hook_enable = 0;
+            cfg_hi.pps_setpoint = 4555;
+            assert_eq!(
+                cfg_hi.validate_for(&pol).unwrap_err().code,
+                "pps_sp_needs_ladder"
+            );
+            cfg_hi.sanitize_for(&pol);
+            assert_eq!(cfg_hi.pps_setpoint, 4550);
+
+            let _ = fs::remove_dir_all(&base);
+        }
+
+        // --------------------------------------------------------------------
+        // Class 6: Trimmed heterogeneous Oplus device (PJX110 / UFCS-only, missing optional nodes)
+        // --------------------------------------------------------------------
+        {
+            let (base, env) = make_temp_env("vdev6_pjx110_trimmed");
+            fs::write(env.device_model_cache_file(), "PJX110\n").unwrap();
+            fs::remove_dir_all(env.vot_dir.join("PPS_CURR")).unwrap();
+            fs::remove_dir_all(env.vot_dir.join("PPS_DISABLE")).unwrap();
+            fs::remove_dir_all(env.vot_dir.join("PLC_FORCE_BUCK")).unwrap();
+            fs::remove_dir_all(env.thermal_root.join("thermal_zone42")).unwrap();
+            let _ = fs::remove_file(env.shell_back_cache_file());
+
+            let caps = PlatformCaps::probe(&env);
+            assert!(caps.is_supported());
+            assert!(caps.supports_proto(15));
+            assert!(!caps.supports_proto(8));
+            assert_eq!(caps.disable_mode_for("PPS_DISABLE"), ProtoDisableMode::StockOnlySkip);
+            assert!(!caps.has_plc_force_buck);
+            assert!(!caps.has_shell_back_tz);
+
+            assert!(conf_write_default(&env, false));
+            let (cfg, pol) = load_config_and_policy(&env);
+            assert_eq!(pol.fv_default, CellMv(4540));
+            assert_eq!(pol.pps_cap_max, BusMa(3000));
+            assert_eq!(cfg.setpoint, 4540);
+            assert_eq!(cfg.pps_cap_max, 3000);
+            assert_eq!(check_conf_file(&env).0, 0);
+
+            let _ = fs::remove_dir_all(&base);
+        }
+
+        // --------------------------------------------------------------------
+        // Class 7: Unknown userspace-only device (no .ko, DT batt_num=1, factory_fv=4480 + low-FV/missing-FV edges)
+        // --------------------------------------------------------------------
+        {
+            let (base, env) = make_temp_env("vdev7_unknown_userspace");
+            let _ = fs::remove_file(env.device_model_cache_file());
+            let _ = fs::remove_file(env.ps_batt_dir.join("voltage_max_design"));
+            fs::write(env.ps_batt_dir.join("voltage_max"), "4466000\n").unwrap();
+            let dt_chg = env.dt_root.join("soc/oplus_chg");
+            fs::create_dir_all(&dt_chg).unwrap();
+            fs::write(dt_chg.join("oplus,batt_num"), [0u8, 0, 0, 1]).unwrap();
+            fs::write(
+                &env.content_file,
+                ",385,372,4420,4418,-6800,62,64,1,8,0,3400,10800,64,1,4480,6000,3000,1,98,3800,5900\n",
+            )
+            .unwrap();
+            // No matching KMI .ko -> pure userspace degradation
+            assert!(matches!(
+                select_ko_for_kernel(&env.mod_dir, "6.12.38-android16-5-gxyz-4k"),
+                KoSelection::NoneAvailable { .. }
+            ));
+
+            assert!(conf_write_default(&env, false));
+            let (cfg, pol) = load_config_and_policy(&env);
+            assert!(pol.profile.is_none());
+            assert_eq!(pol.cell_series, CellSeries::S1);
+            assert_eq!(pol.cell_series_source, "dt");
+            assert_eq!(pol.fv_default, CellMv(4480));
+            assert_eq!(pol.pps_no_ladder_clamp, CellMv(4460));
+            assert_eq!(cfg.setpoint, 4480);
+            assert_eq!(cfg.fv_target, 4480);
+            assert_eq!(cfg.failsafe, 4495);
+            assert!(pol.is_valid_voltage_hierarchy());
+            assert_eq!(check_conf_file(&env).0, 0);
+
+            // Without .ko ladder_hook, runtime PPS clamp respects policy 4460mV
+            let eff_no_ko = compute_eff_thresholds_full(&cfg, 8, false, pol.pps_no_ladder_clamp.0);
+            assert_eq!(eff_no_ko.setpoint, 4460);
+
+            // Low factory_fv (4350mV) verifies relaxed lower bound (4300..4480) => pps_clamp=4330 (not clamped up to 4350)
+            fs::write(
+                &env.content_file,
+                ",385,372,4200,4198,-3000,50,50,1,8,0,1500,10800,50,1,4350,4000,2000,1,98,2500,5000\n",
+            )
+            .unwrap();
+            let pol_low = DevicePolicy::resolve(&env, 0);
+            assert_eq!(pol_low.fv_default, CellMv(4350));
+            assert_eq!(pol_low.pps_setpoint, CellMv(4340));
+            assert_eq!(pol_low.pps_no_ladder_clamp, CellMv(4330));
+            assert!(pol_low.is_valid_voltage_hierarchy());
+
+            // Missing config file -> check-conf returns exit code 2
+            fs::remove_file(&env.conf_path).unwrap();
+            assert_eq!(check_conf_file(&env).0, 2);
+
+            let _ = fs::remove_dir_all(&base);
+        }
     }
 }

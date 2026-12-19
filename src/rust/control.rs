@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use crate::config::Config;
-use crate::device::{resolve_device, ResolvedDevice};
+use crate::config::{load_config_and_policy, Config};
+use crate::device::{resolve_device, DevicePolicy, ResolvedDevice};
 use crate::power::cap_for_proto_scaled;
 use crate::sys::{
     classify_module_argv, clear_all_forces, clear_kernel_hooks, cv_set, cvchg_loaded, epoch_secs,
@@ -919,8 +919,11 @@ impl Controller {
         let _ = fs::create_dir_all(env.mod_dir.join("logs"));
         let log_csv = env.log_dir.join(format!("cvchg-run-{}.csv", epoch_secs()));
         let conf_meta = file_meta_sig(&env.conf_path);
-        let mut cfg = Config::parse_file(&env.conf_path);
+        let (mut cfg, policy) = load_config_and_policy(&env);
         let dev = resolve_device(&env, cfg.cell_series);
+        if let Some(warn) = cfg.above_device_fv_warning(&policy) {
+            log_line(&warn);
+        }
         let mut proto_safety_logged = false;
         if !cfg.enforce_protocol_safety() {
             log_line("ALL_PROTOCOLS_DISABLED fail-closed -> PPS_ENABLE=1");
@@ -1189,7 +1192,11 @@ impl Controller {
             return;
         }
         self.conf_meta = cur_meta;
-        self.cfg = Config::parse_file(&self.env.conf_path);
+        let policy = DevicePolicy::from_resolved(&self.dev);
+        self.cfg = Config::parse_file_for(&self.env.conf_path, &policy);
+        if let Some(warn) = self.cfg.above_device_fv_warning(&policy) {
+            log_line(&warn);
+        }
         if !self.cfg.enforce_protocol_safety() {
             if !self.proto_safety_logged {
                 log_line("ALL_PROTOCOLS_DISABLED fail-closed -> PPS_ENABLE=1");

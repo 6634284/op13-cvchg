@@ -33,10 +33,10 @@ pub const STOCK_HANDOVER_NODES: &[&str] = &["VOOC_CURR", "WIRED_FCC", "WIRED_ICL
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 const TZ_UNSET: i64 = i64::MIN;
-const TZ_REPROBE_INTERVAL_SECS: u64 = 600;
+const TZ_REPROBE_INTERVAL_MS: u64 = 600_000;
 static LOCAL_TZ_OFFSET: AtomicI64 = AtomicI64::new(TZ_UNSET);
 static LOCAL_TZ_LOCKED: AtomicBool = AtomicBool::new(false);
-static LOCAL_TZ_LAST_PROBE_SECS: AtomicU64 = AtomicU64::new(0);
+static LOCAL_TZ_LAST_PROBE_MS: AtomicU64 = AtomicU64::new(0);
 
 const BATT_DIR_CANDIDATES: &[&str] = &[
     "/sys/devices/virtual/oplus_chg/battery",
@@ -654,7 +654,8 @@ fn probe_local_tz_offset(now: i64) -> (i64, bool) {
 /// Force an immediate timezone re-probe if an earlier boot probe returned unlocked UTC (`0`).
 pub fn refresh_local_tz_offset() -> i64 {
     if !LOCAL_TZ_LOCKED.load(Ordering::Acquire) {
-        LOCAL_TZ_LAST_PROBE_SECS.store(0, Ordering::Release);
+        LOCAL_TZ_OFFSET.store(TZ_UNSET, Ordering::Relaxed);
+        LOCAL_TZ_LAST_PROBE_MS.store(0, Ordering::Release);
     }
     local_tz_offset_secs()
 }
@@ -662,7 +663,8 @@ pub fn refresh_local_tz_offset() -> i64 {
 /// Detect local timezone offset in seconds east of UTC (cached per process).
 /// On desktop Linux uses `localtime_r`; on Android static musl (no `/etc/localtime`)
 /// falls back to `date +%z`. If early boot reads `0` without `TZ`/`/etc/localtime`,
-/// allows re-probing after `boot_completed` or every 10 minutes instead of locking UTC forever.
+/// allows re-probing after `boot_completed` or every 10 minutes (monotonic `now_ms()`)
+/// instead of locking UTC forever or breaking on cold-boot RTC=1970 / wall-clock jumps.
 pub fn local_tz_offset_secs() -> i64 {
     if let Ok(v) = std::env::var("CVCHG_TZ_OFFSET_SECS") {
         if let Some(n) = parse_i64_strict(&v) {
@@ -674,15 +676,18 @@ pub fn local_tz_offset_secs() -> i64 {
     if LOCAL_TZ_LOCKED.load(Ordering::Acquire) {
         return LOCAL_TZ_OFFSET.load(Ordering::Relaxed);
     }
-    let now_u64 = epoch_secs();
+    let mono_ms = now_ms();
     let cached = LOCAL_TZ_OFFSET.load(Ordering::Relaxed);
-    let last_probe = LOCAL_TZ_LAST_PROBE_SECS.load(Ordering::Acquire);
-    if cached != TZ_UNSET && now_u64.saturating_sub(last_probe) < TZ_REPROBE_INTERVAL_SECS {
+    let last_probe = LOCAL_TZ_LAST_PROBE_MS.load(Ordering::Acquire);
+    if cached != TZ_UNSET
+        && last_probe != 0
+        && mono_ms.saturating_sub(last_probe) < TZ_REPROBE_INTERVAL_MS
+    {
         return cached;
     }
-    let (off, lock) = probe_local_tz_offset(now_u64 as i64);
+    let (off, lock) = probe_local_tz_offset(epoch_secs() as i64);
     LOCAL_TZ_OFFSET.store(off, Ordering::Relaxed);
-    LOCAL_TZ_LAST_PROBE_SECS.store(now_u64, Ordering::Release);
+    LOCAL_TZ_LAST_PROBE_MS.store(mono_ms, Ordering::Release);
     if lock {
         LOCAL_TZ_LOCKED.store(true, Ordering::Release);
     }

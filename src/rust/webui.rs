@@ -11,8 +11,8 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
-use crate::config::{conf_update_keys, conf_write_default, Config};
-use crate::device::resolve_device;
+use crate::config::{conf_update_keys, conf_write_default, load_config_and_policy, Config};
+use crate::device::DevicePolicy;
 use crate::power::cap_for_proto;
 use crate::sys::{
     clear_all_forces, clear_kernel_hooks, cvchg_loaded, find_cmd, find_module_pids,
@@ -178,9 +178,8 @@ fn err_out(code: &str, detail: Option<&str>) -> String {
 
 pub fn cmd_status(env: &SysEnv) -> String {
     let mod_ver = read_module_version(env);
-    let cfg = Config::parse_file(&env.conf_path);
-    let dev = resolve_device(env, cfg.cell_series);
-    let device_model = dev.model.clone();
+    let (cfg, policy) = load_config_and_policy(env);
+    let device_model = policy.model.clone();
     let mod_dis = u8::from(env.mod_dir.join("disable").is_file());
     let pids = find_module_pids_fast(env);
 
@@ -378,7 +377,7 @@ pub fn cmd_status(env: &SysEnv) -> String {
     }
 
     let ibat_abs = ibat_raw.unsigned_abs() as i64;
-    let series = i64::from(dev.cell_series);
+    let series = i64::from(policy.cell_series.as_u8());
     let pack_mw = if vbat_mv > 0 && vbat_mv < 10_000 && ibat_abs < 100_000 {
         series * vbat_mv * ibat_abs / 1000
     } else {
@@ -488,10 +487,10 @@ pub fn cmd_status(env: &SysEnv) -> String {
     out.push_str("RESULT=ok\n");
     out.push_str(&format!("MOD_VERSION={}\n", mod_ver));
     out.push_str(&format!("DEVICE_MODEL={}\n", device_model));
-    out.push_str(&format!("CELL_SERIES={}\n", dev.cell_series));
-    out.push_str(&format!("SOC_VENDOR={}\n", dev.soc_vendor.as_str()));
-    out.push_str(&format!("KMI_KEY={}\n", dev.kmi_key));
-    out.push_str(&format!("PROFILE_MATCH={}\n", dev.profile_label));
+    out.push_str(&format!("CELL_SERIES={}\n", policy.cell_series.as_u8()));
+    out.push_str(&format!("SOC_VENDOR={}\n", policy.soc_vendor.as_str()));
+    out.push_str(&format!("KMI_KEY={}\n", policy.kmi_key));
+    out.push_str(&format!("PROFILE_MATCH={}\n", policy.profile_label));
     out.push_str(&format!("BATT_LOG_OK={}\n", batt_log_ok));
     out.push_str(&format!("MOD_DISABLED={}\n", mod_dis));
     out.push_str(&format!("SVC_PID={}\n", pids.svc_pid));
@@ -680,11 +679,12 @@ pub fn cmd_set_conf(env: &SysEnv, args: &[String]) -> (i32, String) {
         None => return (1, err_out("lock_busy", None)),
     };
 
-    let mut cfg = Config::parse_file(&env.conf_path);
+    let (mut cfg, mut policy) = load_config_and_policy(env);
     let old_ufcs = cfg.ufcs_enable;
     let old_vooc = cfg.vooc_enable;
     let old_pps = cfg.pps_enable;
     let old_bypass_buck = cfg.bypass_force_buck;
+    let old_cell_series = cfg.cell_series;
 
     for arg in args {
         let Some((k, v)) = arg.split_once('=') else {
@@ -695,7 +695,11 @@ pub fn cmd_set_conf(env: &SysEnv, args: &[String]) -> (i32, String) {
         }
     }
 
-    if let Err(e) = cfg.validate() {
+    if cfg.cell_series != old_cell_series {
+        policy = DevicePolicy::resolve(env, cfg.cell_series);
+    }
+
+    if let Err(e) = cfg.validate_for(&policy) {
         return (1, err_out(e.code, Some(&e.detail)));
     }
 
@@ -757,11 +761,11 @@ pub fn cmd_reset_conf(env: &SysEnv) -> (i32, String) {
         Some(l) => l,
         None => return (1, err_out("lock_busy", None)),
     };
-    let old = Config::parse_file(&env.conf_path);
+    let (old, _) = load_config_and_policy(env);
     if !conf_write_default(env, true) {
         return (1, err_out("write_failed", None));
     }
-    let cfg = Config::parse_file(&env.conf_path);
+    let (cfg, _) = load_config_and_policy(env);
     let pids = find_module_pids_fast(env);
     let (_, ht_active) = if pids.ctl_pid != 0 {
         read_log_phase_flags(&env.log_file())
@@ -962,9 +966,9 @@ pub fn cmd_csv_read(env: &SysEnv, bn: &str) -> (i32, String) {
         Some(t) => t,
         None => return (1, err_out("not_found", None)),
     };
-    let cfg = Config::parse_file(&env.conf_path);
-    let dev = resolve_device(env, cfg.cell_series);
-    let series_f = f64::from(dev.cell_series);
+    let (_cfg, policy) = load_config_and_policy(env);
+    let series_u8 = policy.cell_series.as_u8();
+    let series_f = f64::from(series_u8);
 
     let mut rows: Vec<String> = Vec::new();
     let mut bad: usize = 0;
@@ -1182,7 +1186,7 @@ pub fn cmd_csv_read(env: &SysEnv, bn: &str) -> (i32, String) {
 
     let mut out = String::with_capacity(8192);
     out.push_str("RESULT=ok\n");
-    out.push_str(&format!("FILE={}\nCELL_SERIES={}\n", bn, dev.cell_series));
+    out.push_str(&format!("FILE={}\nCELL_SERIES={}\n", bn, series_u8));
     out.push_str(&format!(
         "ROWS={}\nSTART_TS={}\nEND_TS={}\nDURATION_S={}\nSTART_SOC={}\nEND_SOC={}\n",
         n,
