@@ -264,6 +264,28 @@ mod tests {
 
     trait PidTestExt {
         #[allow(clippy::too_many_arguments)]
+        fn t_step_ctx_raw(
+            &mut self,
+            cfg: &Config,
+            eff: &EffThresholds,
+            gauge: &GaugeTracker,
+            chgtype: i64,
+            cell_series: u8,
+            vbat_mv: i64,
+            ibat_ibus_ma: i64,
+            soc: i64,
+            discharging: bool,
+            v_high_ok: bool,
+            cv_only: bool,
+            cap_current: i64,
+            ceiling: i64,
+            dt_ms: i64,
+            pps_env: i64,
+            target_current: i64,
+            last_written_ma: i64,
+            ctx: PidStepContext,
+        ) -> LegacyPidOut;
+        #[allow(clippy::too_many_arguments)]
         fn t_step_ctx(
             &mut self,
             cfg: &Config,
@@ -310,7 +332,7 @@ mod tests {
 
     impl PidTestExt for PidState {
         #[allow(clippy::too_many_arguments)]
-        fn t_step_ctx(
+        fn t_step_ctx_raw(
             &mut self,
             cfg: &Config,
             eff: &EffThresholds,
@@ -332,7 +354,6 @@ mod tests {
             ctx: PidStepContext,
         ) -> LegacyPidOut {
             let series = CellSeries::from_u8(cell_series).unwrap_or(CellSeries::S2);
-            self.observe_dynamics(eff, gauge, series, CellMv(vbat_mv), v_high_ok, ctx.led_on);
             let out = self.step(&RegInput {
                 cfg,
                 eff,
@@ -360,6 +381,36 @@ mod tests {
                 target_current: out.target_current.0,
                 win_voter: out.win_voter,
             }
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn t_step_ctx(
+            &mut self,
+            cfg: &Config,
+            eff: &EffThresholds,
+            gauge: &GaugeTracker,
+            chgtype: i64,
+            cell_series: u8,
+            vbat_mv: i64,
+            ibat_ibus_ma: i64,
+            soc: i64,
+            discharging: bool,
+            v_high_ok: bool,
+            cv_only: bool,
+            cap_current: i64,
+            ceiling: i64,
+            dt_ms: i64,
+            pps_env: i64,
+            target_current: i64,
+            last_written_ma: i64,
+            ctx: PidStepContext,
+        ) -> LegacyPidOut {
+            let series = CellSeries::from_u8(cell_series).unwrap_or(CellSeries::S2);
+            self.observe_dynamics(eff, gauge, series, CellMv(vbat_mv), v_high_ok, ctx.led_on);
+            self.t_step_ctx_raw(
+                cfg, eff, gauge, chgtype, cell_series, vbat_mv, ibat_ibus_ma, soc, discharging,
+                v_high_ok, cv_only, cap_current, ceiling, dt_ms, pps_env, target_current,
+                last_written_ma, ctx,
+            )
         }
         #[allow(clippy::too_many_arguments)]
         fn t_step(
@@ -3583,7 +3634,7 @@ epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note\n\
             },
             );
             assert_eq!(env, 0, "Zone 1 open-CC must not cap by ibat at tick {}", i);
-            let out = pid.t_step_ctx(
+            let out = pid.t_step_ctx_raw(
                 &cfg,
                 &eff,
                 &g,
@@ -4203,7 +4254,7 @@ epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note\n\
                                 ..PpsEnvContext::default()
             },
             );
-            let out = pid_3d.t_step_ctx(
+            let out = pid_3d.t_step_ctx_raw(
                 &cfg,
                 &eff8,
                 &g_3d,
@@ -5068,6 +5119,14 @@ epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note\n\
             };
             let out1 = ctl.engine.step_tick(&mk_obs(1000, 4200));
             ctl.apply_tick_output(out1);
+            for hk in ["full_hook", "warm_hook", "pdo_hook"] {
+                assert_eq!(
+                    fs::read_to_string(env.cvchg_param_dir.join(hk)).unwrap().trim(),
+                    "1",
+                    "{} should be active after engage",
+                    hk
+                );
+            }
             // Force CHG_DISABLE/force_val write to fail regardless of UID (directory cannot be written as file)
             let fv = env.vot_dir.join("CHG_DISABLE/force_val");
             let _ = fs::remove_file(&fv);
@@ -5076,6 +5135,14 @@ epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note\n\
             let out2 = ctl.engine.step_tick(&mk_obs(2000, 4610));
             ctl.apply_tick_output(out2);
             assert!(ctl.engine.write_fail, "CHG_DISABLE write failure must mark write_fail");
+            for hk in ["full_hook", "warm_hook", "pdo_hook"] {
+                assert_eq!(
+                    fs::read_to_string(env.cvchg_param_dir.join(hk)).unwrap().trim(),
+                    "0",
+                    "fail-closed: {} must be cleared when CHG_DISABLE failed",
+                    hk
+                );
+            }
             assert_eq!(
                 fs::read_to_string(env.vot_dir.join("UFCS_CURR/force_active")).unwrap().trim(),
                 "1",
@@ -5130,13 +5197,20 @@ epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note\n\
                 "pre-latch FAILSAFE must sync a.last_written to quantized 900mA"
             );
 
-            // Next tick drops slightly to light EMERG (volt_max + 2mV -> 2% cut: 900*98%=882 -> without pullback quantizes back to 900!)
+            // Next tick drops slightly to light EMERG (volt_max + 2mV -> step_pct = 1 + 2/3 = 1%,
+            // base = min(target=910, ibat_ibus=910) = 910 -> 910 * 99 / 100 = 900; without synced
+            // last_written=900 pullback, UFCS stays stuck at target=900 / bus_ma=900!).
             let emerg_mv = ctl.engine.eff.volt_max + 2;
-            let out_em = ctl.engine.step_tick(&mk_obs(3000, emerg_mv, 900));
+            let out_em = ctl.engine.step_tick(&mk_obs(3000, emerg_mv, 910));
+            assert_eq!(
+                ctl.engine.active().unwrap().target,
+                BusMa(850),
+                "UFCS EMERG overvolt_pullback must step target down from synced last_written (900 - 50 = 850)"
+            );
             assert_eq!(
                 out_em.hw.control,
                 ControlOut::Active { proto: FastProto::Ufcs, bus_ma: 850, force_write: true },
-                "UFCS EMERG overvolt_pullback must step down from synced last_written (900 - 50 = 850)"
+                "UFCS EMERG overvolt_pullback must step bus_ma down to 850"
             );
             assert_eq!(ctl.engine.active().unwrap().last_written, BusMa(850));
 
