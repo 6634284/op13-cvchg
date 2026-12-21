@@ -3350,6 +3350,34 @@
       if (await loadNodes()) toast("节点已刷新");
     });
 
+    onEl("exportBundleBtn", "click", function () {
+      if (state.busy) return;
+      openModal(
+        "导出脱敏诊断包",
+        "将打包硬件侦察、节点状态、当前配置、运行日志、最近 3 份有效充电曲线及充电驱动内核日志片段至 /sdcard/Download/cvchg/，不含个人隐私信息。",
+        function () {
+          if (state.busy) return;
+          setBusy(true);
+          var extra = (state.selectedCsv && isValidCsvName(state.selectedCsv))
+            ? (" '" + state.selectedCsv + "'")
+            : "";
+          execAsync(sh("export bundle" + extra)).then(function (res) {
+            var kv = parseKV(res.out);
+            if (isCmdOk(res, kv) && kv.PATH) {
+              var kb = Math.max(1, Math.round((Number(kv.BYTES || 0)) / 1024));
+              var files = kv.FILES || "?";
+              toast("已导出诊断包 (" + files + " 项 / " + kb + " KB): " + kv.PATH);
+            } else {
+              toast(formatCmdError(res, kv, "导出诊断包失败"));
+            }
+          }).finally(function () {
+            setBusy(false);
+          });
+        },
+        false
+      );
+    });
+
     onEl("openReconBtn", "click", openReconSheet);
     onEl("reconCloseBtn", "click", closeReconSheet);
     onEl("reconBackdrop", "click", function (e) {

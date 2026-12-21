@@ -41,7 +41,7 @@ pub fn validate_csv_name(bn: &str) -> bool {
     !stem.is_empty() && stem.len() <= 20 && stem.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn list_csv_files_sorted(log_dir: &Path, plain_only: bool) -> Vec<(String, PathBuf, u64, i64)> {
+pub(crate) fn list_csv_files_sorted(log_dir: &Path, plain_only: bool) -> Vec<(String, PathBuf, u64, i64)> {
     let mut out = Vec::new();
     let entries = match fs::read_dir(log_dir) {
         Ok(e) => e,
@@ -88,7 +88,7 @@ fn read_csv_text(path: &Path) -> Option<String> {
     }
 }
 
-fn count_csv_rows(path: &Path) -> usize {
+pub(crate) fn count_csv_rows(path: &Path) -> usize {
     match read_csv_text(path) {
         Some(text) => text.lines().count().saturating_sub(1),
         None => 0,
@@ -658,7 +658,7 @@ fn emit_nodes_body(env: &SysEnv) -> String {
     out
 }
 
-fn load_csv_row_cache(cache_path: &Path) -> (HashMap<String, (u64, i64, usize)>, usize) {
+pub(crate) fn load_csv_row_cache(cache_path: &Path) -> (HashMap<String, (u64, i64, usize)>, usize) {
     let mut cache = HashMap::new();
     let mut lines = 0usize;
     if let Some(c_text) = read_full(cache_path) {
@@ -1510,7 +1510,7 @@ pub fn cmd_csv_prune_empty(env: &SysEnv) -> (i32, String) {
     )
 }
 
-pub fn cmd_export(env: &SysEnv, kind: &str, arg: Option<&str>) -> (i32, String) {
+pub fn cmd_export(env: &SysEnv, kind: &str, args: &[String]) -> (i32, String) {
     if fs::create_dir_all(&env.export_dir).is_err() {
         return (1, err_out("mkdir_failed", None));
     }
@@ -1529,7 +1529,7 @@ pub fn cmd_export(env: &SysEnv, kind: &str, arg: Option<&str>) -> (i32, String) 
             (0, format!("RESULT=ok\nPATH={}\n", out.display()))
         }
         "csv" => {
-            let bn = arg.unwrap_or("");
+            let bn = args.first().map(|s| s.as_str()).unwrap_or("");
             if !validate_csv_name(bn) {
                 return (1, err_out("invalid_filename", None));
             }
@@ -1542,6 +1542,35 @@ pub fn cmd_export(env: &SysEnv, kind: &str, arg: Option<&str>) -> (i32, String) 
                 return (1, err_out("copy_failed", None));
             }
             (0, format!("RESULT=ok\nPATH={}\n", out.display()))
+        }
+        "bundle" => {
+            let mut selected_csv: Option<&str> = None;
+            let mut include_dmesg = true;
+            for raw in args {
+                if let Some(v) = raw.strip_prefix("dmesg=") {
+                    include_dmesg = v != "0" && !v.eq_ignore_ascii_case("false");
+                } else if let Some(v) = raw.strip_prefix("csv=") {
+                    if !v.is_empty() {
+                        selected_csv = Some(v);
+                    }
+                } else if validate_csv_name(raw) {
+                    selected_csv = Some(raw.as_str());
+                }
+            }
+            match crate::bundle::export_diag_bundle(env, selected_csv, include_dmesg) {
+                Ok(rep) => (
+                    0,
+                    format!(
+                        "RESULT=ok\nCODE=ok\nPATH={}\nBYTES={}\nFILES={}\nCSV_COUNT={}\nDMESG_LINES={}\n",
+                        rep.path.display(),
+                        rep.bytes,
+                        rep.files,
+                        rep.csv_count,
+                        rep.dmesg_lines
+                    ),
+                ),
+                Err(code) => (1, err_out(code, None)),
+            }
         }
         _ => (1, err_out("invalid_arg", None)),
     }
@@ -1571,7 +1600,7 @@ pub fn dispatch_webui(env: &SysEnv, args: &[String]) -> (i32, String) {
         "export" => cmd_export(
             env,
             rest.first().map(|s| s.as_str()).unwrap_or(""),
-            rest.get(1).map(|s| s.as_str()),
+            if rest.len() > 1 { &rest[1..] } else { &[] },
         ),
         _ => (1, err_out("unknown_cmd", Some(sub))),
     }

@@ -2,6 +2,7 @@
 // cvchg — Oplus-family multi-device constant-voltage charging controller (Rust).
 // Architecture inspired by mingzun09/op13-cvchg (GPL-2.0-only).
 
+mod bundle;
 mod config;
 mod control;
 mod device;
@@ -33,6 +34,7 @@ fn usage_text() -> String {
            cvchg post-fs-data     Early boot stale state cleanup\n  \
            cvchg uninstall        Stop service, restore nodes/hooks, rmmod\n  \
            cvchg recon            Read-only hardware, topology, FV & GKI CRC reconnaissance\n  \
+           cvchg bundle [csv]     Export sanitized diagnostic .zip bundle to EXPORT_DIR\n  \
            cvchg check-platform   Verify Oplus oplus_chg_v2 votables (used by customize.sh)\n  \
            cvchg init-conf        Generate device-calibrated default cvchg.conf\n  \
            cvchg check-conf       Read-only safety check of cvchg.conf against active device policy\n  \
@@ -61,6 +63,13 @@ fn main() -> ExitCode {
         "recon" => {
             print!("{}", run_recon(&env));
             0
+        }
+        "bundle" => {
+            let mut bargs = vec!["export".to_string(), "bundle".to_string()];
+            bargs.extend_from_slice(&args[2..]);
+            let (code, output) = dispatch_webui(&env, &bargs);
+            print!("{}", output);
+            code
         }
         "check-platform" => match check_platform_support(&env) {
             Ok(()) => {
@@ -4868,5 +4877,94 @@ epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note\n\
             ibus_1631.0 - 250,
             cut.target.0
         );
+    }
+
+    #[test]
+    fn test_diag_bundle_pure_rust_zip_crc32_and_dmesg_whitelist() {
+        use crate::bundle::{crc32_ieee, filter_dmesg_charging_lines};
+
+        // 1. Standard IEEE 802.3 CRC-32 test vector
+        assert_eq!(crc32_ieee(b"123456789"), 0xcbf4_3926);
+        assert_eq!(crc32_ieee(b""), 0);
+
+        // 2. dmesg whitelist strictly keeps charging-driver lines & drops unrelated / cmdline lines
+        let sample_dmesg = "\
+[    0.000000] Kernel command line: androidboot.serialno=SECRET123 oplus_chg.debug=1\n\
+[   10.100000] wlan0: connected to SSID_PRIVATE\n\
+[  100.200000] [oplus_chg][INFO]: state_keep_update_cpa_power: cpa_power=55000\n\
+[  101.300000] cvchg: warm_hook armed target=500\n\
+[  102.400000] binder: 1234:5678 transaction failed\n\
+[  103.500000] [oplus_pps]: wired_online=1 chg_type=8\n";
+        let (filtered, count) = filter_dmesg_charging_lines(sample_dmesg, 2);
+        assert_eq!(count, 2, "must cap at max_lines=2: {}", filtered);
+        assert!(!filtered.contains("SECRET123"), "boot cmdline serialno must be excluded");
+        assert!(!filtered.contains("SSID_PRIVATE"), "non-charging wlan line must be excluded");
+        assert!(!filtered.contains("binder:"), "non-charging binder line must be excluded");
+        assert!(filtered.contains("warm_hook armed"));
+        assert!(filtered.contains("wired_online=1"));
+
+        // 3. End-to-end WebUI `export bundle` builds valid PKZIP with verified CRC-32 & empty-CSV skip
+        let (base, env) = make_temp_env("diag_bundle");
+        fs::create_dir_all(&env.log_dir).unwrap();
+        fs::write(env.log_file(), "[12:00:00] ENGAGE type=15 soc=50\n").unwrap();
+        fs::write(env.state_file(), "PHASE=engaged\nENGAGED=1\n").unwrap();
+        // 1-row empty CSV must be skipped; valid 3-row CSV must be included
+        fs::write(
+            env.log_dir.join("cvchg-run-1700000001.csv"),
+            "epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note\n1700000001.0,init,,,,,,,start series=2S\n",
+        )
+        .unwrap();
+        fs::write(
+            env.log_dir.join("cvchg-run-1700000002.csv"),
+            "epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note\n\
+             1700000002.0,init,,,,,,,start series=2S\n\
+             1700000003.0,50,4100,3000,320,8600,15,3000,adj=1 err=460 int=0\n\
+             1700000004.0,50,4120,3500,321,8700,15,3500,adj=1 err=440 int=100\n",
+        )
+        .unwrap();
+
+        let (rc, out) = dispatch_webui(&env, &["export".into(), "bundle".into(), "dmesg=0".into()]);
+        assert_eq!(rc, 0, "export bundle failed: {}", out);
+        assert!(out.contains("RESULT=ok\n"), "{}", out);
+        assert!(out.contains("CSV_COUNT=1\n"), "must skip 1-row empty CSV: {}", out);
+        assert!(out.contains("DMESG_LINES=0\n"), "dmesg=0 must skip dmesg: {}", out);
+
+        let zip_path = out
+            .lines()
+            .find_map(|l| l.strip_prefix("PATH="))
+            .expect("PATH line missing");
+        let raw = fs::read(zip_path).expect("zip file must exist");
+        assert!(raw.len() > 100);
+        // Verify PKZIP local header magic & EOCD signature
+        assert_eq!(&raw[0..4], b"PK\x03\x04");
+        assert_eq!(&raw[raw.len() - 22..raw.len() - 18], b"PK\x05\x06");
+
+        // Walk all local file headers, verifying CRC-32 and collecting archive filenames
+        let mut off = 0usize;
+        let mut names = Vec::new();
+        while off + 30 <= raw.len() && &raw[off..off + 4] == b"PK\x03\x04" {
+            let method = u16::from_le_bytes([raw[off + 8], raw[off + 9]]);
+            let crc = u32::from_le_bytes([raw[off + 14], raw[off + 15], raw[off + 16], raw[off + 17]]);
+            let sz = u32::from_le_bytes([raw[off + 18], raw[off + 19], raw[off + 20], raw[off + 21]]) as usize;
+            let nlen = u16::from_le_bytes([raw[off + 26], raw[off + 27]]) as usize;
+            let elen = u16::from_le_bytes([raw[off + 28], raw[off + 29]]) as usize;
+            assert_eq!(method, 0, "expected STORE method");
+            let name = std::str::from_utf8(&raw[off + 30..off + 30 + nlen]).unwrap().to_string();
+            let payload_start = off + 30 + nlen + elen;
+            let payload = &raw[payload_start..payload_start + sz];
+            assert_eq!(crc32_ieee(payload), crc, "CRC-32 mismatch for {}", name);
+            names.push(name);
+            off = payload_start + sz;
+        }
+        assert!(names.contains(&"manifest.txt".to_string()));
+        assert!(names.contains(&"recon.txt".to_string()));
+        assert!(names.contains(&"nodes.txt".to_string()));
+        assert!(names.contains(&"cvchg.conf".to_string()));
+        assert!(names.contains(&"state.txt".to_string()));
+        assert!(names.contains(&"logs/cvchg.log".to_string()));
+        assert!(names.contains(&"csv/cvchg-run-1700000002.csv".to_string()));
+        assert!(!names.contains(&"csv/cvchg-run-1700000001.csv".to_string()));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
