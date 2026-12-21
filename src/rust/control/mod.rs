@@ -39,8 +39,9 @@ pub use pid::{
 };
 #[cfg(test)]
 pub use pid::{
-    compute_pps_envelope, HIGH_R_COARSE_CAP_MA, HIGH_SOC_GENTLE_COARSE_CAP_MA, PPS_HOLD_MAX_MS,
-    PPS_RAMP_SETTLE_MS,
+    compute_pps_envelope, HARD_RED_LOCK_EPISODES, HARD_RED_REPEAT_WINDOW_MS, HIGH_R_COARSE_CAP_MA,
+    HIGH_SOC_GENTLE_COARSE_CAP_MA, PPS_HOLD_MAX_MS, PPS_RAMP_SETTLE_MS, WIDE_R_MIN_DI_MA,
+    WIDE_R_MOHM_THRESH,
 };
 pub use thermal::ThermalState;
 #[cfg(test)]
@@ -96,6 +97,36 @@ fn sleep_interruptible(ms: u64) {
         thread::sleep(Duration::from_millis(step));
         rem -= step;
     }
+}
+
+/// Session-scoped FAILSAFE circuit breaker: after 2 full FAILSAFE latches within one plug-in session,
+/// stop re-engaging and hand over to stock charging until physical unplug.
+pub const FAILSAFE_MAX_TRIPS: u8 = 2;
+/// Derate ratio (%) applied to the pre-trip bus current after the 1st FAILSAFE recovery.
+pub const FAILSAFE_RECOVER_DERATE_PCT: i64 = 80;
+
+/// Pure helper computing the monotonically tightening session OVP cap after a FAILSAFE latch.
+pub fn compute_failsafe_derate_cap(
+    trip_ibus: i64,
+    target_current: i64,
+    derate_floor_ma: i64,
+    cap_current: i64,
+    prev_ovp_cap: Option<BusMa>,
+) -> BusMa {
+    let base = if trip_ibus > 0 {
+        trip_ibus
+    } else {
+        target_current
+    };
+    let floor = derate_floor_ma.max(500);
+    let mut next = (base * FAILSAFE_RECOVER_DERATE_PCT / 100).max(floor);
+    if cap_current > 0 {
+        next = next.min(cap_current);
+    }
+    if let Some(prev) = prev_ovp_cap {
+        next = next.min(prev.0);
+    }
+    BusMa(next.max(300))
 }
 
 /// Pure helper to constrain `target_current` after a TIMER_RESET renegotiation so tick 1
@@ -249,6 +280,11 @@ pub(crate) struct Controller {
     failsafe_latched: bool,
     failsafe_since_ms: u64,
     failsafe_last_hit_ms: u64,
+    failsafe_trip_count: u8,
+    failsafe_trip_ibus: i64,
+    session_ovp_cap_ma: Option<BusMa>,
+    session_conservative_pps: bool,
+    failsafe_breaker_logged: bool,
     preserve_chg_disable: bool,
     clean_unplug_exit: bool,
     zero_ibat_hits: i64,
@@ -370,6 +406,11 @@ impl Controller {
             failsafe_latched: false,
             failsafe_since_ms: 0,
             failsafe_last_hit_ms: 0,
+            failsafe_trip_count: 0,
+            failsafe_trip_ibus: 0,
+            session_ovp_cap_ma: None,
+            session_conservative_pps: false,
+            failsafe_breaker_logged: false,
             preserve_chg_disable: false,
             clean_unplug_exit: false,
             zero_ibat_hits: 0,
@@ -518,6 +559,8 @@ impl Controller {
     fn write_state_file(&mut self) {
         let phase = if self.failsafe_latched {
             "failsafe"
+        } else if !self.engaged && self.failsafe_trip_count >= FAILSAFE_MAX_TRIPS {
+            "failsafe_latched"
         } else if self.high_temp_hold {
             "high_temp"
         } else if self.low_temp_hold {
@@ -762,6 +805,29 @@ impl Controller {
         self.policy
             .cell_series
             .cell_to_bus(CellMa(self.batt.ibat_ma), self.v_high_ok())
+    }
+
+    fn effective_cap_ma(&self) -> i64 {
+        match self.session_ovp_cap_ma {
+            Some(ovp) if self.cap_current > 0 => self.cap_current.min(ovp.0),
+            Some(ovp) => ovp.0,
+            None => self.cap_current,
+        }
+    }
+
+    fn record_failsafe_latch(&mut self) -> BusMa {
+        self.failsafe_latched = true;
+        self.failsafe_trip_count = self.failsafe_trip_count.saturating_add(1);
+        let next_cap = compute_failsafe_derate_cap(
+            self.failsafe_trip_ibus,
+            self.target_current,
+            self.cfg.derate_floor_ma,
+            self.cap_current,
+            self.session_ovp_cap_ma,
+        );
+        self.session_ovp_cap_ma = Some(next_cap);
+        self.session_conservative_pps = true;
+        next_cap
     }
 
     fn apply_protocol_switches(&self) {
@@ -1094,6 +1160,7 @@ impl Controller {
         self.failsafe_hits = 0;
         self.failsafe_since_ms = 0;
         self.failsafe_last_hit_ms = 0;
+        self.failsafe_trip_ibus = 0;
         if mode != "keep_chg_disable" {
             self.failsafe_latched = false;
         }
@@ -1141,14 +1208,15 @@ impl Controller {
         if val_ma < 0 {
             val_ma = 0;
         }
-        if self.cap_current > 0 && val_ma > self.cap_current {
-            val_ma = self.cap_current;
+        let eff_cap = self.effective_cap_ma();
+        if eff_cap > 0 && val_ma > eff_cap {
+            val_ma = eff_cap;
         }
         // UFCS hardware/ADSP steps in 50mA increments: quantize & deduplicate to avoid ADSP race.
         if self.batt.charge_type == 15 && val_ma > 0 {
             let mut min_u = if self.cv_only { 300 } else { 500 };
-            if self.cap_current > 0 && min_u > self.cap_current {
-                min_u = self.cap_current;
+            if eff_cap > 0 && min_u > eff_cap {
+                min_u = eff_cap;
             }
             val_ma = (val_ma / 50) * 50;
             if val_ma < min_u {
@@ -1297,8 +1365,10 @@ impl Controller {
         }
         {
             self.cv_only = true;
-            self.pid.soft_cap_ma = None;
-            self.pid.soft_cap_stable_hits = 0;
+            if !self.pid.soft_cap_locked && self.batt.ui_soc >= self.cfg.soc_cv_only {
+                self.pid.soft_cap_ma = None;
+                self.pid.soft_cap_stable_hits = 0;
+            }
             if self.engaged {
                 let ibat_ibus = self.ibat_ibus().0;
                 let pre_warn = self.eff.warn
@@ -1316,8 +1386,9 @@ impl Controller {
                 {
                     self.target_current = ibat_ibus;
                 }
-                if self.target_current > self.cap_current {
-                    self.target_current = self.cap_current;
+                let eff_cap = self.effective_cap_ma();
+                if eff_cap > 0 && self.target_current > eff_cap {
+                    self.target_current = eff_cap;
                 }
                 if self.target_current < 300 && self.batt.vbat_mv < self.eff.setpoint {
                     self.target_current = 300;
@@ -1345,9 +1416,10 @@ impl Controller {
             .cell_to_bus(CellMa(self.batt.ibat_ma), v_high);
         let bypass_anti_windup =
             self.batt.led_on && self.last_win_voter == Some(VoteSource::Thermal);
+        let eff_cap = self.effective_cap_ma();
         let ceil = self.thermal.step_typed(
             Temp01C(self.batt.batt_temp),
-            BusMa(self.cap_current),
+            BusMa(eff_cap),
             BusMa(self.cfg.derate_floor_ma),
             Temp01C(self.cfg.thermal_target),
             now_t,
@@ -1400,9 +1472,10 @@ impl Controller {
         if let Some(ks) = read_kernel_safety(&self.env, self.batt.charge_type).vote {
             self.target_current = self.target_current.min(ks.limit.0.max(0));
         }
+        let eff_cap = self.effective_cap_ma();
         self.target_current = self
             .target_current
-            .min(self.cap_current)
+            .min(eff_cap)
             .min(ceiling_init)
             .max(0);
     }
@@ -1442,6 +1515,8 @@ impl Controller {
         self.last_chgtype = next;
         self.drop_lo_since_ms = 0;
         self.high_soc_ramp = false;
+        self.session_ovp_cap_ma = None;
+        self.session_conservative_pps = false;
         self.last_written_ma = -1;
         self.last_win_voter = None;
         self.pid.reset_for_proto_switch(now);
@@ -1596,12 +1671,13 @@ impl Controller {
         );
         self.pid
             .reset_after_timer_reset(&self.eff, self.batt.vbat_mv, now_end);
+        let eff_cap = self.effective_cap_ma();
         self.target_current = post_timer_reset_target(
             BusMa(self.target_current),
             post_ibus,
             self.batt.discharging,
             self.cfg.ramp_coarse_ma,
-            BusMa(self.cap_current),
+            BusMa(eff_cap),
             BusMa(self.ceiling),
         )
         .0;
@@ -2062,8 +2138,16 @@ impl Controller {
                     ) && vset(&self.env, &self.env.vot_dir.join("CHG_DISABLE/force_val"), "0")
                     {
                         log_line(&format!(
-                            "FAILSAFE recover vbat={} -> release & re-engage after high-V",
-                            self.batt.vbat_mv
+                            "FAILSAFE recover vbat={} trip={}/{} next_cap={}mA -> {}",
+                            self.batt.vbat_mv,
+                            self.failsafe_trip_count,
+                            FAILSAFE_MAX_TRIPS,
+                            self.session_ovp_cap_ma.map(|c| c.0).unwrap_or(0),
+                            if self.failsafe_trip_count >= FAILSAFE_MAX_TRIPS {
+                                "handover to stock (breaker)"
+                            } else {
+                                "release & re-engage with derated cap"
+                            }
                         ));
                         self.csv_row("FAILSAFE_RECOVER");
                         self.failsafe_latched = false;
@@ -2099,6 +2183,13 @@ impl Controller {
 
             if self.engaged && self.batt.vbat_mv >= self.cfg.failsafe {
                 let ibat_ibus = self.ibat_ibus().0;
+                if self.failsafe_hits == 0 {
+                    self.failsafe_trip_ibus = if !self.batt.discharging && ibat_ibus > 0 {
+                        ibat_ibus
+                    } else {
+                        self.target_current
+                    };
+                }
                 if self.batt.charge_type == 8 {
                     if self.failsafe_hits == 0 || self.gauge.fresh {
                         let fs_tgt = if !self.batt.discharging && ibat_ibus > 0 {
@@ -2120,17 +2211,27 @@ impl Controller {
                         self.target_current = fs_tgt;
                     }
                 }
-                if self.cap_current > 0 && self.target_current > self.cap_current {
-                    self.target_current = self.cap_current;
+                let eff_cap = self.effective_cap_ma();
+                if eff_cap > 0 && self.target_current > eff_cap {
+                    self.target_current = eff_cap;
                 }
                 if self.caps.supports_proto(self.batt.charge_type) {
                     let _ = self.write_current(self.target_current, false);
                 }
-                self.pid.integral = 0;
-                self.pid.freeze_raise = true;
+                let permanent_cv = self.cv_only && self.batt.ui_soc >= self.cfg.soc_cv_only;
                 self.cv_only = true;
-                self.pid.soft_cap_ma = None;
-                self.pid.soft_cap_stable_hits = 0;
+                if self.pid.latch_hard_red_soft_cap(
+                    BusMa(self.target_current),
+                    permanent_cv,
+                    now,
+                ) {
+                    log_line(&format!(
+                        "SOFT_CAP_LOCKED cap={}mA episodes={} (via FAILSAFE) -> hold platform",
+                        self.pid.soft_cap_ma.map(|c| c.0).unwrap_or(self.target_current),
+                        self.pid.hard_red_episodes
+                    ));
+                    self.csv_row("SOFT_CAP_LOCK");
+                }
 
                 let fs_instant = (self.cfg.failsafe + 25).min(4610);
                 let mut fs_counted = false;
@@ -2171,7 +2272,7 @@ impl Controller {
                     self.csv_row("FAILSAFE");
                 }
                 if self.failsafe_hits >= self.cfg.failsafe_hold_ticks && !self.failsafe_latched {
-                    self.failsafe_latched = true;
+                    let next_cap = self.record_failsafe_latch();
                     self.sync_kernel_hooks();
                     if !vset(&self.env, &self.env.vot_dir.join("CHG_DISABLE/force_val"), "1")
                         || !vset(
@@ -2183,8 +2284,12 @@ impl Controller {
                         self.write_fail = true;
                     }
                     log_line(&format!(
-                        "FAILSAFE latch {} >= {} -> CHG_DISABLE (no release)",
-                        self.failsafe_hits, self.cfg.failsafe_hold_ticks
+                        "FAILSAFE latch {} >= {} (trip={}/{} next_cap={}mA) -> CHG_DISABLE (no release)",
+                        self.failsafe_hits,
+                        self.cfg.failsafe_hold_ticks,
+                        self.failsafe_trip_count,
+                        FAILSAFE_MAX_TRIPS,
+                        next_cap.0
                     ));
                 }
                 self.write_state_file();
@@ -2194,6 +2299,7 @@ impl Controller {
                 self.failsafe_hits = 0;
                 self.failsafe_since_ms = 0;
                 self.failsafe_last_hit_ms = 0;
+                self.failsafe_trip_ibus = 0;
             }
 
             // High-temp fallback to stock (single unified entry `effective_temp_bounds`)
@@ -2492,6 +2598,19 @@ impl Controller {
 
             // Engage transition
             if !self.engaged {
+                if self.failsafe_trip_count >= FAILSAFE_MAX_TRIPS {
+                    if !self.failsafe_breaker_logged {
+                        log_line(&format!(
+                            "FAILSAFE_BREAKER trips={} >= {} -> stock handover until unplug",
+                            self.failsafe_trip_count, FAILSAFE_MAX_TRIPS
+                        ));
+                        self.csv_row("FAILSAFE_BREAKER");
+                        self.failsafe_breaker_logged = true;
+                    }
+                    self.write_state_file();
+                    sleep_interruptible(5000);
+                    continue;
+                }
                 if !self.v_high_ok() {
                     self.write_state_file();
                     sleep_interruptible(2000);
@@ -2517,6 +2636,9 @@ impl Controller {
                 self.set_initial_target(now);
                 let now_eng = now_ms();
                 self.pid.reset_for_proto_switch(now_eng);
+                if self.session_conservative_pps {
+                    self.pid.high_r_mode = true;
+                }
                 self.last_written_ma = -1;
                 self.last_win_voter = None;
                 if !self.write_current(self.target_current, false) {
@@ -2566,16 +2688,22 @@ impl Controller {
                     ));
                     self.csv_row("REENGAGE");
                 } else {
+                    let eff_cap = self.effective_cap_ma();
                     log_line(&format!(
-                        "ENGAGE type={} soc={} vbat={} ibat={} cap={} sp={} cv={} target={}",
+                        "ENGAGE type={} soc={} vbat={} ibat={} cap={} sp={} cv={} target={}{}",
                         self.batt.charge_type,
                         self.batt.ui_soc,
                         self.batt.vbat_mv,
                         self.batt.ibat_ma,
-                        self.cap_current,
+                        eff_cap,
                         self.eff.setpoint,
                         u8::from(self.cv_only),
-                        self.target_current
+                        self.target_current,
+                        if self.session_ovp_cap_ma.is_some() {
+                            " (ovp_derated)"
+                        } else {
+                            ""
+                        }
                     ));
                 }
                 self.sync_kernel_hooks();
@@ -2638,7 +2766,7 @@ impl Controller {
                     continue;
                 } else if tr_elapsed >= tr_min_ms
                     && eval_timer_reset_throttle(
-                        BusMa(self.cap_current),
+                        BusMa(self.effective_cap_ma()),
                         BusMa(self.target_current),
                         BusMa(self.ceiling),
                         self.peak_tracker.peak_ibus,
@@ -2666,8 +2794,9 @@ impl Controller {
             let now_th = now_ms();
             self.ceiling = self.run_thermal_step(now_th);
 
-            // HARD_RED emergency current cut (Stage A OverVoltCut -> Stage B Min-Vote + soft ratchet)
+            // HARD_RED emergency current cut (Stage A OverVoltCut -> Stage B Min-Vote + soft ratchet / repeat lock)
             if self.batt.vbat_mv >= self.eff.hard_red {
+                let eff_cap = self.effective_cap_ma();
                 let cand = TwoStageArbiter::build_hard_red_cut(
                     self.batt.charge_type,
                     self.batt.discharging,
@@ -2678,7 +2807,7 @@ impl Controller {
                 let dec = TwoStageArbiter::arbitrate(
                     cand,
                     StageBVotes {
-                        cap: Some(BusMa(self.cap_current.max(300))),
+                        cap: Some(BusMa(eff_cap.max(300))),
                         thermal: Some(BusMa(self.ceiling.max(300))),
                         pps_env: None,
                         kernel_safety,
@@ -2688,23 +2817,37 @@ impl Controller {
                 self.target_current = if dec.win_voter == VoteSource::KernelSafety {
                     dec.target.0.max(0)
                 } else {
-                    dec.target.0.max(300).min(self.cap_current.max(300))
+                    dec.target.0.max(300).min(eff_cap.max(300))
                 };
                 if !self.write_current(self.target_current, false) {
                     continue;
                 }
-                self.pid
-                    .latch_overvolt_soft_cap(BusMa(self.target_current), self.cv_only);
+                let permanent_cv = self.cv_only && self.batt.ui_soc >= self.cfg.soc_cv_only;
+                let locked_now = self.pid.latch_hard_red_soft_cap(
+                    BusMa(self.target_current),
+                    permanent_cv,
+                    now_th,
+                );
                 self.note_win_voter(dec.win_voter, BusMa(self.target_current), true);
                 log_line(&format!(
-                    "HARD_RED vbat={} red={} ibat={} -> target={} win={} (raise frozen)",
+                    "HARD_RED vbat={} red={} ibat={} -> target={} win={} ep={} lock={} (raise frozen)",
                     self.batt.vbat_mv,
                     self.eff.hard_red,
                     self.batt.ibat_ma,
                     self.target_current,
-                    dec.win_voter.as_str()
+                    dec.win_voter.as_str(),
+                    self.pid.hard_red_episodes,
+                    u8::from(self.pid.soft_cap_locked)
                 ));
                 self.csv_row("HARD_RED");
+                if locked_now {
+                    log_line(&format!(
+                        "SOFT_CAP_LOCKED cap={}mA episodes={} -> hold platform until unplug/proto_switch",
+                        self.pid.soft_cap_ma.map(|c| c.0).unwrap_or(self.target_current),
+                        self.pid.hard_red_episodes
+                    ));
+                    self.csv_row("SOFT_CAP_LOCK");
+                }
                 self.write_state_file();
                 sleep_interruptible(500);
                 continue;
@@ -2837,6 +2980,7 @@ impl Controller {
             let error = self.eff.setpoint - self.batt.vbat_mv;
 
             if self.batt.vbat_mv > self.eff.volt_max {
+                let eff_cap = self.effective_cap_ma();
                 let exceed = self.batt.vbat_mv - self.eff.volt_max;
                 let (step_pct, cand) = TwoStageArbiter::build_emerg_cut(
                     self.batt.charge_type,
@@ -2849,7 +2993,7 @@ impl Controller {
                 let dec = TwoStageArbiter::arbitrate(
                     cand,
                     StageBVotes {
-                        cap: Some(BusMa(self.cap_current.max(300))),
+                        cap: Some(BusMa(eff_cap.max(300))),
                         thermal: Some(BusMa(self.ceiling.max(300))),
                         pps_env: None,
                         kernel_safety,
@@ -2861,8 +3005,9 @@ impl Controller {
                 } else {
                     dec.target.0.max(300)
                 };
+                let permanent_cv = self.cv_only && self.batt.ui_soc >= self.cfg.soc_cv_only;
                 self.pid
-                    .latch_overvolt_soft_cap(BusMa(self.target_current), self.cv_only);
+                    .latch_overvolt_soft_cap(BusMa(self.target_current), permanent_cv);
                 if !self.write_current(self.target_current, false) {
                     continue;
                 }
@@ -2913,6 +3058,7 @@ impl Controller {
                 },
             );
 
+            let eff_cap = self.effective_cap_ma();
             let out = self.pid.step_with_ctx(
                 &self.cfg,
                 &self.eff,
@@ -2925,7 +3071,7 @@ impl Controller {
                 self.batt.discharging,
                 v_high,
                 self.cv_only,
-                self.cap_current,
+                eff_cap,
                 self.ceiling,
                 dt_ms,
                 pps_env,
@@ -3038,6 +3184,28 @@ impl Controller {
     #[cfg(test)]
     pub(crate) fn test_write_state_file(&mut self) {
         self.write_state_file();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_record_failsafe_latch(&mut self, trip_ibus: i64) -> BusMa {
+        self.failsafe_trip_ibus = trip_ibus;
+        self.record_failsafe_latch()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_simulate_failsafe_recover(&mut self) {
+        self.failsafe_latched = false;
+        self.release_and_sync_proto("full");
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_failsafe_memory(&self) -> (u8, Option<BusMa>, bool, i64) {
+        (
+            self.failsafe_trip_count,
+            self.session_ovp_cap_ma,
+            self.session_conservative_pps,
+            self.effective_cap_ma(),
+        )
     }
 
     #[cfg(test)]

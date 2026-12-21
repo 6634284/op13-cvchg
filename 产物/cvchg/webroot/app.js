@@ -50,6 +50,7 @@
     unsupported:  { text: "原厂供电 (未接管)", cls: "offline" },
     no_cap:       { text: "功率未识别 (未接管)", cls: "offline" },
     failsafe:     { text: "FAILSAFE 锁存", cls: "danger" },
+    failsafe_latched: { text: "过压熔断 (原厂)", cls: "danger" },
     stopped:      { text: "服务已停用", cls: "offline" },
     idle:         { text: "待机", cls: "offline" }
   };
@@ -171,6 +172,8 @@
     FAILSAFE:          "FAILSAFE 过压锁存",
     FAILSAFE_HOLD:     "FAILSAFE 锁存保持",
     FAILSAFE_RECOVER:  "FAILSAFE 解锁恢复",
+    FAILSAFE_BREAKER:  "过压熔断交还原厂",
+    SOFT_CAP_LOCK:     "重复过压锁定上限",
     CV_ONLY:           "进入 CV 只降不升",
     TIMER_START:       "开始 Timer Reset",
     TIMER_DONE:        "Timer Reset 完成",
@@ -964,6 +967,9 @@
     if (d.CTL_PHASE === "failsafe") {
       var recMv = num(d.CFG_FAILSAFE_RECOVER_MV, 4200);
       pushNotice("danger", "已触发 FAILSAFE 过压锁存保护（CHG_DISABLE=1），需单芯电压回落至 " + recMv + "mV 以下或物理拔线恢复。");
+    }
+    if (d.CTL_PHASE === "failsafe_latched") {
+      pushNotice("danger", "本次充电会话已连续触发过压熔断，模块已自动释放强控并交还原厂充电策略，物理拔线重插后恢复。");
     }
     if (pol.ufcsLtSvooc && d.CFG_VOOC_ENABLE === "0") {
       pushNotice("warn", "当前机型原厂 UFCS 最高仅约 " + pol.ufcsMaxW + "W（" + pol.capMax + "mA），低于 SVOOC 的 " + pol.svoocMaxW + "W；禁用 SVOOC 会导致原厂充电器降速，建议恢复开启 SVOOC 或使用第三方 PPS。");
@@ -1961,9 +1967,9 @@
       var l = lines[i];
       if (!l) continue;
       if (f === "events") {
-        if (/ENGAGE|RE-ENGAGE|CAP |CV_ONLY|CV_UNLATCH|HIGH_SOC_GENTLE_RAMP|HIGH_TEMP_RELEASE|HIGH_TEMP_HOLD|HIGH_TEMP_BOOT_HOLD|HIGH_TEMP_RESUME|LOW_TEMP_RELEASE|LOW_TEMP_HOLD|LOW_TEMP_RESUME|HIGH_R_MODE|IR_DROP_HOLD|KERNEL_SAFETY|TIMER_RESET|TERMINATE|DONE_FULL_RESUME|WARM_HOOK|FULL_HOOK|LADDER_HOOK|LADDER_MV|PDO_HOOK|PLC_BYPASS|PLC_RESUME|SHELL_INJECT|BYPASS_FORCE_BUCK|BUS_DROP|DROP_RESET|DROP_DECAY|FAILSAFE|HARD_RED|EMERG|PROTO_SWITCH|PROTO_LOST|UFCS_ENABLE|VOOC_ENABLE|PPS_ENABLE|ALL_PROTOCOLS_DISABLED|STOP_AND_CLEAR|CONTROLLER_PANIC|start /.test(l)) filtered.push(l);
+        if (/ENGAGE|RE-ENGAGE|CAP |CV_ONLY|CV_UNLATCH|HIGH_SOC_GENTLE_RAMP|HIGH_TEMP_RELEASE|HIGH_TEMP_HOLD|HIGH_TEMP_BOOT_HOLD|HIGH_TEMP_RESUME|LOW_TEMP_RELEASE|LOW_TEMP_HOLD|LOW_TEMP_RESUME|HIGH_R_MODE|IR_DROP_HOLD|KERNEL_SAFETY|TIMER_RESET|TERMINATE|DONE_FULL_RESUME|WARM_HOOK|FULL_HOOK|LADDER_HOOK|LADDER_MV|PDO_HOOK|PLC_BYPASS|PLC_RESUME|SHELL_INJECT|BYPASS_FORCE_BUCK|BUS_DROP|DROP_RESET|DROP_DECAY|FAILSAFE|SOFT_CAP_LOCKED|HARD_RED|EMERG|PROTO_SWITCH|PROTO_LOST|UFCS_ENABLE|VOOC_ENABLE|PPS_ENABLE|ALL_PROTOCOLS_DISABLED|STOP_AND_CLEAR|CONTROLLER_PANIC|start /.test(l)) filtered.push(l);
       } else if (f === "warn") {
-        if (/FAILSAFE|HARD_RED|EMERG|BUS_DROP|DROP_GATE|drop limit|HIGH_TEMP_RELEASE|HIGH_TEMP_HOLD|HIGH_TEMP_BOOT_HOLD|LOW_TEMP_RELEASE|LOW_TEMP_HOLD|HIGH_R_MODE|IR_DROP_HOLD|KERNEL_SAFETY|LADDER_HOOK_DEAD|ALL_PROTOCOLS_DISABLED|STOP_AND_CLEAR|CONTROLLER_PANIC|PANIC|FAIL|ERROR|MISSING|REPLUG|RELEASE_ALL|CLEANUP|PROTO_LOST/.test(l)) filtered.push(l);
+        if (/FAILSAFE|SOFT_CAP_LOCKED|HARD_RED|EMERG|BUS_DROP|DROP_GATE|drop limit|HIGH_TEMP_RELEASE|HIGH_TEMP_HOLD|HIGH_TEMP_BOOT_HOLD|LOW_TEMP_RELEASE|LOW_TEMP_HOLD|HIGH_R_MODE|IR_DROP_HOLD|KERNEL_SAFETY|LADDER_HOOK_DEAD|ALL_PROTOCOLS_DISABLED|STOP_AND_CLEAR|CONTROLLER_PANIC|PANIC|FAIL|ERROR|MISSING|REPLUG|RELEASE_ALL|CLEANUP|PROTO_LOST/.test(l)) filtered.push(l);
       } else {
         filtered.push(l);
       }

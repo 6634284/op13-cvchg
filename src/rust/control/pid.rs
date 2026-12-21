@@ -28,6 +28,17 @@ pub const HIGH_R_MAX_DT_MS: u64 = 2500;
 pub const HIGH_R_HIT_WINDOW_MS: u64 = 15_000;
 pub const HIGH_R_CONSEC_HITS: u8 = 2;
 pub const HIGH_R_COARSE_CAP_MA: i64 = 150;
+/// Wide-window cross-frame DCIR estimation (catches steady 200-350mA/s PPS ramps on aging cells
+/// without false positives on healthy 35-65mOhm cells).
+pub const WIDE_R_MIN_ANCHOR_IBAT_MA: i64 = 300;
+pub const WIDE_R_MIN_DI_MA: i64 = 1500;
+pub const WIDE_R_MIN_SPAN_MS: u64 = 2000;
+pub const WIDE_R_MAX_SPAN_MS: u64 = 15_000;
+pub const WIDE_R_MIN_VBAT_MV: i64 = 4250;
+pub const WIDE_R_MOHM_THRESH: i64 = 90;
+/// Repeat HARD_RED episode tracking: >= 2 distinct episodes within 120s locks `soft_cap_ma`.
+pub const HARD_RED_REPEAT_WINDOW_MS: u64 = 120_000;
+pub const HARD_RED_LOCK_EPISODES: u8 = 2;
 /// Gentle coarse-step cap (mA) during deferred high-SOC plug-in ramp (`soc >= soc_cv_only` below `eff.warn`).
 pub const HIGH_SOC_GENTLE_COARSE_CAP_MA: i64 = 100;
 /// Fast voltage-rise lookahead brake threshold (mV/frame) when 2-step projection reaches `eff.warn`.
@@ -227,14 +238,24 @@ pub struct PidState {
     pub ir_drop_hold: bool,
     /// Tiered soft ratchet: temporary raise cap set on low/mid-SOC `EMERG` / `HARD_RED`
     /// and smoothly lifted once voltage drops below `eff.warn` with fresh stable frames.
+    /// When `soft_cap_locked` is true (repeat `HARD_RED` episodes), the cap stays latched for the session.
     pub soft_cap_ma: Option<BusMa>,
     pub soft_cap_stable_hits: u8,
-    /// Online high-internal-resistance session latch (`>= 100 mΩ` across 2 fresh high-V frames within 15s).
+    pub soft_cap_locked: bool,
+    pub hard_red_episodes: u8,
+    pub hard_red_in_episode: bool,
+    pub hard_red_last_episode_ms: u64,
+    /// Online high-internal-resistance session latch (single-frame `>= 100 mΩ` x2 or wide-window `>= 90 mΩ`).
     pub high_r_mode: bool,
     pub high_r_hits: u8,
     pub high_r_last_hit_ms: u64,
     pub last_r_mohm: i64,
     pub last_r_obs_ms: u64,
+    /// Wide-window cross-frame DCIR anchor (monotonic charging ramp segment within 15s).
+    pub wide_r_anchor_vbat: i64,
+    pub wide_r_anchor_ibat: i64,
+    pub wide_r_anchor_ms: u64,
+    pub last_wide_r_obs_ms: u64,
     /// Bounded timer for envelope-band `PpsHold` (releases after `PPS_HOLD_MAX_MS` to prevent shunt deadlock).
     pub pps_hold_elapsed_ms: u64,
     /// Time-bounded settle hold after Zone-1 open-CC PPS raises (honors kernel `now_curr == target_curr` gate).
@@ -253,27 +274,42 @@ impl PidState {
         self.ir_drop_hold = false;
         self.soft_cap_ma = None;
         self.soft_cap_stable_hits = 0;
+        self.soft_cap_locked = false;
+        self.hard_red_episodes = 0;
+        self.hard_red_in_episode = false;
+        self.hard_red_last_episode_ms = 0;
         self.high_r_mode = false;
         self.high_r_hits = 0;
         self.high_r_last_hit_ms = 0;
         self.last_r_mohm = 0;
         self.last_r_obs_ms = 0;
+        self.wide_r_anchor_vbat = 0;
+        self.wide_r_anchor_ibat = 0;
+        self.wide_r_anchor_ms = 0;
+        self.last_wide_r_obs_ms = 0;
         self.pps_hold_elapsed_ms = 0;
         self.pps_ramp_hold_ms = 0;
     }
 
-    /// Re-sync IR-drop tracking, clear integral & soft ratchet, and anchor error after TIMER_RESET.
-    /// Preserves `high_r_mode` since the physical battery pack has not changed.
+    /// Re-sync IR-drop tracking, clear integral & unlocked soft ratchet, and anchor error after TIMER_RESET.
+    /// Preserves `high_r_mode` and locked `soft_cap_ma` since the physical battery pack has not changed.
     pub fn reset_after_timer_reset(&mut self, eff: &EffThresholds, vbat_mv: i64, now_t: u64) {
         self.integral = 0;
         self.last_error = eff.setpoint - vbat_mv;
         self.last_ms = now_t;
         self.seen_warn_vbat = vbat_mv >= eff.warn;
         self.ir_drop_hold = false;
-        self.soft_cap_ma = None;
+        if !self.soft_cap_locked {
+            self.soft_cap_ma = None;
+        }
         self.soft_cap_stable_hits = 0;
+        self.hard_red_in_episode = false;
         self.high_r_last_hit_ms = 0;
         self.last_r_obs_ms = 0;
+        self.wide_r_anchor_vbat = 0;
+        self.wide_r_anchor_ibat = 0;
+        self.wide_r_anchor_ms = 0;
+        self.last_wide_r_obs_ms = 0;
         self.pps_hold_elapsed_ms = 0;
         self.pps_ramp_hold_ms = 0;
     }
@@ -301,6 +337,11 @@ impl PidState {
             && (!v_high_ok || (!led_on && gauge.fresh && gauge.dv_mv <= -60 && di_ibus <= -400))
         {
             self.ir_drop_hold = true;
+        }
+
+        // Re-arm HARD_RED episode detector once voltage has genuinely recovered below eff.warn.
+        if vbat_mv < eff.warn && gauge.fresh {
+            self.hard_red_in_episode = false;
         }
 
         // Online single-cell DCIR estimation on fresh short-interval high-voltage transitions
@@ -336,13 +377,52 @@ impl PidState {
                 self.high_r_last_hit_ms = 0;
             }
         }
+
+        // Wide-window cross-frame DCIR estimation (2s..15s, ΔI_cell >= 1500mA, vbat >= 4250mV):
+        // catches aging high-IR cells during smooth 200-350mA/s PPS ramps where single-frame |di| < 500mA.
+        if gauge.fresh && gauge.change_ms != self.last_wide_r_obs_ms {
+            self.last_wide_r_obs_ms = gauge.change_ms;
+            let cur_ibat = gauge.last_ibat;
+            if !v_high_ok || cur_ibat < WIDE_R_MIN_ANCHOR_IBAT_MA {
+                self.wide_r_anchor_ms = 0;
+                self.wide_r_anchor_vbat = 0;
+                self.wide_r_anchor_ibat = 0;
+            } else if self.wide_r_anchor_ms == 0
+                || gauge.di_ma < 0
+                || cur_ibat < self.wide_r_anchor_ibat
+                || gauge.change_ms.saturating_sub(self.wide_r_anchor_ms) > WIDE_R_MAX_SPAN_MS
+            {
+                self.wide_r_anchor_ms = gauge.change_ms;
+                self.wide_r_anchor_vbat = vbat_mv;
+                self.wide_r_anchor_ibat = cur_ibat;
+            } else {
+                let di = cur_ibat - self.wide_r_anchor_ibat;
+                let dv = vbat_mv - self.wide_r_anchor_vbat;
+                let span = gauge.change_ms.saturating_sub(self.wide_r_anchor_ms);
+                if di >= WIDE_R_MIN_DI_MA
+                    && span >= WIDE_R_MIN_SPAN_MS
+                    && vbat_mv >= WIDE_R_MIN_VBAT_MV
+                    && dv > 0
+                {
+                    let r_mohm = (dv * 1000) / di;
+                    self.last_r_mohm = r_mohm;
+                    if r_mohm >= WIDE_R_MOHM_THRESH {
+                        self.high_r_mode = true;
+                    }
+                    self.wide_r_anchor_ms = gauge.change_ms;
+                    self.wide_r_anchor_vbat = vbat_mv;
+                    self.wide_r_anchor_ibat = cur_ibat;
+                }
+            }
+        }
     }
 
-    /// Latch a temporary soft ratchet ceiling on low/mid-SOC `EMERG` or `HARD_RED` cutbacks.
-    pub fn latch_overvolt_soft_cap(&mut self, cut_target: BusMa, cv_only: bool) {
+    /// Latch a temporary soft ratchet ceiling on `EMERG` or `HARD_RED` cutbacks.
+    /// When `soft_cap_locked` is true (repeat `HARD_RED`), monotonically tightens even during `permanent_cv`.
+    pub fn latch_overvolt_soft_cap(&mut self, cut_target: BusMa, permanent_cv: bool) {
         self.integral = 0;
         self.freeze_raise = true;
-        if cv_only {
+        if permanent_cv && !self.soft_cap_locked {
             self.soft_cap_ma = None;
             self.soft_cap_stable_hits = 0;
             return;
@@ -355,8 +435,40 @@ impl PidState {
         self.soft_cap_stable_hits = 0;
     }
 
-    /// Gently release the temporary soft ratchet once voltage has safely recovered below `eff.warn`
-    /// with consecutive fresh frames (never permanently locks power on a single transient spike).
+    /// Track distinct `HARD_RED` (or live `FAILSAFE`) overvolt episodes and lock `soft_cap_ma`
+    /// once `>= HARD_RED_LOCK_EPISODES` occur within `HARD_RED_REPEAT_WINDOW_MS`.
+    /// Returns `true` when `soft_cap_locked` newly transitions `false -> true`.
+    pub fn latch_hard_red_soft_cap(
+        &mut self,
+        cut_target: BusMa,
+        permanent_cv: bool,
+        now_t: u64,
+    ) -> bool {
+        let was_locked = self.soft_cap_locked;
+        if !self.hard_red_in_episode {
+            self.hard_red_in_episode = true;
+            if self.hard_red_episodes > 0
+                && self.hard_red_last_episode_ms > 0
+                && now_t.saturating_sub(self.hard_red_last_episode_ms) <= HARD_RED_REPEAT_WINDOW_MS
+            {
+                self.hard_red_episodes = self.hard_red_episodes.saturating_add(1);
+            } else {
+                self.hard_red_episodes = 1;
+            }
+            if self.hard_red_episodes >= HARD_RED_LOCK_EPISODES {
+                self.soft_cap_locked = true;
+            }
+        }
+        if now_t > 0 {
+            self.hard_red_last_episode_ms = now_t;
+        }
+        self.latch_overvolt_soft_cap(cut_target, permanent_cv);
+        !was_locked && self.soft_cap_locked
+    }
+
+    /// Gently release an unlocked soft ratchet once voltage has safely recovered below `eff.warn`
+    /// with consecutive fresh frames (never permanently locks power on a single transient spike,
+    /// while locked repeat-`HARD_RED` caps hold steady until unplug or protocol switch).
     #[allow(clippy::too_many_arguments)]
     fn update_soft_cap(
         &mut self,
@@ -366,13 +478,22 @@ impl PidState {
         discharging: bool,
         v_high_ok: bool,
         cv_only: bool,
+        permanent_cv: bool,
         cap_current: i64,
     ) {
         let Some(cur_sc) = self.soft_cap_ma else {
             return;
         };
-        if cv_only {
+        if self.soft_cap_locked {
+            self.soft_cap_stable_hits = 0;
+            return;
+        }
+        if permanent_cv {
             self.soft_cap_ma = None;
+            self.soft_cap_stable_hits = 0;
+            return;
+        }
+        if cv_only {
             self.soft_cap_stable_hits = 0;
             return;
         }
@@ -425,6 +546,7 @@ impl PidState {
         self.observe_dynamics(eff, gauge, cell_series, vbat_mv, v_high_ok, ctx.led_on);
 
         // Update tiered soft ratchet recovery when below eff.warn with fresh frames.
+        let permanent_cv = cv_only && soc >= cfg.soc_cv_only;
         self.update_soft_cap(
             eff,
             gauge,
@@ -432,6 +554,7 @@ impl PidState {
             discharging,
             v_high_ok,
             cv_only,
+            permanent_cv,
             cap_current,
         );
 

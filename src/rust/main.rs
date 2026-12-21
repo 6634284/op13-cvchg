@@ -132,17 +132,19 @@ mod tests {
     };
     use crate::control::{
         compute_eff_thresholds, compute_eff_thresholds_full, compute_eff_thresholds_with_ladder,
-        compute_pps_envelope, compute_pps_envelope_with_ctx, effective_temp_bounds,
-        effective_temp_bounds_for_proto, eval_timer_reset_throttle, file_meta_sig,
-        ibat_to_ibus_ma, need_ladder_hook, parse_kernel_safety_votes, parse_warm_stat,
-        post_timer_reset_target, should_conservative_engage, thermal_anti_windup_margin,
-        timer_reset_floor, timer_reset_peak_drop_req, CandidateKind, Controller, EffThresholds,
-        FullTermOutcome, FullTermTracker, GaugeTracker, KernelSafetyShadowTracker, PidState,
-        PidStepContext, PpsEnvContext, StageACandidate, StageBVotes, SustainedPeakTracker,
-        ThermalState, TwoStageArbiter, VoteSource, COOL_TEMP_MAX_01C, HIGH_R_COARSE_CAP_MA,
-        HIGH_SOC_GENTLE_COARSE_CAP_MA, LOW_TEMP_HOLD_01C, LOW_TEMP_RESUME_01C, PPS_HOLD_MAX_MS,
-        PPS_PRE_WARN_HIGH_R_MARGIN_MV, PPS_PRE_WARN_MARGIN_MV, PPS_RAMP_SETTLE_MS,
-        PPS_SAFE_CLAMP_NO_LADDER_MV,
+        compute_failsafe_derate_cap, compute_pps_envelope, compute_pps_envelope_with_ctx,
+        effective_temp_bounds, effective_temp_bounds_for_proto, eval_timer_reset_throttle,
+        file_meta_sig, ibat_to_ibus_ma, need_ladder_hook, parse_kernel_safety_votes,
+        parse_warm_stat, post_timer_reset_target, should_conservative_engage,
+        thermal_anti_windup_margin, timer_reset_floor, timer_reset_peak_drop_req, CandidateKind,
+        Controller, EffThresholds, FullTermOutcome, FullTermTracker, GaugeTracker,
+        KernelSafetyShadowTracker, PidState, PidStepContext, PpsEnvContext, StageACandidate,
+        StageBVotes, SustainedPeakTracker, ThermalState, TwoStageArbiter, VoteSource,
+        COOL_TEMP_MAX_01C, FAILSAFE_MAX_TRIPS, HARD_RED_LOCK_EPISODES, HARD_RED_REPEAT_WINDOW_MS,
+        HIGH_R_COARSE_CAP_MA, HIGH_SOC_GENTLE_COARSE_CAP_MA, LOW_TEMP_HOLD_01C,
+        LOW_TEMP_RESUME_01C, PPS_HOLD_MAX_MS, PPS_PRE_WARN_HIGH_R_MARGIN_MV,
+        PPS_PRE_WARN_MARGIN_MV, PPS_RAMP_SETTLE_MS, PPS_SAFE_CLAMP_NO_LADDER_MV, WIDE_R_MIN_DI_MA,
+        WIDE_R_MOHM_THRESH,
     };
     use crate::device::{
         check_platform_support, find_elf64_defined_symbols, lookup_profile, parse_kmi_key,
@@ -4168,6 +4170,401 @@ epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note\n\
         assert!(
             !(4536 <= eff15.setpoint - cfg.timer_reset_vbat_margin),
             "4536mV must remain suppressed to protect CV tail"
+        );
+    }
+
+    #[test]
+    fn test_wide_r_25se_slow_ramp_and_healthy_regressions() {
+        assert_eq!(WIDE_R_MIN_DI_MA, 1500);
+        assert_eq!(WIDE_R_MOHM_THRESH, 90);
+
+        let cfg = Config::default();
+        let eff8 = compute_eff_thresholds(&cfg, 8); // sp=4550, warn=4495
+
+        // 1. Aging OP13 2S + CUKTECH 25SE slow PPS ramp (~250mA/s, 100 mOhm).
+        //    Every single-frame |di|=250mA < 500mA, so single-frame DCIR stays at 0 hits,
+        //    yet wide-window DCIR latches `high_r_mode` once di>=1500mA, span>=2s, vbat>=4250mV.
+        let mut g_25se = GaugeTracker::default();
+        let mut pid_25se = PidState::default();
+        let ramp_25se: &[(i64, i64, u64)] = &[
+            (4075, 750, 500),   // init sample (fresh=false)
+            (4100, 1000, 1000), // wide_r anchor
+            (4125, 1250, 2000),
+            (4150, 1500, 3000),
+            (4175, 1750, 4000),
+            (4200, 2000, 5000),
+            (4225, 2250, 6000),
+            (4250, 2500, 7000), // di=1500, dv=150, span=6000ms, vbat=4250 -> 100 mOhm => latch!
+        ];
+        for &(vbat, ibat, t) in ramp_25se {
+            g_25se.update_sample(CellMv(vbat), CellMa(ibat), CellSeries::S2, true, t);
+            pid_25se.observe_dynamics(&eff8, &g_25se, 2, vbat, true, false);
+        }
+        assert_eq!(pid_25se.high_r_hits, 0, "single-frame |di|=250mA must bypass single-frame detector");
+        assert!(pid_25se.high_r_mode, "wide-window DCIR must latch aging 100mOhm slow ramp");
+        assert_eq!(pid_25se.last_r_mohm, 100);
+
+        // Once latched, PPS pre_warn shifts to eff.warn - 120 (4375mV), capping at base_env (not 0).
+        let env_early = compute_pps_envelope_with_ctx(
+            &eff8,
+            &g_25se,
+            8,
+            4385,
+            2500,
+            72,
+            false,
+            true,
+            PpsEnvContext {
+                led_on: true,
+                cool_mode: false,
+                high_r_mode: pid_25se.high_r_mode,
+                ir_drop_hold: false,
+                target_current: 4200,
+            },
+        );
+        assert_eq!(env_early, 3000);
+
+        // 2. Boundary guards: below 4250mV, span < 2000ms, !v_high_ok, and non-monotonic dip must NOT latch.
+        let mut g_lo = GaugeTracker::default();
+        let mut pid_lo = PidState::default();
+        g_lo.update_sample(CellMv(3975), CellMa(800), CellSeries::S2, true, 500);
+        g_lo.update_sample(CellMv(4000), CellMa(1000), CellSeries::S2, true, 1000);
+        pid_lo.observe_dynamics(&eff8, &g_lo, 2, 4000, true, false);
+        g_lo.update_sample(CellMv(4180), CellMa(2600), CellSeries::S2, true, 5000); // vbat=4180 < 4250, di=1600, r=112
+        pid_lo.observe_dynamics(&eff8, &g_lo, 2, 4180, true, false);
+        assert!(!pid_lo.high_r_mode, "vbat < 4250mV must not trigger wide-window latch");
+
+        let mut g_fast = GaugeTracker::default();
+        let mut pid_fast = PidState::default();
+        g_fast.update_sample(CellMv(4120), CellMa(800), CellSeries::S2, true, 500);
+        g_fast.update_sample(CellMv(4150), CellMa(1000), CellSeries::S2, true, 1000);
+        pid_fast.observe_dynamics(&eff8, &g_fast, 2, 4150, true, false);
+        g_fast.update_sample(CellMv(4320), CellMa(2600), CellSeries::S2, true, 2500); // span=1500ms < 2000ms
+        pid_fast.observe_dynamics(&eff8, &g_fast, 2, 4320, true, false);
+        assert!(!pid_fast.high_r_mode, "span < 2000ms must not trigger wide-window latch");
+
+        let mut g_dip = GaugeTracker::default();
+        let mut pid_dip = PidState::default();
+        // Keep single-frame |di| <= 400mA (<500mA) so this strictly verifies wide-window anchor reset.
+        let dip_seq: &[(i64, i64, u64)] = &[
+            (4080, 800, 500),
+            (4100, 1000, 1000), // anchor 1000@4100
+            (4140, 1400, 2000),
+            (4180, 1800, 3000),
+            (4220, 2200, 4000),
+            (4200, 2000, 5000), // dip resets anchor to 2000@4200
+            (4240, 2400, 6000),
+            (4280, 2800, 7000), // di vs new anchor = 800 < 1500 (would be 1800 without reset)
+        ];
+        for &(v, ib, t) in dip_seq {
+            g_dip.update_sample(CellMv(v), CellMa(ib), CellSeries::S2, true, t);
+            pid_dip.observe_dynamics(&eff8, &g_dip, 2, v, true, false);
+        }
+        assert_eq!(pid_dip.high_r_hits, 0);
+        assert!(!pid_dip.high_r_mode, "non-monotonic current dip must reset wide-window anchor");
+
+        let mut g_5v = GaugeTracker::default();
+        let mut pid_5v = PidState::default();
+        g_5v.update_sample(CellMv(4080), CellMa(800), CellSeries::S2, false, 500);
+        g_5v.update_sample(CellMv(4100), CellMa(1000), CellSeries::S2, false, 1000);
+        pid_5v.observe_dynamics(&eff8, &g_5v, 2, 4100, false, false);
+        g_5v.update_sample(CellMv(4300), CellMa(2600), CellSeries::S2, false, 5000);
+        pid_5v.observe_dynamics(&eff8, &g_5v, 2, 4300, false, false);
+        assert!(!pid_5v.high_r_mode, "5V buck (!v_high_ok) must not trigger wide-window latch");
+
+        // 3. Healthy 2S OP13 slow ramp (~44 mOhm, crossing vbat >= 4250mV) MUST evaluate DCIR and NOT latch.
+        let mut g_ok2 = GaugeTracker::default();
+        let mut pid_ok2 = PidState::default();
+        for i in 0..=8 {
+            let v = 4200 + i * 11; // 4200..4288mV, ~44 mOhm
+            let ib = 1000 + i * 250; // 1000..3000mA
+            let t = 1000 + (i as u64) * 1000;
+            g_ok2.update_sample(CellMv(v), CellMa(ib), CellSeries::S2, true, t);
+            pid_ok2.observe_dynamics(&eff8, &g_ok2, 2, v, true, false);
+        }
+        assert_eq!(pid_ok2.last_r_mohm, 44, "healthy 2S wide-window test must actually evaluate DCIR");
+        assert!(!pid_ok2.high_r_mode, "healthy 2S (~44mOhm) must not latch high_r_mode");
+    }
+
+    #[test]
+    fn test_failsafe_memory_derate_and_two_trip_breaker() {
+        assert_eq!(FAILSAFE_MAX_TRIPS, 2);
+
+        // 1. Pure helper edge cases.
+        assert_eq!(compute_failsafe_derate_cap(4602, 4500, 910, 5000, None), BusMa(3681));
+        assert_eq!(compute_failsafe_derate_cap(0, 3588, 910, 5000, None), BusMa(2870));
+        assert_eq!(compute_failsafe_derate_cap(600, 600, 910, 5000, None), BusMa(910));
+        assert_eq!(compute_failsafe_derate_cap(600, 600, 910, 700, None), BusMa(700));
+        // Monotonic tightening: never rises above prev_ovp_cap.
+        assert_eq!(
+            compute_failsafe_derate_cap(4800, 4800, 910, 5000, Some(BusMa(3681))),
+            BusMa(3681)
+        );
+        assert_eq!(
+            compute_failsafe_derate_cap(3500, 3500, 910, 5000, Some(BusMa(3681))),
+            BusMa(2800)
+        );
+
+        // 2. Controller lifecycle: 1st FAILSAFE -> derate & conservative PPS survive recover;
+        //    2nd FAILSAFE -> session breaker latches `PHASE=failsafe_latched`.
+        let (base, env) = make_temp_env("fs_memory_breaker");
+        let mut ctl = Controller::new(env.clone());
+        ctl.test_disarm_cleanup();
+        {
+            let (batt, _pid, _gauge, tgt, cap, last_ct, eng, cap_v) = ctl.test_state_mut();
+            batt.charge_type = 8;
+            batt.wired_online = 1;
+            batt.wired_vbus_mv = 9200;
+            batt.ui_soc = 72;
+            batt.vbat_mv = 4605;
+            batt.ibat_ma = 4602;
+            batt.batt_temp = 235;
+            *tgt = 4602;
+            *cap = 5000;
+            *last_ct = 8;
+            *eng = true;
+            *cap_v = true;
+        }
+        let c1 = ctl.test_record_failsafe_latch(4602);
+        assert_eq!(c1, BusMa(3681));
+        ctl.test_simulate_failsafe_recover();
+
+        let (trips1, ovp1, cons1, eff_cap1) = ctl.test_failsafe_memory();
+        assert_eq!(trips1, 1);
+        assert_eq!(ovp1, Some(BusMa(3681)));
+        assert!(cons1, "session_conservative_pps must survive FAILSAFE_RECOVER");
+        assert_eq!(eff_cap1, 3681);
+
+        // Not yet at breaker threshold after 1st recovery.
+        ctl.test_write_state_file();
+        let st1 = fs::read_to_string(env.state_file()).unwrap();
+        assert!(!st1.contains("PHASE=failsafe_latched\n"));
+
+        // Re-engage initial target must respect the derated effective_cap_ma (<= 3681).
+        {
+            let (batt, _pid, _gauge, _tgt, cap, _last_ct, _eng, cap_v) = ctl.test_state_mut();
+            batt.charge_type = 8;
+            batt.wired_vbus_mv = 9100;
+            batt.vbat_mv = 4180;
+            batt.ibat_ma = 4200;
+            *cap = 5000;
+            *cap_v = true;
+        }
+        let init_after = ctl.test_set_initial_target(20_000);
+        assert!(
+            init_after <= 3681,
+            "re-engage after 1st FAILSAFE must respect derated cap 3681mA, got {}",
+            init_after
+        );
+
+        // 2nd FAILSAFE latch -> circuit breaker trips on recovery.
+        {
+            let (batt, _pid, _gauge, tgt, cap, _last_ct, eng, _cap_v) = ctl.test_state_mut();
+            batt.vbat_mv = 4602;
+            batt.ibat_ma = 3500;
+            *tgt = 3500;
+            *cap = 5000;
+            *eng = true;
+        }
+        let c2 = ctl.test_record_failsafe_latch(3500);
+        assert_eq!(c2, BusMa(2800));
+        ctl.test_simulate_failsafe_recover();
+
+        let (trips2, ovp2, _cons2, eff_cap2) = ctl.test_failsafe_memory();
+        assert_eq!(trips2, 2);
+        assert_eq!(ovp2, Some(BusMa(2800)));
+        assert_eq!(eff_cap2, 2800);
+
+        ctl.test_write_state_file();
+        let st2 = fs::read_to_string(env.state_file()).unwrap();
+        assert!(
+            st2.contains("PHASE=failsafe_latched\n"),
+            "2nd FAILSAFE recovery must report PHASE=failsafe_latched, got:\n{}",
+            st2
+        );
+
+        // WebUI CSV summary counts FAILSAFE_BREAKER under PROTECT_HITS.
+        let csv_name = "cvchg-run-1799999999.csv";
+        let csv_body = "\
+epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note\n\
+1799999999.0,init,,,,,,,start series=2S\n\
+1799999999.5,72,4605,4602,235,9200,8,4000,FAILSAFE\n\
+1799999999.9,72,4180,0,235,4930,8,0,FAILSAFE_BREAKER\n";
+        fs::create_dir_all(&env.log_dir).unwrap();
+        fs::write(env.log_dir.join(csv_name), csv_body).unwrap();
+        let (rc, out) = dispatch_webui(&env, &["csv_read".into(), csv_name.into()]);
+        assert_eq!(rc, 0, "{}", out);
+        assert!(out.contains("PROTECT_HITS=2\n"), "expected PROTECT_HITS=2, got:\n{}", out);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_repeat_hard_red_locks_soft_cap_across_cv_only_and_unlatch() {
+        assert_eq!(HARD_RED_LOCK_EPISODES, 2);
+        assert_eq!(HARD_RED_REPEAT_WINDOW_MS, 120_000);
+
+        let cfg = Config::default();
+        let eff8 = compute_eff_thresholds(&cfg, 8); // sp=4550, warn=4495, stop=4530
+
+        // 1. Mid-SOC (71% < 85%) Episode 1: two consecutive 500ms HARD_RED ticks count as ONE episode.
+        let mut pid = PidState::default();
+        let mut g = GaugeTracker::default();
+        assert!(!pid.latch_hard_red_soft_cap(BusMa(3800), false, 10_000));
+        assert!(!pid.latch_hard_red_soft_cap(BusMa(3496), false, 10_500));
+        assert_eq!(pid.hard_red_episodes, 1);
+        assert!(!pid.soft_cap_locked);
+        assert_eq!(pid.soft_cap_ma, Some(BusMa(3496)));
+
+        // Controller mid-SOC CV_ONLY must preserve soft_cap_ma (unlike permanent high-SOC CV_ONLY).
+        let (base, env) = make_temp_env("hr_lock_cv");
+        let mut ctl = Controller::new(env.clone());
+        ctl.test_disarm_cleanup();
+        {
+            let (batt, cpid, _gauge, tgt, cap, last_ct, eng, cap_v) = ctl.test_state_mut();
+            batt.charge_type = 8;
+            batt.wired_vbus_mv = 9100;
+            batt.ui_soc = 71;
+            batt.vbat_mv = 4560; // >= eff.vbat_cv_only (4560 default on chgtype 15 init)
+            batt.ibat_ma = 3600;
+            *tgt = 3496;
+            *cap = 5000;
+            *last_ct = 8;
+            *eng = true;
+            *cap_v = true;
+            cpid.soft_cap_ma = Some(BusMa(3496));
+        }
+        let (cv_on, _) = ctl.test_set_cv_only();
+        assert!(cv_on);
+        assert_eq!(
+            ctl.test_state_mut().1.soft_cap_ma,
+            Some(BusMa(3496)),
+            "mid-SOC CV_ONLY must not wipe soft_cap_ma"
+        );
+        let _ = fs::remove_dir_all(&base);
+
+        // Drop below eff.warn (4495mV) with fresh frame -> re-arms episode detector.
+        g.update_sample(CellMv(4540), CellMa(3500), CellSeries::S2, true, 20_000);
+        g.update_sample(CellMv(4440), CellMa(2900), CellSeries::S2, true, 21_000);
+        pid.observe_dynamics(&eff8, &g, 2, 4440, true, false);
+        assert!(!pid.hard_red_in_episode);
+
+        // 2. Episode 2 within 120s locks `soft_cap_ma` for the session.
+        let locked_now = pid.latch_hard_red_soft_cap(BusMa(3200), false, 45_000);
+        assert!(locked_now);
+        assert!(pid.soft_cap_locked);
+        assert_eq!(pid.hard_red_episodes, 2);
+        assert_eq!(pid.soft_cap_ma, Some(BusMa(3200)));
+
+        // Simulate CV_UNLATCH + 5 consecutive fresh frames below eff.warn: cap stays strictly locked at 3200.
+        pid.freeze_raise = false;
+        for i in 0..5_u64 {
+            let v = 4420 + (i as i64) * 5;
+            let ib = 2800 + (i as i64) * 50;
+            g.update_sample(CellMv(v), CellMa(ib), CellSeries::S2, true, 50_000 + i * 1000);
+            let out = pid.step_with_ctx(
+                &cfg,
+                &eff8,
+                &g,
+                8,
+                2,
+                v,
+                ib,
+                71,
+                false,
+                true,
+                false,
+                5000,
+                5000,
+                1000,
+                0,
+                3200,
+                3200,
+                PidStepContext::default(),
+            );
+            assert_eq!(pid.soft_cap_ma, Some(BusMa(3200)));
+            assert!(out.target_current <= 3200);
+        }
+
+        // Even under permanent_cv (high SOC), locked cap is preserved and monotonically tightened.
+        pid.latch_overvolt_soft_cap(BusMa(2900), true);
+        assert_eq!(pid.soft_cap_ma, Some(BusMa(2900)));
+        pid.reset_after_timer_reset(&eff8, 4300, 60_000);
+        assert_eq!(pid.soft_cap_ma, Some(BusMa(2900)));
+        assert!(pid.soft_cap_locked);
+
+        // Full protocol switch clears the lock cleanly.
+        pid.reset_for_proto_switch(61_000);
+        assert!(!pid.soft_cap_locked);
+        assert_eq!(pid.hard_red_episodes, 0);
+        assert_eq!(pid.soft_cap_ma, None);
+
+        // 3. Window expiry: isolated 2nd episode > 120s later resets counter to 1 without locking.
+        let mut pid_exp = PidState::default();
+        assert!(!pid_exp.latch_hard_red_soft_cap(BusMa(3800), false, 10_000));
+        pid_exp.hard_red_in_episode = false;
+        assert!(!pid_exp.latch_hard_red_soft_cap(BusMa(3600), false, 150_000));
+        assert_eq!(pid_exp.hard_red_episodes, 1);
+        assert!(!pid_exp.soft_cap_locked);
+    }
+
+    #[test]
+    fn test_pkx110_1s_pps_ibus_guard_and_wide_r_zero_fp() {
+        let cfg = Config::default();
+        let dev = lookup_profile("PKX110").expect("PKX110 profile must exist");
+        assert_eq!(dev.cell_series, 1);
+
+        let mut cfg_pkx = cfg.clone();
+        cfg_pkx.setpoint = dev.setpoint_mv;
+        cfg_pkx.pps_setpoint = dev.pps_setpoint_mv;
+        cfg_pkx.volt_max = dev.volt_max_mv;
+        cfg_pkx.hard_red = dev.hard_red_mv;
+        cfg_pkx.failsafe = dev.failsafe_mv;
+        let eff_pkx = compute_eff_thresholds(&cfg_pkx, 8); // sp=4540, warn=4485, stop=4520
+
+        // 1. Replay actual PKX110 + Lenovo MC-688 ramp (02:09:20..02:09:58): ~51..68 mOhm -> MUST NOT latch high_r_mode.
+        let mut g = GaugeTracker::default();
+        let mut pid = PidState::default();
+        let pkx_ramp: &[(i64, i64, u64)] = &[
+            (4248, 3479, 20_000),
+            (4285, 4024, 31_000),
+            (4372, 5532, 41_000),
+            (4470, 7171, 51_000),
+            (4529, 8395, 55_000),
+            (4539, 8533, 57_000),
+            (4551, 8761, 58_000),
+        ];
+        for &(vbat, ibat, t) in pkx_ramp {
+            g.update_sample(CellMv(vbat), CellMa(ibat), CellSeries::S1, true, t);
+            pid.observe_dynamics(&eff_pkx, &g, 1, vbat, true, false);
+        }
+        assert!(!pid.high_r_mode, "healthy PKX110 1S MC-688 ramp must not latch high_r_mode");
+
+        // 2. Verify 1S 2:1 CP scaling restores tight PPS envelope & HARD_RED cutback (fixing v2.2.0 bug).
+        let ibus_0958 = CellSeries::S1.cell_to_bus(CellMa(8761), true);
+        let ibus_1631 = CellSeries::S1.cell_to_bus(CellMa(6395), true);
+        assert_eq!(ibus_0958, BusMa(4380));
+        assert_eq!(ibus_1631, BusMa(3197));
+
+        let env_stop = compute_pps_envelope_with_ctx(
+            &eff_pkx,
+            &g,
+            8,
+            4551,
+            ibus_0958.0,
+            67,
+            false,
+            true,
+            PpsEnvContext::default(),
+        );
+        assert_eq!(env_stop, 4130, "1S STOP_ZONE fast-rise must clamp to ibus-250 (4130mA), not 8511mA");
+
+        let cut = TwoStageArbiter::build_hard_red_cut(8, false, ibus_1631, BusMa(4464), BusMa(4464));
+        assert!(
+            cut.target.0 <= ibus_1631.0 - 250,
+            "1S HARD_RED must cut below ibus-250 ({}), got {}",
+            ibus_1631.0 - 250,
+            cut.target.0
         );
     }
 }

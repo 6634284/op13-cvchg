@@ -436,6 +436,7 @@ pub fn cmd_status(env: &SysEnv) -> String {
         if st_loaded {
             match st_phase.as_str() {
                 "failsafe" => "failsafe".into(),
+                "failsafe_latched" => "failsafe_latched".into(),
                 "high_temp" => "high_temp".into(),
                 "low_temp" => "low_temp".into(),
                 "bypass" => "bypass".into(),
@@ -1260,7 +1261,7 @@ pub fn cmd_csv_read(env: &SysEnv, bn: &str) -> (i32, String) {
         }
         if matches!(
             note,
-            "FAILSAFE" | "HARD_RED" | "EMERG" | "HIGH_TEMP_RELEASE" | "BUS_DROP"
+            "FAILSAFE" | "FAILSAFE_BREAKER" | "HARD_RED" | "EMERG" | "HIGH_TEMP_RELEASE" | "BUS_DROP"
         ) {
             prot += 1;
         }
