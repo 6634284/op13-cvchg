@@ -32,6 +32,36 @@ impl EffThresholds {
     pub const fn setpoint_mv(&self) -> CellMv {
         CellMv(self.setpoint)
     }
+
+    /// Apply a session-scoped protective voltage backoff (e.g. 20mV after a 1st FAILSAFE recovery)
+    /// while preserving strict monotonic threshold ordering (`warn < stop < setpoint <= volt_max < hard_red`).
+    pub const fn with_backoff(self, backoff_mv: i64) -> Self {
+        if backoff_mv <= 0 {
+            return self;
+        }
+        let sp = if self.setpoint - backoff_mv < 4300 {
+            4300
+        } else {
+            self.setpoint - backoff_mv
+        };
+        let delta = self.setpoint - sp;
+        let warn = if self.warn - delta < 4200 { 4200 } else { self.warn - delta };
+        let stop_raw = self.stop - delta;
+        let stop = if stop_raw <= warn { warn + 1 } else { stop_raw };
+        let vmax = if self.volt_max - delta < sp { sp } else { self.volt_max - delta };
+        let hred_raw = self.hard_red - delta;
+        let hred = if hred_raw <= vmax { vmax + 1 } else { hred_raw };
+        let vcv = if self.vbat_cv_only > sp { sp } else { self.vbat_cv_only };
+        Self {
+            setpoint: sp,
+            warn,
+            stop,
+            volt_max: vmax,
+            hard_red: hred,
+            vbat_cv_only: vcv,
+            ladder_mv: self.ladder_mv,
+        }
+    }
 }
 
 pub fn compute_eff_thresholds_full(

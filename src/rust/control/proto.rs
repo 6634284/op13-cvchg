@@ -151,8 +151,13 @@ impl FastProto {
         }
     }
 
-    /// Optional coarse raise step (mA) below `eff.warn` when coarse stepping is permitted.
-    pub fn coarse_raise_step(self, inp: &RegInput<'_>, conservative_cell: bool) -> Option<i64> {
+    /// Optional coarse raise step (mA) below `eff.warn`, bounded by Ohm's-law voltage-headroom feedforward.
+    pub fn coarse_raise_step(
+        self,
+        inp: &RegInput<'_>,
+        conservative_cell: bool,
+        ohms_cap_ma: i64,
+    ) -> Option<i64> {
         let base = inp.cfg.ramp_coarse_ma;
         let vbat = inp.vbat.0;
         let mut step = match self {
@@ -181,6 +186,7 @@ impl FastProto {
                 }
             }
         };
+        step = step.min(ohms_cap_ma);
         if conservative_cell {
             step = step.min(HIGH_R_COARSE_CAP_MA);
         }
@@ -312,7 +318,7 @@ impl PpsHoldGuard {
     }
 }
 
-/// Runtime context for Scheme C+ PPS envelope evaluation.
+/// Runtime context for voltage-margin & impedance-aware PPS envelope evaluation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PpsEnvContext {
     pub led_on: bool,
@@ -320,6 +326,8 @@ pub struct PpsEnvContext {
     pub high_r_mode: bool,
     pub ir_drop_hold: bool,
     pub target_current: i64,
+    /// Optional impedance-scaled pre-warn buffer margin (mV); 0 defaults to 60mV / 120mV(high_r).
+    pub pre_warn_margin_mv: i64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -366,15 +374,22 @@ pub fn compute_pps_envelope(inp: PpsEnvInput<'_>) -> Option<BusMa> {
     let base_env = (ibus + 500).max(min_floor);
     let rising_fast =
         g.fresh && (g.dv_mv >= 25 || (g.dv_mv >= 15 && vbat + g.dv_mv >= eff.warn));
+    let near_warn_tight = !inp.ctx.led_on && vbat >= eff.warn - PPS_PRE_WARN_TIGHT_MARGIN_MV;
     if inp.ctx.ir_drop_hold {
-        return Some(BusMa(if !inp.ctx.led_on || rising_fast {
+        // Physics-first IR-drop envelope (decoupled from fragile `led_on`-only slashing):
+        // clamp immediately on upward rebound (`rising_fast`) or within 30mV of `eff.warn` (screen-off),
+        // while freezing safely at `target_current` whenever voltage is well below warn and not rebounding
+        // (eliminates 10W deadlock even during screen-off background load).
+        return Some(BusMa(if rising_fast || near_warn_tight {
             base_env
         } else {
             inp.ctx.target_current.max(base_env)
         }));
     }
 
-    let margin = if inp.ctx.high_r_mode {
+    let margin = if inp.ctx.pre_warn_margin_mv > 0 {
+        inp.ctx.pre_warn_margin_mv
+    } else if inp.ctx.high_r_mode {
         PPS_PRE_WARN_HIGH_R_MARGIN_MV
     } else {
         PPS_PRE_WARN_MARGIN_MV
@@ -382,13 +397,8 @@ pub fn compute_pps_envelope(inp: PpsEnvInput<'_>) -> Option<BusMa> {
     if vbat < eff.warn - margin {
         return None;
     }
-    if inp.ctx.high_r_mode || rising_fast {
+    if inp.ctx.high_r_mode || rising_fast || near_warn_tight {
         return Some(BusMa(base_env));
     }
-    let tight_zone = !inp.ctx.led_on && vbat >= eff.warn - PPS_PRE_WARN_TIGHT_MARGIN_MV;
-    Some(BusMa(if !tight_zone && inp.ctx.target_current > base_env {
-        inp.ctx.target_current
-    } else {
-        base_env
-    }))
+    Some(BusMa(inp.ctx.target_current.max(base_env)))
 }

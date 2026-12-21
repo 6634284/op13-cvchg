@@ -979,3 +979,79 @@ fn sim_10_slow_gauge_4s_refresh_pps_safety_without_overvolt() {
         rep.max_vbat_mv
     );
 }
+
+#[test]
+fn sim_11_screen_off_heavy_background_load_no_10w_deadlock() {
+    // Reproduces the Dec 20 83% 55W PPS heavy-shunt collapse WITH `led_on = false` (screen-off
+    // background 5G/hotspot/compile load pulling 1800mA cell current, then releasing abruptly).
+    let mut sc = SimScenario::base_op13(8, 55_000);
+    sc.start_soc = 78.0;
+    sc.duration_s = 240.0;
+    sc.disturbances.push(SimDisturbance {
+        start_s: 45.0,
+        end_s: 120.0,
+        kind: DisturbanceKind::ScreenLoad {
+            i_sys_cell_ma: 1800.0,
+            led_on: false,
+        },
+    });
+    let rep = run_closed_loop_sim(&sc);
+    assert!(
+        rep.min_engaged_target_ma >= 1800,
+        "screen-off heavy background load must NOT deadlock PPS at 10W (1200mA), got min_target={}mA",
+        rep.min_engaged_target_ma
+    );
+    assert_eq!(rep.failsafe_latches, 0, "load release rebound must not latch FAILSAFE");
+    assert!(
+        rep.max_vbat_mv <= 4575,
+        "rebound max_vbat={}mV exceeded safe guard",
+        rep.max_vbat_mv
+    );
+}
+
+#[test]
+fn sim_12_borderline_aging_82mohm_ohms_law_feedforward_smooth_glide() {
+    // Borderline aging cell (82 mOhm — below 90/100mOhm binary latch!) on 55W PPS:
+    // continuous `r_est_mohm` + Ohm's-law headroom feedforward + widened PPS buffer keep vbat smooth.
+    let mut sc = SimScenario::base_op13(8, 55_000);
+    sc.start_soc = 64.0;
+    sc.base_r_mohm = 82.0;
+    sc.duration_s = 320.0;
+    let rep = run_closed_loop_sim(&sc);
+    assert_eq!(rep.failsafe_events, 0, "borderline 82mOhm cell must have 0 FAILSAFE");
+    assert_eq!(rep.hard_red_events, 0, "borderline 82mOhm cell must glide smoothly with 0 HARD_RED");
+    assert!(
+        rep.max_vbat_mv <= 4565,
+        "borderline 82mOhm max_vbat={}mV exceeded smooth CV bound",
+        rep.max_vbat_mv
+    );
+}
+
+#[test]
+fn sim_13_post_failsafe_20mv_backoff_stabilizes_marginal_charger() {
+    // One-shot charger OVP transient at t=15..22s forces 1st FAILSAFE latch, followed by a
+    // mildly noisy/aging pack (95 mOhm + +20mV persistent offset):
+    // 20mV setpoint backoff + 80% derated cap must stabilize the session WITHOUT tripping 2nd breaker!
+    let mut sc = SimScenario::base_op13(8, 55_000);
+    sc.start_soc = 70.0;
+    sc.base_r_mohm = 95.0;
+    sc.duration_s = 260.0;
+    sc.disturbances.push(SimDisturbance {
+        start_s: 15.0,
+        end_s: 22.0,
+        kind: DisturbanceKind::OvpSurge { extra_mv: 220.0 },
+    });
+    sc.disturbances.push(SimDisturbance {
+        start_s: 23.0,
+        end_s: 260.0,
+        kind: DisturbanceKind::OvpSurge { extra_mv: 20.0 },
+    });
+    let rep = run_closed_loop_sim(&sc);
+    assert_eq!(
+        rep.failsafe_latches, 1,
+        "post-FAILSAFE 20mV backoff + 80% cap must prevent 2nd FAILSAFE latch, rep={:?}",
+        rep
+    );
+    assert!(!rep.failsafe_breaker, "stabilized session must not trip 2nd breaker");
+    assert!(rep.end_soc > 74, "stabilized session must continue charging cleanly, got {}", rep.end_soc);
+}

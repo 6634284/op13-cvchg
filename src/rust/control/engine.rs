@@ -8,10 +8,7 @@ use crate::control::arbiter::{StageBVotes, TwoStageArbiter, VoteSource, MAX_STEP
 use crate::control::pid::{
     GaugeTracker, PidState, RegInput, COOL_TEMP_MAX_01C, LOW_TEMP_HOLD_01C, LOW_TEMP_RESUME_01C,
 };
-use crate::control::proto::{
-    compute_pps_envelope, FastProto, PpsEnvContext, PpsEnvInput, PPS_PRE_WARN_HIGH_R_MARGIN_MV,
-    PPS_PRE_WARN_MARGIN_MV,
-};
+use crate::control::proto::{compute_pps_envelope, FastProto, PpsEnvContext, PpsEnvInput};
 use crate::control::thermal::{ThermalInput, ThermalState};
 use crate::control::thresholds::{
     compute_eff_thresholds_full, effective_temp_bounds_for_proto, eval_timer_reset_throttle,
@@ -26,6 +23,9 @@ use crate::units::{BusMa, CellMa, CellMv, Temp01C};
 
 pub const FAILSAFE_MAX_TRIPS: u8 = 2;
 pub const FAILSAFE_RECOVER_DERATE_PCT: i64 = 80;
+/// Adaptive session CV voltage backoff (mV) applied after a 1st FAILSAFE recovery
+/// to widen headroom below `failsafe` on marginal/aging cells without affecting healthy sessions.
+pub const FAILSAFE_RECOVER_SETPOINT_BACKOFF_MV: i64 = 20;
 
 pub fn compute_failsafe_derate_cap(
     trip_ibus: i64,
@@ -344,6 +344,7 @@ pub struct SessionMemory {
     pub proto_lost_hits: i64,
     pub failsafe_trip_count: u8,
     pub ovp_cap_ma: Option<BusMa>,
+    pub ovp_backoff_mv: i64,
     pub conservative_pps: bool,
 }
 
@@ -555,12 +556,13 @@ impl ControlEngine {
         let ladder_avail = cvchg_loaded
             && self.cfg.ladder_hook_enable == 1
             && !self.active().is_some_and(|a| a.ladder_dead);
-        self.eff = compute_eff_thresholds_full(
+        let base = compute_eff_thresholds_full(
             &self.cfg,
             ct,
             ladder_avail,
             self.policy.pps_no_ladder_clamp.0,
         );
+        self.eff = base.with_backoff(self.session.ovp_backoff_mv);
     }
 
     /// Derive the complete declarative desired hardware state directly from `self.phase`.
@@ -692,7 +694,13 @@ impl ControlEngine {
         let v_high = self.v_high_ok();
         let ibus = self.ibat_ibus();
         let (cv_only, bypass) = self.active().map_or((false, false), |a| {
-            (a.cv_stage.is_cv_only(), self.batt.led_on && a.last_win_voter == Some(VoteSource::Thermal))
+            let shunt_active = self.batt.led_on
+                || self.batt.discharging
+                || (v_high && self.batt.vbat_mv < self.eff.warn - 80 && ibus.0 < a.target.0 / 2);
+            (
+                a.cv_stage.is_cv_only(),
+                shunt_active && a.last_win_voter == Some(VoteSource::Thermal),
+            )
         });
         self.session.thermal.step(ThermalInput {
             temp: Temp01C(self.batt.batt_temp),
@@ -804,14 +812,14 @@ impl ControlEngine {
                         a.pid.ratchet.clear_unlocked();
                     }
                     if !initial_engage {
-                        let margin = if a.pid.dcir.high_r_mode {
-                            PPS_PRE_WARN_HIGH_R_MARGIN_MV
-                        } else {
-                            PPS_PRE_WARN_MARGIN_MV
-                        };
-                        let allow_clamp = vbat >= self.eff.warn
-                            || (!self.batt.led_on && vbat >= self.eff.warn - margin);
-                        if allow_clamp && !self.batt.discharging && ibat_ibus > 0 && a.target.0 > ibat_ibus {
+                        // Pure voltage-margin rule (decoupled from `led_on`): only clamp target down
+                        // to `ibat_ibus` when cell voltage has genuinely entered `eff.warn`; below
+                        // `eff.warn`, freezing raises prevents overshoot without slashing under load.
+                        if vbat >= self.eff.warn
+                            && !self.batt.discharging
+                            && ibat_ibus > 0
+                            && a.target.0 > ibat_ibus
+                        {
                             a.target = BusMa(ibat_ibus);
                         }
                         if eff_cap > 0 && a.target.0 > eff_cap {
@@ -1370,13 +1378,14 @@ impl ControlEngine {
             self.session.failsafe_trip_count = self.session.failsafe_trip_count.saturating_add(1);
             let next_cap = compute_failsafe_derate_cap(trip_ibus, new_tgt, floor, self.cap_current, self.session.ovp_cap_ma);
             self.session.ovp_cap_ma = Some(next_cap);
+            self.session.ovp_backoff_mv = FAILSAFE_RECOVER_SETPOINT_BACKOFF_MV;
             self.session.conservative_pps = true;
             self.phase = ChargePhase::Hold(HoldState::FailsafeLatch);
             Self::log(
                 ev,
                 format!(
-                    "FAILSAFE latch {} >= {} (trip={}/{} next_cap={}mA) -> CHG_DISABLE (no release)",
-                    hits, hold_ticks, self.session.failsafe_trip_count, FAILSAFE_MAX_TRIPS, next_cap.0
+                    "FAILSAFE latch {} >= {} (trip={}/{} next_cap={}mA backoff=-{}mV) -> CHG_DISABLE (no release)",
+                    hits, hold_ticks, self.session.failsafe_trip_count, FAILSAFE_MAX_TRIPS, next_cap.0, self.session.ovp_backoff_mv
                 ),
             );
         }
@@ -1518,6 +1527,7 @@ impl ControlEngine {
             Self::log(ev, format!("PROTO_SWITCH {} -> {}; old CURR cleared & protocol state reset", prev, next));
             self.last_chgtype = next;
             self.session.ovp_cap_ma = None;
+            self.session.ovp_backoff_mv = 0;
             self.session.conservative_pps = false;
             if self.is_engaged() {
                 if let Some(np) = FastProto::from_chgtype(next).filter(|p| self.caps.supports_proto(p.chgtype()) && self.cap_valid) {
@@ -1886,6 +1896,7 @@ impl ControlEngine {
                     high_r_mode: a.pid.dcir.high_r_mode,
                     ir_drop_hold: a.pid.ir_drop_hold,
                     target_current: a.target.0,
+                    pre_warn_margin_mv: a.pid.dcir.pps_pre_warn_margin_mv(cool_mode),
                 },
             });
             let out = a.pid.step(&RegInput {

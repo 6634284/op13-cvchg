@@ -3569,7 +3569,8 @@ epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note\n\
                     high_r_mode: pid.dcir.high_r_mode,
                     ir_drop_hold: pid.ir_drop_hold,
                     target_current: tgt,
-                },
+                                ..PpsEnvContext::default()
+            },
             );
             assert_eq!(env, 0, "Zone 1 open-CC must not cap by ibat at tick {}", i);
             let out = pid.t_step_ctx(
@@ -4004,6 +4005,7 @@ epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note\n\
                 high_r_mode: pid_age.dcir.high_r_mode,
                 ir_drop_hold: false,
                 target_current: 4000,
+                            ..PpsEnvContext::default()
             },
         );
         assert_eq!(env_hr, 2300, "high_r_mode must apply early PPS buffer at eff.warn-120mV");
@@ -4188,7 +4190,8 @@ epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note\n\
                     high_r_mode: pid_3d.dcir.high_r_mode,
                     ir_drop_hold: pid_3d.ir_drop_hold,
                     target_current: tgt,
-                },
+                                ..PpsEnvContext::default()
+            },
             );
             let out = pid_3d.t_step_ctx(
                 &cfg,
@@ -4243,10 +4246,14 @@ epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note\n\
                 high_r_mode: false,
                 ir_drop_hold: true,
                 target_current: 2619,
+                            ..PpsEnvContext::default()
             },
         );
         assert_eq!(env_ir_on, 2619);
-        let env_ir_off = compute_pps_envelope_with_ctx(
+        // Low-V falling/steady ir_drop_hold freezes safely even with led_on=false (prevents
+        // screen-off background-load 10W deadlock), while tight-zone (>= eff.warn - 30mV) or
+        // fast upward rebound immediately clamps back to tight `base_env` (1200mA).
+        let env_ir_off_low = compute_pps_envelope_with_ctx(
             &eff8,
             &g_3d,
             8,
@@ -4261,9 +4268,51 @@ epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note\n\
                 high_r_mode: false,
                 ir_drop_hold: true,
                 target_current: 2619,
+                ..PpsEnvContext::default()
             },
         );
-        assert_eq!(env_ir_off, 1200);
+        assert_eq!(env_ir_off_low, 2619);
+        let env_ir_off_tight = compute_pps_envelope_with_ctx(
+            &eff8,
+            &g_3d,
+            8,
+            4470,
+            520,
+            83,
+            false,
+            true,
+            PpsEnvContext {
+                led_on: false,
+                cool_mode: false,
+                high_r_mode: false,
+                ir_drop_hold: true,
+                target_current: 2619,
+                ..PpsEnvContext::default()
+            },
+        );
+        assert_eq!(env_ir_off_tight, 1200);
+        let mut g_reb = GaugeTracker::default();
+        g_reb.update_sample(CellMv(4380), CellMa(520), CellSeries::S2, true, 1000);
+        g_reb.update_sample(CellMv(4410), CellMa(800), CellSeries::S2, true, 2000); // dv=+30 -> rising_fast!
+        let env_ir_rebound = compute_pps_envelope_with_ctx(
+            &eff8,
+            &g_reb,
+            8,
+            4410,
+            520,
+            83,
+            false,
+            true,
+            PpsEnvContext {
+                led_on: true,
+                cool_mode: false,
+                high_r_mode: false,
+                ir_drop_hold: true,
+                target_current: 2619,
+                ..PpsEnvContext::default()
+            },
+        );
+        assert_eq!(env_ir_rebound, 1200);
 
         // Screen-off genuine IR collapse still latches ir_drop_hold cleanly.
         let mut pid_off = PidState {
@@ -4473,6 +4522,7 @@ epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note\n\
                 high_r_mode: pid_25se.dcir.high_r_mode,
                 ir_drop_hold: false,
                 target_current: 4200,
+                            ..PpsEnvContext::default()
             },
         );
         assert_eq!(env_early, 3000);

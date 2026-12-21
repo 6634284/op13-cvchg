@@ -9,7 +9,9 @@ use crate::config::Config;
 use crate::control::arbiter::{
     CandidateKind, StageACandidate, StageBVotes, TwoStageArbiter, VoteSource,
 };
-use crate::control::proto::{FastProto, PpsHoldGuard};
+use crate::control::proto::{
+    FastProto, PpsHoldGuard, PPS_PRE_WARN_HIGH_R_MARGIN_MV, PPS_PRE_WARN_MARGIN_MV,
+};
 use crate::control::thresholds::{ibat_to_ibus_ma, EffThresholds};
 use crate::units::{BusMa, CellMa, CellMv, CellSeries};
 
@@ -140,13 +142,16 @@ impl GaugeTracker {
     }
 }
 
-/// Online single-cell DCIR monitor (short-impulse + monotonic wide-window).
+/// Unified single-cell impedance estimator (short-impulse + monotonic ramp -> continuous `r_est_mohm`).
+/// Drives both Ohm's-law voltage-headroom coarse feedforward and continuous PPS buffer widening.
 #[derive(Clone, Debug, Default)]
 pub struct DcirMonitor {
     pub high_r_mode: bool,
     pub hits: u8,
     pub last_hit_ms: u64,
     pub last_r_mohm: i64,
+    /// Exponentially smoothed single-cell DCIR estimate (mΩ; 0 = not yet observed).
+    pub r_est_mohm: i64,
     last_impulse_obs_ms: u64,
     wide_anchor: (i64, i64, u64), // (vbat, ibat, ms)
     last_wide_obs_ms: u64,
@@ -158,6 +163,61 @@ impl DcirMonitor {
         self.last_impulse_obs_ms = 0;
         self.wide_anchor = (0, 0, 0);
         self.last_wide_obs_ms = 0;
+    }
+
+    fn record_r_sample(&mut self, r_mohm: i64) {
+        self.last_r_mohm = r_mohm;
+        if (15..=400).contains(&r_mohm) {
+            self.r_est_mohm = if self.r_est_mohm == 0 {
+                r_mohm
+            } else {
+                (self.r_est_mohm * 3 + r_mohm) / 4
+            };
+        }
+    }
+
+    /// Effective single-cell resistance (mΩ) used for Ohm's-law feedforward & PPS buffer scaling.
+    pub const fn effective_r_mohm(&self, cool_mode: bool) -> i64 {
+        let floor = if cool_mode || self.high_r_mode { 100 } else { 45 };
+        if self.r_est_mohm > floor { self.r_est_mohm } else { floor }
+    }
+
+    /// Continuous impedance-aware PPS pre-warn buffer margin (`60..=120 mV`):
+    /// healthy 40-50mΩ -> 60mV; borderline 80mΩ -> 96mV; high-R / >=100mΩ -> 120mV.
+    pub const fn pps_pre_warn_margin_mv(&self, cool_mode: bool) -> i64 {
+        if self.high_r_mode {
+            return PPS_PRE_WARN_HIGH_R_MARGIN_MV;
+        }
+        let raw = self.effective_r_mohm(cool_mode) * 12 / 10;
+        if raw < PPS_PRE_WARN_MARGIN_MV {
+            PPS_PRE_WARN_MARGIN_MV
+        } else if raw > PPS_PRE_WARN_HIGH_R_MARGIN_MV {
+            PPS_PRE_WARN_HIGH_R_MARGIN_MV
+        } else {
+            raw
+        }
+    }
+
+    /// Ohm's-law voltage-headroom feedforward cap (bus mA) for coarse raise steps:
+    /// limits single-step predicted voltage rise `ΔI_bus * k_cp * R_eff` to `max(20mV, 65% of headroom)`.
+    pub const fn ohms_coarse_cap_ma(
+        &self,
+        eff: &EffThresholds,
+        vbat: CellMv,
+        series: CellSeries,
+        v_high_ok: bool,
+        cool_mode: bool,
+    ) -> i64 {
+        let headroom = eff.warn - vbat.0;
+        let scaled = if headroom > 0 { headroom * 65 / 100 } else { 0 };
+        let max_dv_mv = if scaled > 20 { scaled } else { 20 };
+        let cp_mult = match (series, v_high_ok) {
+            (CellSeries::S1, true) => 2,
+            _ => 1,
+        };
+        let r_bus = self.effective_r_mohm(cool_mode) * cp_mult;
+        let cap = (max_dv_mv * 1000) / r_bus;
+        if cap < 100 { 100 } else { cap }
     }
 
     pub fn observe(&mut self, g: &GaugeTracker, vbat: CellMv, v_high_ok: bool) {
@@ -175,7 +235,7 @@ impl DcirMonitor {
         {
             self.last_impulse_obs_ms = g.change_ms;
             let r = (g.dv_mv.abs() * 1000) / g.di_ma.abs();
-            self.last_r_mohm = r;
+            self.record_r_sample(r);
             if r >= HIGH_R_MOHM_THRESH {
                 let in_win = self.hits > 0
                     && self.last_hit_ms > 0
@@ -212,7 +272,7 @@ impl DcirMonitor {
                     && dv > 0
                 {
                     let r = (dv * 1000) / di;
-                    self.last_r_mohm = r;
+                    self.record_r_sample(r);
                     if r >= WIDE_R_MOHM_THRESH {
                         self.high_r_mode = true;
                     }
@@ -515,7 +575,17 @@ impl PidState {
                 && !g.stale
                 && inp.cap.0 > 0
                 && target < inp.cap.0 * inp.cfg.ramp_coarse_below_pct / 100)
-                .then(|| inp.proto.coarse_raise_step(inp, inp.cool_mode || self.dcir.high_r_mode))
+                .then(|| {
+                    let ohms_cap = self.dcir.ohms_coarse_cap_ma(
+                        eff,
+                        inp.vbat,
+                        inp.series,
+                        inp.v_high_ok,
+                        inp.cool_mode,
+                    );
+                    inp.proto
+                        .coarse_raise_step(inp, inp.cool_mode || self.dcir.high_r_mode, ohms_cap)
+                })
                 .flatten();
 
             let mut next = coarse.map_or(target * (100 + adjust) / 100, |s| target + s);
