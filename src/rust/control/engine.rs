@@ -364,7 +364,7 @@ pub struct ControlEngine {
     cap_valid: bool,
     cap_logged: i64,
     fetch_fail: i64,
-    last_chgtype: i64,
+    pub(crate) last_chgtype: i64,
     ladder_health_ms: u64,
     pub(crate) write_fail: bool,
     pub(crate) preserve_chg_disable: bool,
@@ -646,14 +646,27 @@ impl ControlEngine {
     }
 
     fn finish_tick(
-        &self,
+        &mut self,
         obs: &TickObs,
         events: Vec<TickEvent>,
         sleep_ms: u64,
         force_write: bool,
     ) -> TickOutput {
+        let hw = self.desired_hw(obs.warm_stat.as_ref(), obs.cvchg_loaded, force_write);
+        let has_timer_reset = events
+            .iter()
+            .any(|e| matches!(e, TickEvent::TimerReset(_)));
+        if !has_timer_reset {
+            if let (ChargePhase::Active(a), ControlOut::Active { bus_ma, .. }) =
+                (&mut self.phase, &hw.control)
+            {
+                if force_write || a.last_written.0 < 0 || *bus_ma != a.last_written.0 {
+                    a.last_written = BusMa(*bus_ma);
+                }
+            }
+        }
         TickOutput {
-            hw: self.desired_hw(obs.warm_stat.as_ref(), obs.cvchg_loaded, force_write),
+            hw,
             events,
             sleep_ms,
             exit_code: None,
@@ -1380,16 +1393,17 @@ impl ControlEngine {
             self.session.ovp_cap_ma = Some(next_cap);
             self.session.ovp_backoff_mv = FAILSAFE_RECOVER_SETPOINT_BACKOFF_MV;
             self.session.conservative_pps = true;
-            self.phase = ChargePhase::Hold(HoldState::FailsafeLatch);
+            self.enter_phase(ChargePhase::Hold(HoldState::FailsafeLatch), false);
             Self::log(
                 ev,
                 format!(
-                    "FAILSAFE latch {} >= {} (trip={}/{} next_cap={}mA backoff=-{}mV) -> CHG_DISABLE (no release)",
+                    "FAILSAFE latch {} >= {} (trip={}/{} next_cap={}mA backoff=-{}mV) -> CHG_DISABLE (control forces released, CHG_DISABLE kept)",
                     hits, hold_ticks, self.session.failsafe_trip_count, FAILSAFE_MAX_TRIPS, next_cap.0, self.session.ovp_backoff_mv
                 ),
             );
+            return Some(self.finish_tick(obs, std::mem::take(ev), 500, false));
         }
-        Some(self.finish_tick(obs, std::mem::take(ev), 500, false))
+        Some(self.finish_tick(obs, std::mem::take(ev), 500, true))
     }
 
     fn step_holds(&mut self, obs: &TickObs, tb: TempBounds, ev: &mut Vec<TickEvent>) -> Option<TickOutput> {
@@ -1538,11 +1552,9 @@ impl ControlEngine {
                     self.phase = ChargePhase::Active(Box::new(fresh));
                     self.refresh_eff(obs.cvchg_loaded);
                     let (tgt, ceil) = self.compute_initial_target(np, CvStage::Ramp, now, ks_limit);
-                    let eff_cap = self.effective_cap_ma();
                     if let Some(a) = self.active_mut() {
                         a.target = tgt;
                         a.ceiling = ceil;
-                        a.last_written = BusMa(np.quantize_current(tgt.0, false, eff_cap));
                     }
                 }
             }
@@ -1641,7 +1653,6 @@ impl ControlEngine {
         if let Some(a) = self.active_mut() {
             a.target = init_tgt;
             a.ceiling = init_ceil;
-            a.last_written = BusMa(proto.quantize_current(init_tgt.0, cv_stage.is_cv_only(), eff_cap));
         }
 
         if self.session.dropped_to_5v {
@@ -1838,7 +1849,6 @@ impl ControlEngine {
                 let next = BusMa(ks.0.min(ceiling.0));
                 if let Some(a) = self.active_mut() {
                     a.target = next;
-                    a.last_written = BusMa(proto.quantize_current(next.0, cv_only, eff_cap));
                 }
                 self.note_win_voter(&mut ev, VoteSource::KernelSafety, next, true);
             }
@@ -1846,7 +1856,6 @@ impl ControlEngine {
         if self.active().expect("active").target.0 > ceiling.0 {
             if let Some(a) = self.active_mut() {
                 a.target = ceiling;
-                a.last_written = BusMa(proto.quantize_current(ceiling.0, cv_only, eff_cap));
             }
             self.note_win_voter(&mut ev, VoteSource::Thermal, ceiling, true);
             Self::log(
@@ -1918,13 +1927,9 @@ impl ControlEngine {
                 dt_ms,
                 target: a.target,
                 last_written: a.last_written,
-                led_on: self.batt.led_on,
                 cool_mode,
             });
             a.target = out.target_current;
-            if out.should_write {
-                a.last_written = BusMa(proto.quantize_current(out.target_current.0, cv_only, eff_cap));
-            }
             (
                 out,
                 !was_ir && a.pid.ir_drop_hold,
@@ -1948,7 +1953,7 @@ impl ControlEngine {
         self.csv(&mut ev, &format!("adj={} err={} int={}", out.adjust, error, integral));
 
         let sleep_ms = if self.batt.vbat_mv >= self.eff.stop { 200 } else if self.batt.vbat_mv >= self.eff.warn { 500 } else { 1000 };
-        self.finish_tick(obs, ev, sleep_ms, false)
+        self.finish_tick(obs, ev, sleep_ms, out.force_write)
     }
 
     fn step_overvolt(
@@ -1991,7 +1996,6 @@ impl ControlEngine {
         let (locked_now, episodes, locked, soft_cap) = {
             let a = self.active_mut().expect("active");
             a.target = new_tgt;
-            a.last_written = BusMa(proto.quantize_current(new_tgt.0, cv_only, eff_cap));
             let l = if is_hard_red {
                 a.pid.latch_hard_red_soft_cap(new_tgt, perm_cv, obs.now_ms)
             } else {

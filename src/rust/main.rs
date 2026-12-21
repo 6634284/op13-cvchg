@@ -331,12 +331,14 @@ mod tests {
             last_written_ma: i64,
             ctx: PidStepContext,
         ) -> LegacyPidOut {
+            let series = CellSeries::from_u8(cell_series).unwrap_or(CellSeries::S2);
+            self.observe_dynamics(eff, gauge, series, CellMv(vbat_mv), v_high_ok, ctx.led_on);
             let out = self.step(&RegInput {
                 cfg,
                 eff,
                 gauge,
                 proto: FastProto::from_chgtype(chgtype).unwrap_or(FastProto::Ufcs),
-                series: CellSeries::from_u8(cell_series).unwrap_or(CellSeries::S2),
+                series,
                 vbat: CellMv(vbat_mv),
                 ibat_ibus: BusMa(ibat_ibus_ma),
                 soc,
@@ -350,7 +352,6 @@ mod tests {
                 dt_ms,
                 target: BusMa(target_current),
                 last_written: BusMa(last_written_ma),
-                led_on: ctx.led_on,
                 cool_mode: ctx.cool_mode,
             });
             LegacyPidOut {
@@ -4966,5 +4967,234 @@ epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note\n\
         assert!(!names.contains(&"csv/cvchg-run-1700000001.csv".to_string()));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_audit_fixes_failsafe_failclosed_last_written_and_single_observe() {
+        use crate::control::{ControlOut, PidState, RegInput, TickEvent};
+
+        // 1a. FAILSAFE latch (Option 1A): uses enter_phase(), releases control forces while keeping CHG_DISABLE=1
+        {
+            let (base, env) = make_temp_env("audit_fs_latch_1a");
+            let mut ctl = Controller::new(env.clone());
+            ctl.disarm_cleanup_for_test();
+            let mk_obs = |now_ms: u64, vbat_mv: i64, ibat_ma: i64| TickObs {
+                now_ms,
+                usb_online: Some(true),
+                adapter_power: 100_000,
+                cpa_power: 100_000,
+                batt: Some(BatteryLog {
+                    charge_type: 15,
+                    wired_online: 1,
+                    wired_vbus_mv: 9200,
+                    ui_soc: 50,
+                    vbat_mv,
+                    ibat_ma,
+                    batt_temp: 330,
+                    ..Default::default()
+                }),
+                ..TickObs::default()
+            };
+            let out1 = ctl.engine.step_tick(&mk_obs(1000, 4200, 3000));
+            ctl.apply_tick_output(out1);
+            assert_eq!(
+                fs::read_to_string(env.vot_dir.join("UFCS_CURR/force_active")).unwrap().trim(),
+                "1"
+            );
+            assert_eq!(ctl.engine.last_chgtype, 15);
+            assert!(!ctl.engine.session.thermal.hist.is_empty());
+
+            // Instant FAILSAFE (>= 4610mV) latches immediately
+            let out2 = ctl.engine.step_tick(&mk_obs(2000, 4610, 3000));
+            assert!(ctl.engine.is_failsafe_latched());
+            assert_eq!(ctl.engine.last_chgtype, 0, "latch must run enter_phase() and clear last_chgtype");
+            assert!(ctl.engine.session.thermal.hist.is_empty(), "latch must clear thermal history");
+            let logs: Vec<&str> = out2
+                .events
+                .iter()
+                .filter_map(|e| match e {
+                    TickEvent::Log(s) => Some(s.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                logs.iter().any(|l| l.contains("control forces released, CHG_DISABLE kept")),
+                "latch log must match Option 1A behavior: {:?}",
+                logs
+            );
+            assert!(!logs.iter().any(|l| l.contains("(no release)")));
+
+            ctl.apply_tick_output(out2);
+            assert_eq!(
+                fs::read_to_string(env.vot_dir.join("CHG_DISABLE/force_active")).unwrap().trim(),
+                "1"
+            );
+            assert_eq!(
+                fs::read_to_string(env.vot_dir.join("CHG_DISABLE/force_val")).unwrap().trim(),
+                "1"
+            );
+            assert_eq!(
+                fs::read_to_string(env.vot_dir.join("UFCS_CURR/force_active")).unwrap().trim(),
+                "0"
+            );
+            assert_eq!(
+                fs::read_to_string(env.vot_dir.join("FV_MAX/force_active")).unwrap().trim(),
+                "0"
+            );
+            let _ = fs::remove_dir_all(&base);
+        }
+
+        // 1b. FAILSAFE fail-closed: if CHG_DISABLE write fails, must NOT release *_CURR / FV_MAX
+        {
+            let (base, env) = make_temp_env("audit_fs_failclosed");
+            let mut ctl = Controller::new(env.clone());
+            ctl.disarm_cleanup_for_test();
+            let mk_obs = |now_ms: u64, vbat_mv: i64| TickObs {
+                now_ms,
+                usb_online: Some(true),
+                adapter_power: 100_000,
+                cpa_power: 100_000,
+                batt: Some(BatteryLog {
+                    charge_type: 15,
+                    wired_online: 1,
+                    wired_vbus_mv: 9200,
+                    ui_soc: 50,
+                    vbat_mv,
+                    ibat_ma: 3000,
+                    batt_temp: 330,
+                    ..Default::default()
+                }),
+                ..TickObs::default()
+            };
+            let out1 = ctl.engine.step_tick(&mk_obs(1000, 4200));
+            ctl.apply_tick_output(out1);
+            // Force CHG_DISABLE/force_val write to fail regardless of UID (directory cannot be written as file)
+            let fv = env.vot_dir.join("CHG_DISABLE/force_val");
+            let _ = fs::remove_file(&fv);
+            fs::create_dir(&fv).unwrap();
+
+            let out2 = ctl.engine.step_tick(&mk_obs(2000, 4610));
+            ctl.apply_tick_output(out2);
+            assert!(ctl.engine.write_fail, "CHG_DISABLE write failure must mark write_fail");
+            assert_eq!(
+                fs::read_to_string(env.vot_dir.join("UFCS_CURR/force_active")).unwrap().trim(),
+                "1",
+                "fail-closed: must NOT release UFCS_CURR when CHG_DISABLE failed"
+            );
+            assert_eq!(
+                fs::read_to_string(env.vot_dir.join("FV_MAX/force_active")).unwrap().trim(),
+                "1"
+            );
+            let _ = fs::remove_dir_all(&base);
+        }
+
+        // 2. Pre-latch FAILSAFE syncs a.last_written so next-tick light EMERG steps down a full 50mA UFCS quantum,
+        //    and finish_timer_reset(-1) propagates force_write=true through PidOutput into ControlOut::Active.
+        {
+            let (base, env) = make_temp_env("audit_last_written_sync");
+            let mut ctl = Controller::new(env.clone());
+            ctl.disarm_cleanup_for_test();
+            let mk_obs = |now_ms: u64, vbat_mv: i64, ibat_ma: i64| TickObs {
+                now_ms,
+                usb_online: Some(true),
+                adapter_power: 100_000,
+                cpa_power: 100_000,
+                batt: Some(BatteryLog {
+                    charge_type: 15,
+                    wired_online: 1,
+                    wired_vbus_mv: 9200,
+                    ui_soc: 50,
+                    vbat_mv,
+                    ibat_ma,
+                    batt_temp: 330,
+                    ..Default::default()
+                }),
+                ..TickObs::default()
+            };
+            // Engage at 4200mV / 4000mA
+            let _ = ctl.engine.step_tick(&mk_obs(1000, 4200, 4000));
+            let lw_before = ctl.engine.active().unwrap().last_written;
+            assert!(lw_before.0 >= 3000, "initial last_written should be synced: {:?}", lw_before);
+
+            // Hit 1/3 FAILSAFE (exactly cfg.failsafe, below fs_instant) -> cuts target to derate_floor_ma (910 -> quantized 900)
+            let fs_mv = ctl.engine.cfg.failsafe;
+            let out_fs = ctl.engine.step_tick(&mk_obs(2000, fs_mv, 4000));
+            assert!(!ctl.engine.is_failsafe_latched());
+            assert_eq!(
+                out_fs.hw.control,
+                ControlOut::Active { proto: FastProto::Ufcs, bus_ma: 900, force_write: true }
+            );
+            assert_eq!(
+                ctl.engine.active().unwrap().last_written,
+                BusMa(900),
+                "pre-latch FAILSAFE must sync a.last_written to quantized 900mA"
+            );
+
+            // Next tick drops slightly to light EMERG (volt_max + 2mV -> 2% cut: 900*98%=882 -> without pullback quantizes back to 900!)
+            let emerg_mv = ctl.engine.eff.volt_max + 2;
+            let out_em = ctl.engine.step_tick(&mk_obs(3000, emerg_mv, 900));
+            assert_eq!(
+                out_em.hw.control,
+                ControlOut::Active { proto: FastProto::Ufcs, bus_ma: 850, force_write: true },
+                "UFCS EMERG overvolt_pullback must step down from synced last_written (900 - 50 = 850)"
+            );
+            assert_eq!(ctl.engine.active().unwrap().last_written, BusMa(850));
+
+            // Simulate post-TIMER_RESET where only engine.active.last_written is -1 (without relying on rec.last_hw_ma)
+            ctl.engine.active_mut().unwrap().last_written = BusMa(-1);
+            let sp_mv = ctl.engine.eff.setpoint;
+            let out_fw = ctl.engine.step_tick(&mk_obs(4000, sp_mv, 850));
+            match out_fw.hw.control {
+                ControlOut::Active { force_write, bus_ma, .. } => {
+                    assert!(force_write, "PidOutput must propagate force_write=true when last_written < 0");
+                    assert_eq!(ctl.engine.active().unwrap().last_written, BusMa(bus_ma));
+                }
+                other => panic!("expected Active control output, got {:?}", other),
+            }
+            let _ = fs::remove_dir_all(&base);
+        }
+
+        // 3. PidState::step() does NOT redundantly call observe_dynamics() internally
+        {
+            let cfg = Config::default();
+            let eff = compute_eff_thresholds(&cfg, 8);
+            let mut g = GaugeTracker::default();
+            g.update_sample(CellMv(4200), CellMa(1000), CellSeries::S2, true, 1000);
+            g.update_sample(CellMv(4380), CellMa(2000), CellSeries::S2, true, 2000); // 180mOhm >= HIGH_R_MIN_VBAT_MV
+
+            let mut pid = PidState::default();
+            let _ = pid.step(&RegInput {
+                cfg: &cfg,
+                eff: &eff,
+                gauge: &g,
+                proto: FastProto::Pps,
+                series: CellSeries::S2,
+                vbat: CellMv(4380),
+                ibat_ibus: BusMa(2000),
+                soc: 50,
+                discharging: false,
+                v_high_ok: true,
+                cv_only: false,
+                cap: BusMa(5000),
+                thermal_ceil: BusMa(5000),
+                pps_env: None,
+                kernel_safety: None,
+                dt_ms: 1000,
+                target: BusMa(2000),
+                last_written: BusMa(2000),
+                cool_mode: false,
+            });
+            assert!(
+                pid.dcir.last_r_mohm == 0 && pid.dcir.r_est_mohm == 0,
+                "PidState::step() must not call observe_dynamics() internally"
+            );
+
+            pid.observe_dynamics(&eff, &g, CellSeries::S2, CellMv(4380), true, false);
+            assert_eq!(
+                pid.dcir.last_r_mohm, 180,
+                "explicit observe_dynamics() must compute 180mOhm cell DCIR"
+            );
+            assert!(pid.dcir.r_est_mohm > 0);
+        }
     }
 }

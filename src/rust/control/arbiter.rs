@@ -66,6 +66,7 @@ pub struct ArbiterDecision {
     pub target: BusMa,
     pub adjust: i64,
     pub should_write: bool,
+    pub force_write: bool,
     pub win_voter: VoteSource,
 }
 
@@ -110,7 +111,8 @@ impl TwoStageArbiter {
             VoteSource::Candidate
         };
 
-        let should_write = if candidate.force_write || last_written.0 < 0 {
+        let force_write = candidate.force_write || last_written.0 < 0;
+        let should_write = if force_write {
             true
         } else if min_val != last_written.0 {
             candidate.wants_write || min_val < last_written.0
@@ -122,6 +124,7 @@ impl TwoStageArbiter {
             target: BusMa(min_val),
             adjust: candidate.adjust,
             should_write,
+            force_write,
             win_voter,
         }
     }

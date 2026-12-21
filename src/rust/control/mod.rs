@@ -304,7 +304,10 @@ impl HwReconciler {
         // 1. CHG_DISABLE hardware safety latch (highest priority)
         if hw.chg_disable {
             if !set_vot_pair(env, "CHG_DISABLE", "1", "1") {
+                // Fail-closed: never release *_CURR when CHG_DISABLE assertion failed.
+                self.clear_hooks(env);
                 engine.mark_write_fail();
+                return;
             }
             self.chg_disabled = true;
         } else if self.chg_disabled {

@@ -386,7 +386,6 @@ pub struct RegInput<'a> {
     pub dt_ms: i64,
     pub target: BusMa,
     pub last_written: BusMa,
-    pub led_on: bool,
     pub cool_mode: bool,
 }
 
@@ -394,6 +393,7 @@ pub struct RegInput<'a> {
 pub struct PidOutput {
     pub adjust: i64,
     pub should_write: bool,
+    pub force_write: bool,
     pub target_current: BusMa,
     pub win_voter: VoteSource,
 }
@@ -470,13 +470,14 @@ impl PidState {
         self.ratchet.latch_hard_red(cut_target, permanent_cv, now_t)
     }
 
+    /// Generate the Stage A stateful candidate for this tick.
+    /// Callers must invoke `observe_dynamics()` exactly once per tick before calling this method.
     pub fn generate_stage_a_candidate(&mut self, inp: &RegInput<'_>) -> StageACandidate {
         let dt_ms = inp.dt_ms.max(1);
         let (vbat, target, eff, g) = (inp.vbat.0, inp.target.0, inp.eff, inp.gauge);
         let pps_env = inp.pps_env.map(|v| v.0).unwrap_or(0);
         let error = eff.setpoint - vbat;
 
-        self.observe_dynamics(eff, g, inp.series, inp.vbat, inp.v_high_ok, inp.led_on);
         self.ratchet
             .step_recovery(inp, inp.cv_only && inp.soc >= inp.cfg.soc_cv_only);
 
@@ -657,6 +658,7 @@ impl PidState {
         PidOutput {
             adjust: dec.adjust,
             should_write: dec.should_write,
+            force_write: dec.force_write,
             target_current: dec.target,
             win_voter: dec.win_voter,
         }
