@@ -27,6 +27,10 @@
 
 # 打包产物与本地调试日志（构建时生成，不入库）
 产物/*.zip
+/产物/cvchg.ko
+/产物/cvchg/bin/cvchg
+/产物/cvchg/bin/cvchg.ko
+/产物/cvchg/bin/ko/*.ko
 /产物/cvchg/logs/
 /issue/
 /.local/
