@@ -99,7 +99,7 @@ cvchg/
 | Timer Reset | `TIMER_RESET_SOC` | `80` | `1..100`（`%`，低于此电量才触发） |
 | Timer Reset | `TIMER_RESET_MAX` | `8` | `0..20`（单次会话最大次数） |
 | Timer Reset | `TIMER_RESET_PULSE_MS` | `2000` | `1000..5000`（毫秒） |
-| Timer Reset | `TIMER_RESET_VBAT_MARGIN` | `50` | `0..200`（mV，端压须 `< eff_setpoint - margin`） |
+| Timer Reset | `TIMER_RESET_VBAT_MARGIN` | `25` | `0..200`（mV，端压须 `<= eff_setpoint - margin`） |
 | 重接管 | `MAX_REENGAGE` | `3` | `0..10`（`0` 表示首次 `BUS_DROP` 即熔断，不阻断首次接管） |
 | PID 参数 | `KP` / `KI` / `KD` | `2` / `1` / `6` | 各 `0..100` |
 | 满充终止 | `TERM_CURR` | `1100` | `100..3000`（11V 总线口径 mA；1S 约等效 2× 电芯电流） |

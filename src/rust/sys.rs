@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::device::{PlatformCaps, ProtoDisableMode};
 
-pub const MODULE_VERSION: &str = "v2.2.0";
+pub const MODULE_VERSION: &str = "v2.3.0";
 pub const UFCS_CAP_MAX: i64 = 13700;
 
 /// Control-plane votables cleared during routine releases (`PROTO_LOST`, `BUS_DROP`,
@@ -1410,7 +1410,12 @@ pub fn parse_votable_status_line(raw: &str) -> VotableStatusLine<'_> {
 }
 
 pub fn read_adapter_imax(env: &SysEnv) -> i64 {
-    let path = env.vot_dir.join("UFCS_CURR/status");
+    read_votable_client_val(env, "UFCS_CURR", "ADAPTER_IMAX_VOTER")
+}
+
+/// Read an enabled positive voter value (`en=1 v>0`) for a specific client under `<vot_dir>/<node>/status`.
+pub fn read_votable_client_val(env: &SysEnv, node: &str, target_client: &str) -> i64 {
+    let path = env.vot_dir.join(node).join("status");
     let content = match read_full(&path) {
         Some(c) => c,
         None => return 0,
@@ -1422,9 +1427,26 @@ pub fn read_adapter_imax(env: &SysEnv) -> i64 {
             val,
         } = parse_votable_status_line(line)
         {
-            if client == "ADAPTER_IMAX_VOTER" {
+            if client == target_client {
                 return if enabled && val > 0 { val } else { 0 };
             }
+        }
+    }
+    0
+}
+
+/// Read runtime stock hardware UFCS max current from `UFCS_CURR/status` (`MAX_VOTER`, 11V bus mA).
+pub fn read_ufcs_hw_max_ma(env: &SysEnv) -> i64 {
+    read_votable_client_val(env, "UFCS_CURR", "MAX_VOTER")
+}
+
+/// Read runtime device rated max charging power in Watts from `oplus_chg/common/device_power` (mW -> W).
+pub fn read_device_power_w(env: &SysEnv) -> i64 {
+    if let Some(common_dir) = env.adp_file.parent() {
+        let p = common_dir.join("device_power");
+        let mw = read_num_val(&p);
+        if (15_000..=300_000).contains(&mw) {
+            return (mw + 500) / 1000;
         }
     }
     0

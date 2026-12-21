@@ -59,7 +59,7 @@ pub struct StageBVotes {
     pub cap: Option<BusMa>,
     pub thermal: Option<BusMa>,
     pub pps_env: Option<BusMa>,
-    /// Reserved for active OEM hardware safety vote after Phase 3 shadow soak (`None` in shadow mode).
+    /// Active OEM hardware/connector safety upper bound enforced in Stage B (highest priority).
     pub kernel_safety: Option<BusMa>,
 }
 

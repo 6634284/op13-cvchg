@@ -778,7 +778,7 @@ static int puc_pre(struct kprobe *kp, struct pt_regs *regs)
 {
 	unsigned long puc = (unsigned long)regs->regs[0];
 	unsigned long desc, rows;
-	u32 num, prev_vbat = 0, row[5];
+	u32 num, prev_ibus = 0, row[5];
 	int want, i;
 
 	if (!READ_ONCE(ladder_hook) || !kaddr_valid(puc) || (puc & 7))
@@ -802,8 +802,8 @@ static int puc_pre(struct kprobe *kp, struct pt_regs *regs)
 	/* 全表逐行校验：
 	 * 行布局（共 0x14 = 20B，5×u32，struct puc_strategy_data 源码确认）：
 	 *   row[0] (+0x00): target_vbus (mV, 合法 0..22000，兼容 11V/15V/20V)
-	 *   row[1] (+0x04): target_vbat (mV, 合法 3800..4700，逐行单调不减)
-	 *   row[2] (+0x08): target_ibus (mA, 合法 0..20000)
+	 *   row[1] (+0x04): target_vbat (mV, 合法 3800..4700；11 款机型 normal_high 允许局部微降)
+	 *   row[2] (+0x08): target_ibus (mA, 合法 0..20000，逐行单调不增；54 机型 93586 张表 100% 满足)
 	 *   row[3] (+0x0c): flags（仅低 3 位有效，末档 bit0 必须置 1）
 	 *   row[4] (+0x10): target_time
 	 * 循环正常结束时，row[0..4] 即为末档行（num - 1）。*/
@@ -812,9 +812,9 @@ static int puc_pre(struct kprobe *kp, struct pt_regs *regs)
 		if (row[1] < 3800 || row[1] > 4700 || row[2] > 20000 ||
 		    row[0] > 22000 || (row[3] & ~7u))
 			return puc_skip(4, "row range", num, row[1]);
-		if (i && row[1] < prev_vbat)
-			return puc_skip(5, "row order", num, row[1]);
-		prev_vbat = row[1];
+		if (i && row[2] > prev_ibus)
+			return puc_skip(5, "row order", num, row[2]);
+		prev_ibus = row[2];
 	}
 	if (!(row[3] & 1u))
 		return puc_skip(6, "last flag bit0 not set", num, row[3]);

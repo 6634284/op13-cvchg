@@ -355,7 +355,7 @@ pub fn parse_kernel_safety_votes(content: &str) -> KernelSafetyParseResult {
     res
 }
 
-pub fn read_kernel_safety_shadow(env: &SysEnv, chgtype: i64) -> KernelSafetyParseResult {
+pub fn read_kernel_safety(env: &SysEnv, chgtype: i64) -> KernelSafetyParseResult {
     let node = match chgtype {
         15 => "UFCS_CURR",
         8 => "PPS_CURR",
@@ -378,7 +378,7 @@ pub fn read_kernel_safety_shadow(env: &SysEnv, chgtype: i64) -> KernelSafetyPars
     }
 }
 
-/// Deduplicates `KERNEL_SAFETY_SHADOW` and one-shot parse-malformed warning logs in shadow mode.
+/// Deduplicates active `KERNEL_SAFETY_ACTIVE` and one-shot parse-malformed warning logs.
 #[derive(Clone, Debug, Default)]
 pub struct KernelSafetyShadowTracker {
     last_sig: String,
@@ -393,7 +393,7 @@ impl KernelSafetyShadowTracker {
         self.missing_warned = false;
     }
 
-    /// Observe one shadow sample; returns log lines to emit (deduplicated).
+    /// Observe one OEM safety voter sample; returns deduplicated log lines to emit.
     pub fn observe(
         &mut self,
         chgtype: i64,
@@ -405,7 +405,7 @@ impl KernelSafetyShadowTracker {
             if !self.missing_warned {
                 self.missing_warned = true;
                 logs.push(format!(
-                    "KERNEL_SAFETY_SHADOW WARN status node missing proto={} (fail-open)",
+                    "KERNEL_SAFETY_ACTIVE WARN status node missing proto={} (fail-open)",
                     chgtype
                 ));
             }
@@ -416,7 +416,7 @@ impl KernelSafetyShadowTracker {
         if res.malformed_lines > 0 && !self.malformed_warned {
             self.malformed_warned = true;
             logs.push(format!(
-                "KERNEL_SAFETY_SHADOW WARN malformed_lines={} proto={} (fail-open)",
+                "KERNEL_SAFETY_ACTIVE WARN malformed_lines={} proto={} (fail-open)",
                 res.malformed_lines, chgtype
             ));
         }
@@ -427,7 +427,7 @@ impl KernelSafetyShadowTracker {
                 if sig != self.last_sig {
                     self.last_sig = sig;
                     logs.push(format!(
-                        "KERNEL_SAFETY_SHADOW proto={} voter={} limit={}mA hard_stop={} cur_target={}mA (shadow-only)",
+                        "KERNEL_SAFETY_ACTIVE proto={} voter={} limit={}mA hard_stop={} cur_target={}mA",
                         chgtype,
                         v.voter,
                         v.limit.0,
@@ -440,7 +440,7 @@ impl KernelSafetyShadowTracker {
                 if !self.last_sig.is_empty() {
                     self.last_sig.clear();
                     logs.push(format!(
-                        "KERNEL_SAFETY_SHADOW proto={} cleared (no active OEM safety voter)",
+                        "KERNEL_SAFETY_ACTIVE proto={} cleared (no active OEM safety voter)",
                         chgtype
                     ));
                 }

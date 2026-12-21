@@ -20,12 +20,16 @@ pub const LOW_TEMP_RESUME_01C: i64 = 170;
 pub const COOL_TEMP_MAX_01C: i64 = 220;
 
 /// Online single-cell internal resistance thresholds (mΩ) & sampling guards.
-pub const HIGH_R_MOHM_THRESH: i64 = 75;
-pub const HIGH_R_CLEAR_MOHM: i64 = 65;
-pub const HIGH_R_MIN_DI_MA: i64 = 400;
+pub const HIGH_R_MOHM_THRESH: i64 = 100;
+pub const HIGH_R_CLEAR_MOHM: i64 = 85;
+pub const HIGH_R_MIN_DI_MA: i64 = 500;
+pub const HIGH_R_MIN_VBAT_MV: i64 = 4200;
 pub const HIGH_R_MAX_DT_MS: u64 = 2500;
+pub const HIGH_R_HIT_WINDOW_MS: u64 = 15_000;
 pub const HIGH_R_CONSEC_HITS: u8 = 2;
 pub const HIGH_R_COARSE_CAP_MA: i64 = 150;
+/// Gentle coarse-step cap (mA) during deferred high-SOC plug-in ramp (`soc >= soc_cv_only` below `eff.warn`).
+pub const HIGH_SOC_GENTLE_COARSE_CAP_MA: i64 = 100;
 /// Fast voltage-rise lookahead brake threshold (mV/frame) when 2-step projection reaches `eff.warn`.
 pub const SLOPE_BRAKE_DV_MV: i64 = 30;
 
@@ -46,11 +50,12 @@ pub struct PpsEnvContext {
     pub target_current: i64,
 }
 
-/// Runtime context for Scheme C+ Stage A PID step.
+/// Runtime context for Scheme C+ Stage A PID step + Stage B OEM safety vote.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PidStepContext {
     pub led_on: bool,
     pub cool_mode: bool,
+    pub kernel_safety: Option<BusMa>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -224,9 +229,10 @@ pub struct PidState {
     /// and smoothly lifted once voltage drops below `eff.warn` with fresh stable frames.
     pub soft_cap_ma: Option<BusMa>,
     pub soft_cap_stable_hits: u8,
-    /// Online high-internal-resistance session latch (`>= 75 mΩ` across 2 consecutive fresh frames).
+    /// Online high-internal-resistance session latch (`>= 100 mΩ` across 2 fresh high-V frames within 15s).
     pub high_r_mode: bool,
     pub high_r_hits: u8,
+    pub high_r_last_hit_ms: u64,
     pub last_r_mohm: i64,
     pub last_r_obs_ms: u64,
     /// Bounded timer for envelope-band `PpsHold` (releases after `PPS_HOLD_MAX_MS` to prevent shunt deadlock).
@@ -249,6 +255,7 @@ impl PidState {
         self.soft_cap_stable_hits = 0;
         self.high_r_mode = false;
         self.high_r_hits = 0;
+        self.high_r_last_hit_ms = 0;
         self.last_r_mohm = 0;
         self.last_r_obs_ms = 0;
         self.pps_hold_elapsed_ms = 0;
@@ -265,6 +272,7 @@ impl PidState {
         self.ir_drop_hold = false;
         self.soft_cap_ma = None;
         self.soft_cap_stable_hits = 0;
+        self.high_r_last_hit_ms = 0;
         self.last_r_obs_ms = 0;
         self.pps_hold_elapsed_ms = 0;
         self.pps_ramp_hold_ms = 0;
@@ -279,23 +287,28 @@ impl PidState {
         cell_series: u8,
         vbat_mv: i64,
         v_high_ok: bool,
+        led_on: bool,
     ) {
         // Track whether this session has reached the high-voltage knee (eff.warn).
         // Uses single-sample `gauge.effective_di_ibus()` so 1S 5V<->11V transitions cannot distort `di_ibus`.
+        // True bus sag (`!v_high_ok`) always latches `ir_drop_hold`; high-VBUS single-frame current/voltage
+        // drops only latch when screen is off (`!led_on`) so GPU/3DMark heavy load shunt is never misclassified.
         let di_ibus = gauge.effective_di_ibus(cell_series, v_high_ok);
         if vbat_mv >= eff.warn {
             self.seen_warn_vbat = true;
             self.ir_drop_hold = false;
         } else if self.seen_warn_vbat
-            && (!v_high_ok || (gauge.fresh && gauge.dv_mv <= -60 && di_ibus <= -400))
+            && (!v_high_ok || (!led_on && gauge.fresh && gauge.dv_mv <= -60 && di_ibus <= -400))
         {
             self.ir_drop_hold = true;
         }
 
-        // Online single-cell DCIR estimation on fresh short-interval transitions (valid for both 1S and 2S
-        // because `gauge.di_ma` is always single-cell / pack-cell-side current in mA).
+        // Online single-cell DCIR estimation on fresh short-interval high-voltage transitions
+        // (valid for both 1S and 2S because `gauge.di_ma` is always single-cell current in mA;
+        // gated to `vbat >= 4200 mV`, `|di| >= 500 mA`, and 2 hits within 15s to prevent low-V load false positives).
         if gauge.fresh
             && v_high_ok
+            && vbat_mv >= HIGH_R_MIN_VBAT_MV
             && gauge.change_ms != self.last_r_obs_ms
             && gauge.dt_ms <= HIGH_R_MAX_DT_MS
             && gauge.di_ma.abs() >= HIGH_R_MIN_DI_MA
@@ -305,12 +318,22 @@ impl PidState {
             let r_mohm = (gauge.dv_mv.abs() * 1000) / gauge.di_ma.abs();
             self.last_r_mohm = r_mohm;
             if r_mohm >= HIGH_R_MOHM_THRESH {
-                self.high_r_hits = self.high_r_hits.saturating_add(1);
+                if self.high_r_hits > 0
+                    && self.high_r_last_hit_ms > 0
+                    && gauge.change_ms.saturating_sub(self.high_r_last_hit_ms)
+                        <= HIGH_R_HIT_WINDOW_MS
+                {
+                    self.high_r_hits = self.high_r_hits.saturating_add(1);
+                } else {
+                    self.high_r_hits = 1;
+                }
+                self.high_r_last_hit_ms = gauge.change_ms;
                 if self.high_r_hits >= HIGH_R_CONSEC_HITS {
                     self.high_r_mode = true;
                 }
             } else if r_mohm < HIGH_R_CLEAR_MOHM {
                 self.high_r_hits = 0;
+                self.high_r_last_hit_ms = 0;
             }
         }
     }
@@ -399,7 +422,7 @@ impl PidState {
         let dt_ms = dt_ms.max(1);
         let error = eff.setpoint - vbat_mv;
 
-        self.observe_dynamics(eff, gauge, cell_series, vbat_mv, v_high_ok);
+        self.observe_dynamics(eff, gauge, cell_series, vbat_mv, v_high_ok, ctx.led_on);
 
         // Update tiered soft ratchet recovery when below eff.warn with fresh frames.
         self.update_soft_cap(
@@ -640,6 +663,9 @@ impl PidState {
                 if coarse_ok && (ctx.cool_mode || self.high_r_mode) {
                     coarse_step = coarse_step.min(HIGH_R_COARSE_CAP_MA);
                 }
+                if coarse_ok && soc >= cfg.soc_cv_only {
+                    coarse_step = coarse_step.min(HIGH_SOC_GENTLE_COARSE_CAP_MA);
+                }
             }
 
             let mut next_curr = if coarse_ok {
@@ -772,9 +798,8 @@ impl PidState {
             } else {
                 None
             },
-            // Shadow-only in Phase 3: OEM safety voters are logged via KernelSafetyShadowTracker,
-            // never injected into Stage B until real-device validation confirms zero false positives.
-            kernel_safety: None,
+            // Active OEM hardware/connector safety voter promoted from shadow soak.
+            kernel_safety: ctx.kernel_safety,
         };
         let dec = TwoStageArbiter::arbitrate(cand, votes, BusMa(last_written_ma));
         PidOutput {
@@ -888,8 +913,20 @@ pub fn compute_pps_envelope_with_ctx(
     if gauge.slow_mode {
         return (ibat_ibus_ma + 300).max(min_floor);
     }
-    if ctx.cool_mode || ctx.ir_drop_hold {
+    if ctx.cool_mode {
         return (ibat_ibus_ma + 500).max(min_floor);
+    }
+
+    let base_env = (ibat_ibus_ma + 500).max(min_floor);
+    let rising_fast = gauge.fresh
+        && (gauge.dv_mv >= 25 || (gauge.dv_mv >= 15 && vbat_mv + gauge.dv_mv >= eff.warn));
+    if ctx.ir_drop_hold {
+        // Decoupled from `cool_mode`: screen-off or fast rebound keeps tight `base_env`,
+        // while screen-on heavy load freezes at `target_current` (never slashing down to 1200 mA).
+        if !ctx.led_on || rising_fast {
+            return base_env;
+        }
+        return ctx.target_current.max(base_env);
     }
 
     let pre_warn_margin = if ctx.high_r_mode {
@@ -902,9 +939,6 @@ pub fn compute_pps_envelope_with_ctx(
         return 0;
     }
 
-    let base_env = (ibat_ibus_ma + 500).max(min_floor);
-    let rising_fast = gauge.fresh
-        && (gauge.dv_mv >= 25 || (gauge.dv_mv >= 15 && vbat_mv + gauge.dv_mv >= eff.warn));
     if ctx.high_r_mode || rising_fast {
         return base_env;
     }

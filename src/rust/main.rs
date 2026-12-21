@@ -16,7 +16,7 @@ use std::process::ExitCode;
 
 use crate::config::{check_conf_file, conf_write_default_for_policy};
 use crate::control::run_controller;
-use crate::device::{run_recon, DevicePolicy};
+use crate::device::{check_platform_support, run_recon, DevicePolicy};
 use crate::netlink::wait_for_charger;
 use crate::service::{run_post_fs_data, run_service, run_service_daemon, run_uninstall};
 use crate::sys::{SysEnv, MODULE_VERSION};
@@ -33,6 +33,7 @@ fn usage_text() -> String {
            cvchg post-fs-data     Early boot stale state cleanup\n  \
            cvchg uninstall        Stop service, restore nodes/hooks, rmmod\n  \
            cvchg recon            Read-only hardware, topology, FV & GKI CRC reconnaissance\n  \
+           cvchg check-platform   Verify Oplus oplus_chg_v2 votables (used by customize.sh)\n  \
            cvchg init-conf        Generate device-calibrated default cvchg.conf\n  \
            cvchg check-conf       Read-only safety check of cvchg.conf against active device policy\n  \
            cvchg webui <cmd> ...  WebUI backend CLI (status/nodes/diag/set_conf/...)\n  \
@@ -61,6 +62,24 @@ fn main() -> ExitCode {
             print!("{}", run_recon(&env));
             0
         }
+        "check-platform" => match check_platform_support(&env) {
+            Ok(()) => {
+                let policy = DevicePolicy::resolve(&env, 0);
+                println!(
+                    "platform ok: model={} series={} profile={} ufcs_cap={}mA pps_cap={}mA",
+                    policy.model,
+                    policy.cell_series.as_str(),
+                    policy.profile_label,
+                    policy.cap_max.0,
+                    policy.pps_cap_max.0
+                );
+                0
+            }
+            Err(msg) => {
+                eprintln!("{}", msg);
+                1
+            }
+        },
         "init-conf" => {
             let policy = DevicePolicy::resolve(&env, 0);
             if conf_write_default_for_policy(&env, &policy, false) {
@@ -121,8 +140,9 @@ mod tests {
         FullTermOutcome, FullTermTracker, GaugeTracker, KernelSafetyShadowTracker, PidState,
         PidStepContext, PpsEnvContext, StageACandidate, StageBVotes, SustainedPeakTracker,
         ThermalState, TwoStageArbiter, VoteSource, COOL_TEMP_MAX_01C, HIGH_R_COARSE_CAP_MA,
-        LOW_TEMP_HOLD_01C, LOW_TEMP_RESUME_01C, PPS_HOLD_MAX_MS, PPS_PRE_WARN_HIGH_R_MARGIN_MV,
-        PPS_PRE_WARN_MARGIN_MV, PPS_RAMP_SETTLE_MS, PPS_SAFE_CLAMP_NO_LADDER_MV,
+        HIGH_SOC_GENTLE_COARSE_CAP_MA, LOW_TEMP_HOLD_01C, LOW_TEMP_RESUME_01C, PPS_HOLD_MAX_MS,
+        PPS_PRE_WARN_HIGH_R_MARGIN_MV, PPS_PRE_WARN_MARGIN_MV, PPS_RAMP_SETTLE_MS,
+        PPS_SAFE_CLAMP_NO_LADDER_MV,
     };
     use crate::device::{
         check_platform_support, find_elf64_defined_symbols, lookup_profile, parse_kmi_key,
@@ -1674,8 +1694,10 @@ mod tests {
         assert_eq!(pol.hard_red, CellMv(4570));
         assert_eq!(pol.failsafe, CellMv(4575));
         assert_eq!(pol.failsafe_recover, CellMv(4200));
-        assert_eq!(pol.cap_max, BusMa(13700));
+        assert_eq!(pol.cap_max, BusMa(9100));
         assert_eq!(pol.pps_cap_max, BusMa(5000));
+        assert_eq!(pol.vooc_max_w, 100);
+        assert!(!pol.ufcs_below_svooc());
         assert_eq!(pol.over_high_temp, Temp01C(510));
         assert_eq!(pol.warm_target_temp, Temp01C(500));
         assert_eq!(pol.default_engage_max_temp_01c(), Temp01C(500));
@@ -1701,7 +1723,7 @@ mod tests {
                 "CFG_PPS_ENABLE=1\n",
                 "CFG_FULL_HOOK_ENABLE=1\n",
                 "CFG_LADDER_HOOK_ENABLE=1\n",
-                "CFG_CAP_MAX=13700\n",
+                "CFG_CAP_MAX=9100\n",
                 "CFG_PPS_CAP_MAX=5000\n",
                 "CFG_SOC_CV_ONLY=85\n",
                 "CFG_VBAT_CV_ONLY=4560\n",
@@ -1720,7 +1742,7 @@ mod tests {
                 "CFG_TIMER_RESET_SOC=80\n",
                 "CFG_TIMER_RESET_MAX=8\n",
                 "CFG_TIMER_RESET_PULSE_MS=2000\n",
-                "CFG_TIMER_RESET_VBAT_MARGIN=50\n",
+                "CFG_TIMER_RESET_VBAT_MARGIN=25\n",
                 "CFG_MAX_REENGAGE=3\n",
                 "CFG_KP=2\n",
                 "CFG_KI=1\n",
@@ -1813,6 +1835,10 @@ mod tests {
             "POLICY_FV_DEFAULT=4560\n",
             "POLICY_PPS_CLAMP_MV=4480\n",
             "POLICY_PPS_VALIDATE_MAX_MV=4490\n",
+            "POLICY_CAP_MAX=9100\n",
+            "POLICY_UFCS_MAX_W=100\n",
+            "POLICY_SVOOC_MAX_W=100\n",
+            "POLICY_UFCS_LT_SVOOC=0\n",
             "POLICY_PPS_CAP_MAX=5000\n",
             "POLICY_WARM_TARGET=500\n",
             "POLICY_OVER_HIGH=510\n",
@@ -2817,15 +2843,106 @@ PPS_CURR: BTB_TEMP_OVER_VOTER:\t\t\ten=1 v=0\n";
         assert_eq!(r_bad.vote, None);
         assert_eq!(r_bad.malformed_lines, 2);
 
-        // Shadow tracker deduplicates identical observations
-        let mut shadow = KernelSafetyShadowTracker::default();
-        let l1 = shadow.observe(15, &r1, BusMa(8000));
+        // Active tracker deduplicates identical observations & logs KERNEL_SAFETY_ACTIVE
+        let mut tracker = KernelSafetyShadowTracker::default();
+        let l1 = tracker.observe(15, &r1, BusMa(8000));
         assert_eq!(l1.len(), 1);
-        assert!(l1[0].contains("KERNEL_SAFETY_SHADOW") && l1[0].contains("SUB_BTB_TEMP_VOTER"));
-        assert!(shadow.observe(15, &r1, BusMa(7500)).is_empty());
-        let l_clr = shadow.observe(15, &r0, BusMa(7500));
+        assert!(l1[0].contains("KERNEL_SAFETY_ACTIVE") && l1[0].contains("SUB_BTB_TEMP_VOTER"));
+        assert!(tracker.observe(15, &r1, BusMa(7500)).is_empty());
+        let l_clr = tracker.observe(15, &r0, BusMa(7500));
         assert_eq!(l_clr.len(), 1);
         assert!(l_clr[0].contains("cleared"));
+
+        // Promoted Stage B integration: active KernelSafety vote caps PID output & enforces hard_stop=0
+        let cfg = Config::default();
+        let eff15 = compute_eff_thresholds(&cfg, 15);
+        let mut g_ks = GaugeTracker::default();
+        g_ks.update_sample(CellMv(4000), CellMa(3000), CellSeries::S2, true, 1000);
+        g_ks.update_sample(CellMv(4050), CellMa(5000), CellSeries::S2, true, 2000);
+        let mut pid_ks = PidState::default();
+        let out_cap = pid_ks.step_with_ctx(
+            &cfg,
+            &eff15,
+            &g_ks,
+            15,
+            2,
+            4050,
+            5000,
+            50,
+            false,
+            true,
+            false,
+            9100,
+            9100,
+            1000,
+            0,
+            5000,
+            5000,
+            PidStepContext {
+                led_on: false,
+                cool_mode: false,
+                kernel_safety: Some(BusMa(3200)),
+            },
+        );
+        assert_eq!(out_cap.target_current, 3200);
+        assert!(out_cap.should_write);
+        assert_eq!(out_cap.win_voter, VoteSource::KernelSafety);
+
+        let out_stop = pid_ks.step_with_ctx(
+            &cfg,
+            &eff15,
+            &g_ks,
+            15,
+            2,
+            4050,
+            3200,
+            50,
+            false,
+            true,
+            false,
+            9100,
+            9100,
+            1000,
+            0,
+            3200,
+            3200,
+            PidStepContext {
+                led_on: false,
+                cool_mode: false,
+                kernel_safety: Some(BusMa(0)),
+            },
+        );
+        assert_eq!(out_stop.target_current, 0);
+        assert!(out_stop.should_write);
+        assert_eq!(out_stop.win_voter, VoteSource::KernelSafety);
+
+        // Normal high CABLE_MAX_VOTER=12000mA never interferes with 9100mA CAP
+        let out_cable = pid_ks.step_with_ctx(
+            &cfg,
+            &eff15,
+            &g_ks,
+            15,
+            2,
+            4050,
+            8800,
+            50,
+            false,
+            true,
+            false,
+            9100,
+            9100,
+            1000,
+            0,
+            8800,
+            8800,
+            PidStepContext {
+                led_on: false,
+                cool_mode: false,
+                kernel_safety: Some(BusMa(12000)),
+            },
+        );
+        assert_eq!(out_cable.target_current, 9100);
+        assert_eq!(out_cable.win_voter, VoteSource::Cap);
 
         // read_adapter_imax enforces en=1 check
         let (base, env) = make_temp_env("imax_en1");
@@ -3202,7 +3319,7 @@ epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note\n\
         for (i, &(vbat, ibat, soc, disch)) in issue2_ticks.iter().enumerate() {
             let ts = 2000 + (i as u64) * 1000;
             g.update_sample(CellMv(vbat), CellMa(ibat), CellSeries::S2, true, ts);
-            pid.observe_dynamics(&eff, &g, 2, vbat, true);
+            pid.observe_dynamics(&eff, &g, 2, vbat, true, true);
             let env = compute_pps_envelope_with_ctx(
                 &eff,
                 &g,
@@ -3242,6 +3359,7 @@ epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note\n\
                 PidStepContext {
                     led_on: true,
                     cool_mode: false,
+                    kernel_safety: None,
                 },
             );
             assert!(
@@ -3300,6 +3418,7 @@ epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note\n\
             PidStepContext {
                 led_on: true,
                 cool_mode: false,
+                kernel_safety: None,
             },
         );
         assert_eq!(o_z2.target_current, 4500);
@@ -3392,6 +3511,7 @@ epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note\n\
                 PidStepContext {
                     led_on: true,
                     cool_mode: true,
+                    kernel_safety: None,
                 },
             );
             if step_i < 3 {
@@ -3496,28 +3616,29 @@ epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note\n\
         assert!(st.contains("BATT_TEMP="));
         let _ = fs::remove_dir_all(&base);
 
-        // 2. Community replay A: Realme GT7 Pro 17C cool UFCS high-IR log (cvchg-run-1797560864 rows 240..243 / 970..972)
-        //    High resistance (~98-146 mOhm) + cool_mode (<22.0C) caps coarse step to <=150mA and engages slope_brake.
+        // 2. Community replay A: Realme GT7 Pro 17C cool UFCS high-IR log (cvchg-run-1797560864 rows 240..243)
+        //    High resistance (167 mOhm + 102 mOhm at vbat >= 4200mV, |di| >= 500mA within 15s) latches high_r_mode;
+        //    cool_mode (<22.0C) caps coarse step to <=150mA and engages slope_brake.
         let mut g_gt = GaugeTracker::default();
         let mut pid_gt = PidState::default();
-        g_gt.update_sample(CellMv(4285), CellMa(154), CellSeries::S2, true, 1000);
-        g_gt.update_sample(CellMv(4334), CellMa(773), CellSeries::S2, true, 2000); // dv=+49, di=+619 -> 79 mOhm (hit 1)
-        pid_gt.observe_dynamics(&eff15, &g_gt, 2, 4334, true);
+        g_gt.update_sample(CellMv(4285), CellMa(680), CellSeries::S2, true, 1000);
+        g_gt.update_sample(CellMv(4397), CellMa(1348), CellSeries::S2, true, 2000); // dv=+112, di=+668 -> 167 mOhm (hit 1)
+        pid_gt.observe_dynamics(&eff15, &g_gt, 2, 4397, true, false);
         assert!(!pid_gt.high_r_mode);
         assert_eq!(pid_gt.high_r_hits, 1);
 
-        // Next tick: 4334 -> 4434 (+100mV), 773 -> 1458 (+685mA) -> 145 mOhm (hit 2 => high_r_mode latched!)
-        // Also 4434 + 100 = 4534 >= eff.warn (4500) => slope_brake pauses coarse AND re-enables full KD braking!
-        g_gt.update_sample(CellMv(4434), CellMa(1458), CellSeries::S2, true, 3000);
+        // Next tick: 4397 -> 4492 (+95mV), 1348 -> 2272 (+924mA) -> 102 mOhm (hit 2 within 15s => high_r_mode latched!)
+        // Also 4492 + 95 = 4587 >= eff.warn (4500) => slope_brake pauses coarse AND re-enables full KD braking!
+        g_gt.update_sample(CellMv(4492), CellMa(2272), CellSeries::S2, true, 3000);
         let o_gt = pid_gt.step_with_ctx(
             &cfg,
             &eff15,
             &g_gt,
             15,
             2,
-            4434,
-            1458,
-            66,
+            4492,
+            2272,
+            57,
             false,
             true,
             false,
@@ -3530,12 +3651,13 @@ epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note\n\
             PidStepContext {
                 led_on: false,
                 cool_mode: true,
+                kernel_safety: None,
             },
         );
         assert!(pid_gt.high_r_mode, "GT7Pro 17C high-IR must latch high_r_mode");
         assert!(
             o_gt.target_current <= 2525,
-            "slope_brake + KD must prevent +500mA jump at 4434mV (+100mV), got {}",
+            "slope_brake + KD must prevent +500mA jump at 4492mV (+95mV), got {}",
             o_gt.target_current
         );
 
@@ -3563,9 +3685,39 @@ epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note\n\
             PidStepContext {
                 led_on: false,
                 cool_mode: true,
+                kernel_safety: None,
             },
         );
         assert_eq!(o_cool_step.target_current, 2650, "coarse must be capped at +150mA");
+
+        // 2b. Real-device 33W UFCS false-positive guard (OP13 34.8C low-V load jitter at 3870/3933mV, 23s apart)
+        //     plus >15s hit-window decay at high voltage MUST NOT falsely latch high_r_mode.
+        let mut g_33 = GaugeTracker::default();
+        let mut pid_33 = PidState::default();
+        g_33.update_sample(CellMv(3931), CellMa(2907), CellSeries::S2, true, 1000);
+        g_33.update_sample(CellMv(3870), CellMa(2376), CellSeries::S2, true, 2000); // vbat < 4200 -> ignored
+        pid_33.observe_dynamics(&eff15, &g_33, 2, 3870, true, false);
+        g_33.update_sample(CellMv(3893), CellMa(2225), CellSeries::S2, true, 24_000);
+        g_33.update_sample(CellMv(3933), CellMa(2650), CellSeries::S2, true, 25_000); // vbat < 4200, |di|<500, r=94 -> ignored
+        pid_33.observe_dynamics(&eff15, &g_33, 2, 3933, true, false);
+        assert!(!pid_33.high_r_mode);
+        assert_eq!(pid_33.high_r_hits, 0);
+
+        // Even at high-V >= 4200mV, two isolated spikes > 15s apart decay hit counter back to 1 (no latch).
+        g_33.update_sample(CellMv(4250), CellMa(2000), CellSeries::S2, true, 30_000);
+        g_33.update_sample(CellMv(4310), CellMa(2550), CellSeries::S2, true, 31_000); // dv=+60, di=+550 -> 109 mOhm (hit 1)
+        pid_33.observe_dynamics(&eff15, &g_33, 2, 4310, true, false);
+        assert_eq!(pid_33.high_r_hits, 1);
+        g_33.update_sample(CellMv(4260), CellMa(2000), CellSeries::S2, true, 50_000);
+        g_33.update_sample(CellMv(4320), CellMa(2550), CellSeries::S2, true, 51_000); // 20s later (>15s) -> resets to hit 1
+        pid_33.observe_dynamics(&eff15, &g_33, 2, 4320, true, false);
+        assert!(!pid_33.high_r_mode);
+        assert_eq!(pid_33.high_r_hits, 1);
+
+        // Timer Reset default vbat margin is 25mV (4560 - 25 = 4535mV covers 100W 180s throttle plateau at 4510..4535mV)
+        assert_eq!(cfg.timer_reset_vbat_margin, 25);
+        assert!(4511 <= eff15.setpoint - cfg.timer_reset_vbat_margin);
+        assert!(4535 <= eff15.setpoint - cfg.timer_reset_vbat_margin);
 
         // 3. Community replay B: OP13 700-cycle aging battery at 27.7C (cool_mode=false, r ~ 156 mOhm)
         //    Proves online high_r_mode latches at room temp, shifts PPS pre_warn to eff.warn-120 (4375mV),
@@ -3574,9 +3726,9 @@ epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note\n\
         let mut pid_age = PidState::default();
         g_age.update_sample(CellMv(4544), CellMa(2661), CellSeries::S2, true, 1000);
         g_age.update_sample(CellMv(4395), CellMa(1709), CellSeries::S2, true, 2000); // dv=-149, di=-952 -> 156 mOhm (hit 1)
-        pid_age.observe_dynamics(&eff15, &g_age, 2, 4395, true);
+        pid_age.observe_dynamics(&eff15, &g_age, 2, 4395, true, false);
         g_age.update_sample(CellMv(4475), CellMa(2220), CellSeries::S2, true, 3000); // dv=+80, di=+511 -> 156 mOhm (hit 2)
-        pid_age.observe_dynamics(&eff15, &g_age, 2, 4475, true);
+        pid_age.observe_dynamics(&eff15, &g_age, 2, 4475, true, false);
         assert!(pid_age.high_r_mode);
         assert!(pid_age.last_r_mohm >= 150);
 
@@ -3612,18 +3764,410 @@ epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note\n\
         let mut pid_ok = PidState::default();
         g_ok.update_sample(CellMv(4000), CellMa(1500), CellSeries::S2, true, 1000);
         g_ok.update_sample(CellMv(4045), CellMa(2500), CellSeries::S2, true, 2000); // 45 mOhm
-        pid_ok.observe_dynamics(&eff15, &g_ok, 2, 4045, true);
+        pid_ok.observe_dynamics(&eff15, &g_ok, 2, 4045, true, false);
         g_ok.update_sample(CellMv(4085), CellMa(3500), CellSeries::S2, true, 3000); // 40 mOhm
-        pid_ok.observe_dynamics(&eff15, &g_ok, 2, 4085, true);
+        pid_ok.observe_dynamics(&eff15, &g_ok, 2, 4085, true, false);
         assert!(!pid_ok.high_r_mode);
 
         let mut g_1s = GaugeTracker::default();
         let mut pid_1s = PidState::default();
         g_1s.update_sample(CellMv(4000), CellMa(4000), CellSeries::S1, true, 1000);
         g_1s.update_sample(CellMv(4060), CellMa(6000), CellSeries::S1, true, 2000); // 60mV / 2000mA cell = 30 mOhm
-        pid_1s.observe_dynamics(&eff15, &g_1s, 1, 4060, true);
+        pid_1s.observe_dynamics(&eff15, &g_1s, 1, 4060, true, false);
         g_1s.update_sample(CellMv(4120), CellMa(8000), CellSeries::S1, true, 3000); // 30 mOhm
-        pid_1s.observe_dynamics(&eff15, &g_1s, 1, 4120, true);
+        pid_1s.observe_dynamics(&eff15, &g_1s, 1, 4120, true, false);
         assert!(!pid_1s.high_r_mode);
+    }
+
+    #[test]
+    fn test_dtbo_ufcs_cap_calibration_platform_gate_svooc_warn_and_idle_target_clear() {
+        use crate::device::BUILTIN_PROFILES;
+
+        // 1. All 59 DTBO-calibrated profiles have valid UFCS cap_max (3000..=10950) & SVOOC rating (>=67W)
+        assert_eq!(BUILTIN_PROFILES.len(), 59);
+        let mut low_ufcs_count = 0usize;
+        for p in BUILTIN_PROFILES {
+            assert!(
+                (3000..=10950).contains(&p.cap_max_ma),
+                "model={} cap_max_ma={} out of DTBO range",
+                p.model,
+                p.cap_max_ma
+            );
+            assert!(
+                (67..=120).contains(&p.vooc_max_w),
+                "model={} vooc_max_w={} out of range",
+                p.model,
+                p.vooc_max_w
+            );
+            let pol = DevicePolicy::from_resolved(&crate::device::ResolvedDevice {
+                model: p.model.to_string(),
+                soc_vendor: p.soc_vendor,
+                cell_series: p.cell_series,
+                cell_series_source: "profile",
+                kmi_key: "6.6-android15-8-4k".to_string(),
+                profile_label: p.model.to_string(),
+                profile: Some(p),
+                factory_fv_mv: Some(p.fv_default_mv),
+                pps_no_ladder_clamp_mv: p.pps_no_ladder_clamp_mv,
+            });
+            if pol.ufcs_below_svooc() {
+                low_ufcs_count += 1;
+            }
+        }
+        assert_eq!(low_ufcs_count, 17, "expected 17 SKUs with UFCS < SVOOC");
+
+        // Spot-check representative models
+        let op13 = lookup_profile("PJZ110").unwrap();
+        assert_eq!((op13.cap_max_ma, op13.vooc_max_w), (9100, 100));
+        let op15 = lookup_profile("PLK110").unwrap();
+        assert_eq!((op15.cap_max_ma, op15.vooc_max_w), (10900, 120));
+        let op12 = lookup_profile("PJD110").unwrap();
+        assert_eq!((op12.cap_max_ma, op12.vooc_max_w), (3000, 100));
+        let fx8 = lookup_profile("PKB110").unwrap();
+        assert_eq!((fx8.cap_max_ma, fx8.vooc_max_w), (4000, 80));
+        let neo7 = lookup_profile("RMX5060").unwrap();
+        assert_eq!((neo7.cap_max_ma, neo7.vooc_max_w), (4000, 80));
+
+        // 2. Manual CAP_MAX=13700 overclocking still validates & saves cleanly on OP13 (default=9100)
+        let (base, env) = make_temp_env("dtbo_cap_svooc");
+        let pol_op13 = DevicePolicy::resolve(&env, 0);
+        assert_eq!(pol_op13.cap_max, BusMa(9100));
+        assert!(!pol_op13.ufcs_below_svooc());
+        let (rc_oc, out_oc) = dispatch_webui(&env, &["set_conf".into(), "CAP_MAX=13700".into()]);
+        assert_eq!(rc_oc, 0, "manual 13700mA must still be allowed: {}", out_oc);
+        let (rc_too_hi, out_hi) = dispatch_webui(&env, &["set_conf".into(), "CAP_MAX=13701".into()]);
+        assert_ne!(rc_too_hi, 0);
+        assert!(out_hi.contains("DETAIL=CAP_MAX"));
+
+        // 3. Low-UFCS device (PJD110: UFCS 33W vs SVOOC 100W) emits POLICY_UFCS_LT_SVOOC=1 in webui status
+        fs::write(env.device_model_cache_file(), "PJD110\n").unwrap();
+        let (rc_st, st_op12) = dispatch_webui(&env, &["status".into()]);
+        assert_eq!(rc_st, 0);
+        assert!(st_op12.contains("POLICY_CAP_MAX=3000\n"), "{}", st_op12);
+        assert!(st_op12.contains("POLICY_UFCS_MAX_W=33\n"), "{}", st_op12);
+        assert!(st_op12.contains("POLICY_SVOOC_MAX_W=100\n"), "{}", st_op12);
+        assert!(st_op12.contains("POLICY_UFCS_LT_SVOOC=1\n"), "{}", st_op12);
+
+        // 4. Unknown Oplus device dynamically derives cap_max & vooc_max_w from UFCS_CURR:MAX_VOTER + device_power
+        fs::write(env.device_model_cache_file(), "UNKNOWN_OPLUS_X\n").unwrap();
+        fs::write(
+            env.vot_dir.join("UFCS_CURR/status"),
+            "UFCS_CURR: MAX_VOTER:\t\t\ten=1 v=4000\nUFCS_CURR: effective=MAX_VOTER type=Min v=4000\n",
+        )
+        .unwrap();
+        fs::write(env.adp_file.parent().unwrap().join("device_power"), "80000\n").unwrap();
+        let pol_unk = DevicePolicy::resolve(&env, 0);
+        assert_eq!(pol_unk.cap_max, BusMa(4000));
+        assert_eq!(pol_unk.vooc_max_w, 80);
+        assert_eq!(pol_unk.ufcs_max_w(), 44);
+        assert!(pol_unk.ufcs_below_svooc());
+
+        // 5. Non-Oplus device (missing vot_dir) fails check_platform_support cleanly
+        let mut non_oplus_env = env.clone();
+        non_oplus_env.vot_dir = base.join("nonexistent_vot_dir");
+        assert!(check_platform_support(&non_oplus_env).is_err());
+        assert!(check_platform_support(&env).is_ok());
+
+        // 6. write_state_file clears TARGET_MA=0 when not engaged (e.g. BUS_DROP idle waiting for high-V)
+        fs::write(env.device_model_cache_file(), "PJZ110\n").unwrap();
+        let mut ctl = Controller::new(env.clone());
+        ctl.test_disarm_cleanup();
+        {
+            let (_batt, _pid, _gauge, tgt_c, _cap_c, _last_ct, eng, _cap_v) = ctl.test_state_mut();
+            *tgt_c = 3410;
+            *eng = false;
+        }
+        ctl.test_write_state_file();
+        let state_txt = fs::read_to_string(env.state_file()).unwrap();
+        assert!(state_txt.contains("PHASE=idle\n"), "{}", state_txt);
+        assert!(
+            state_txt.contains("TARGET_MA=0\n"),
+            "idle/BUS_DROP state must not leak stale TARGET_MA=3410: {}",
+            state_txt
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_v230_real_device_replays_3dmark_ir_drop_high_soc_ramp_and_100w_tr_plateau() {
+        let cfg = Config::default();
+        let eff8 = compute_eff_thresholds(&cfg, 8); // sp=4550, warn=4495, stop=4530
+        let eff15 = compute_eff_thresholds(&cfg, 15); // sp=4560, warn=4500, stop=4530
+
+        // ---- Replay #1: 3DMark SNL heavy GPU shunt at 83% PPS (cvchg-run-1797779940, 23:25:02..23:25:46) ----
+        // Session previously reached 4550mV (`seen_warn_vbat=true`), then GPU load pulls ibat 1923->1138 (-785mA)
+        // and vbat 4494->4430 (-64mV) while screen is ON (`led_on=true`).
+        let mut g_3d = GaugeTracker::default();
+        let mut pid_3d = PidState {
+            seen_warn_vbat: true,
+            integral: 200,
+            last_error: eff8.setpoint - 4494,
+            ..PidState::default()
+        };
+        g_3d.update_sample(CellMv(4494), CellMa(1923), CellSeries::S2, true, 1000);
+        g_3d.update_sample(CellMv(4430), CellMa(1138), CellSeries::S2, true, 2000); // dv=-64, di=-785
+        pid_3d.observe_dynamics(&eff8, &g_3d, 2, 4430, true, true);
+        assert!(
+            !pid_3d.ir_drop_hold,
+            "screen-on GPU load shunt at high VBUS must NOT latch ir_drop_hold"
+        );
+
+        let mut tgt = 2619;
+        let mut wr = 2619;
+        let snl_ticks: &[(i64, i64)] = &[
+            (4430, 1138),
+            (4423, 522),
+            (4414, 565),
+            (4405, 552),
+            (4370, 48),
+        ];
+        for (idx, &(vbat, ibat)) in snl_ticks.iter().enumerate() {
+            g_3d.update_sample(
+                CellMv(vbat),
+                CellMa(ibat),
+                CellSeries::S2,
+                true,
+                3000 + (idx as u64) * 1000,
+            );
+            pid_3d.observe_dynamics(&eff8, &g_3d, 2, vbat, true, true);
+            let env = compute_pps_envelope_with_ctx(
+                &eff8,
+                &g_3d,
+                8,
+                vbat,
+                ibat,
+                83,
+                false,
+                true,
+                PpsEnvContext {
+                    led_on: true,
+                    cool_mode: false,
+                    high_r_mode: pid_3d.high_r_mode,
+                    ir_drop_hold: pid_3d.ir_drop_hold,
+                    target_current: tgt,
+                },
+            );
+            let out = pid_3d.step_with_ctx(
+                &cfg,
+                &eff8,
+                &g_3d,
+                8,
+                2,
+                vbat,
+                ibat,
+                83,
+                false,
+                true,
+                false,
+                5000,
+                4986,
+                1000,
+                env,
+                tgt,
+                wr,
+                PidStepContext {
+                    led_on: true,
+                    cool_mode: false,
+                    kernel_safety: None,
+                },
+            );
+            assert!(
+                out.target_current >= 2619,
+                "3DMark SNL heavy load must NOT slash PPS target to 1200mA at tick {}: got {}",
+                idx,
+                out.target_current
+            );
+            tgt = out.target_current;
+            if out.should_write {
+                wr = out.target_current;
+            }
+        }
+
+        // Even if ir_drop_hold IS latched (e.g. brief bus sag), screen-on non-rebound freezes without slashing,
+        // whereas screen-off or fast rebound still enforces tight `base_env`.
+        let env_ir_on = compute_pps_envelope_with_ctx(
+            &eff8,
+            &g_3d,
+            8,
+            4410,
+            520,
+            83,
+            false,
+            true,
+            PpsEnvContext {
+                led_on: true,
+                cool_mode: false,
+                high_r_mode: false,
+                ir_drop_hold: true,
+                target_current: 2619,
+            },
+        );
+        assert_eq!(env_ir_on, 2619);
+        let env_ir_off = compute_pps_envelope_with_ctx(
+            &eff8,
+            &g_3d,
+            8,
+            4410,
+            520,
+            83,
+            false,
+            true,
+            PpsEnvContext {
+                led_on: false,
+                cool_mode: false,
+                high_r_mode: false,
+                ir_drop_hold: true,
+                target_current: 2619,
+            },
+        );
+        assert_eq!(env_ir_off, 1200);
+
+        // Screen-off genuine IR collapse still latches ir_drop_hold cleanly.
+        let mut pid_off = PidState {
+            seen_warn_vbat: true,
+            ..PidState::default()
+        };
+        let mut g_off = GaugeTracker::default();
+        g_off.update_sample(CellMv(4540), CellMa(2600), CellSeries::S2, true, 1000);
+        g_off.update_sample(CellMv(4440), CellMa(1700), CellSeries::S2, true, 2000);
+        pid_off.observe_dynamics(&eff8, &g_off, 2, 4440, true, false);
+        assert!(pid_off.ir_drop_hold);
+
+        // ---- Replay #2: 89% high-SOC low-vbat plug-in gentle ramp (cvchg-run-1797780628, 23:30:32) ----
+        // Fresh ENGAGE at soc=89 >= 85, vbat=4482 < eff.stop(4530), ibat=1201:
+        // defers CV_ONLY via high_soc_ramp, ramps gently (+100mA below warn, +1% above warn), latches at stop.
+        assert_eq!(HIGH_SOC_GENTLE_COARSE_CAP_MA, 100);
+        let (base, env) = make_temp_env("v230_high_soc_ramp");
+        let mut ctl = Controller::new(env.clone());
+        ctl.test_disarm_cleanup();
+        {
+            let (batt, _pid, _gauge, _tgt_c, cap_c, _last_ct, eng, cap_v) = ctl.test_state_mut();
+            batt.charge_type = 15;
+            batt.wired_vbus_mv = 8953;
+            batt.ui_soc = 89;
+            batt.vbat_mv = 4482;
+            batt.ibat_ma = 1201;
+            batt.batt_temp = 431;
+            batt.discharging = false;
+            *cap_c = 9100;
+            *eng = false;
+            *cap_v = true;
+        }
+        let (cv0, _) = ctl.test_set_cv_only();
+        assert!(!cv0, "89% plug-in at 4482mV (<stop 4530) must defer CV_ONLY");
+        assert!(ctl.test_high_soc_ramp());
+        let init_t = ctl.test_set_initial_target(1000);
+        assert_eq!(init_t, 1201, "high_soc_ramp initial target follows real ibat (floor 1200)");
+
+        // Simulate engaged gentle ramp: below eff.warn (4482mV) coarse step is capped at +100mA (not +500mA).
+        {
+            let (_batt, _pid, _gauge, _tgt_c, _cap_c, _last_ct, eng, _cap_v) = ctl.test_state_mut();
+            *eng = true;
+        }
+        let mut g_hs = GaugeTracker::default();
+        let mut pid_hs = PidState::default();
+        g_hs.update_sample(CellMv(4480), CellMa(1200), CellSeries::S2, true, 1000);
+        g_hs.update_sample(CellMv(4482), CellMa(1201), CellSeries::S2, true, 2000);
+        let o_hs = pid_hs.step_with_ctx(
+            &cfg,
+            &eff15,
+            &g_hs,
+            15,
+            2,
+            4482,
+            1201,
+            89,
+            false,
+            true,
+            false,
+            9100,
+            9100,
+            1000,
+            0,
+            1201,
+            1201,
+            PidStepContext::default(),
+        );
+        assert_eq!(
+            o_hs.target_current, 1301,
+            "high-SOC deferred ramp below warn must step gently by +100mA (not +500mA)"
+        );
+
+        // Once vbat reaches eff.stop (4530mV), set_cv_only latches CV_ONLY and clears high_soc_ramp.
+        {
+            let (batt, _pid, _gauge, tgt_c, _cap_c, _last_ct, _eng, _cap_v) = ctl.test_state_mut();
+            batt.vbat_mv = 4530;
+            batt.ibat_ma = 2300;
+            *tgt_c = 2350;
+        }
+        let (cv1, tgt1) = ctl.test_set_cv_only();
+        assert!(cv1, "high_soc_ramp must latch CV_ONLY at eff.stop (4530mV)");
+        assert!(!ctl.test_high_soc_ramp());
+        assert_eq!(tgt1, 2300);
+
+        // Guard A: fresh plug-in at soc=89 with vbat already >= eff.stop (4535mV) latches CV_ONLY immediately.
+        let mut ctl_hi = Controller::new(env.clone());
+        ctl_hi.test_disarm_cleanup();
+        {
+            let (batt, _pid, _gauge, _tgt_c, cap_c, _last_ct, eng, cap_v) = ctl_hi.test_state_mut();
+            batt.charge_type = 15;
+            batt.wired_vbus_mv = 9050;
+            batt.ui_soc = 89;
+            batt.vbat_mv = 4535;
+            batt.ibat_ma = 1500;
+            *cap_c = 9100;
+            *eng = false;
+            *cap_v = true;
+        }
+        let (cv_hi, _) = ctl_hi.test_set_cv_only();
+        assert!(cv_hi, "high-SOC plug-in already >= stop must latch CV_ONLY immediately");
+        assert!(!ctl_hi.test_high_soc_ramp());
+
+        // Guard B: already-engaged session crossing soc=85 at low vbat (4482mV) still latches CV_ONLY immediately.
+        let mut ctl_eng = Controller::new(env.clone());
+        ctl_eng.test_disarm_cleanup();
+        {
+            let (batt, _pid, _gauge, tgt_c, cap_c, _last_ct, eng, cap_v) = ctl_eng.test_state_mut();
+            batt.charge_type = 15;
+            batt.wired_vbus_mv = 9050;
+            batt.ui_soc = 85;
+            batt.vbat_mv = 4482;
+            batt.ibat_ma = 2600;
+            *tgt_c = 2600;
+            *cap_c = 9100;
+            *eng = true;
+            *cap_v = true;
+        }
+        let (cv_eng, _) = ctl_eng.test_set_cv_only();
+        assert!(cv_eng, "already-engaged session crossing 85% must latch CV_ONLY immediately");
+        assert!(!ctl_eng.test_high_soc_ramp());
+        let _ = fs::remove_dir_all(&base);
+
+        // ---- Replay #3: OP13 100W 180s throttle plateau at 4510..4535mV (cvchg-run-1797763407) ----
+        // Previously missed all 75s because `vbat < 4560 - 50 (4510)` missed `4510..4535mV` by 1mV.
+        let mut pk = SustainedPeakTracker::default();
+        pk.observe(BusMa(9100));
+        pk.observe(BusMa(9100));
+        assert_eq!(pk.peak_ibus, BusMa(9100));
+        let mut tr_hits = 0u32;
+        for &vbat in &[4510_i64, 4511, 4521, 4535] {
+            let vbat_ok = vbat <= eff15.setpoint - cfg.timer_reset_vbat_margin;
+            let throttle_ok = eval_timer_reset_throttle(
+                BusMa(9100),
+                BusMa(9100),
+                BusMa(9100),
+                pk.peak_ibus,
+                BusMa(7312),
+            );
+            assert!(vbat_ok && throttle_ok, "must qualify for TIMER_RESET at vbat={}", vbat);
+            tr_hits += 1;
+        }
+        assert!(tr_hits >= 3, "3-tick debounce must trigger on 4510..4535mV plateau");
+        // Above 4535mV (close to natural CV setpoint 4560mV), Timer Reset stays suppressed.
+        assert!(
+            !(4536 <= eff15.setpoint - cfg.timer_reset_vbat_margin),
+            "4536mV must remain suppressed to protect CV tail"
+        );
     }
 }

@@ -594,6 +594,13 @@ pub fn cmd_status(env: &SysEnv) -> String {
         policy.pps_no_ladder_clamp.0
     ));
     out.push_str(&format!("POLICY_PPS_VALIDATE_MAX_MV={}\n", pps_validate_max));
+    out.push_str(&format!("POLICY_CAP_MAX={}\n", policy.cap_max.0));
+    out.push_str(&format!("POLICY_UFCS_MAX_W={}\n", policy.ufcs_max_w()));
+    out.push_str(&format!("POLICY_SVOOC_MAX_W={}\n", policy.vooc_max_w));
+    out.push_str(&format!(
+        "POLICY_UFCS_LT_SVOOC={}\n",
+        u8::from(policy.ufcs_below_svooc())
+    ));
     out.push_str(&format!("POLICY_PPS_CAP_MAX={}\n", policy.pps_cap_max.0));
     out.push_str(&format!("POLICY_WARM_TARGET={}\n", policy_warm_target.0));
     out.push_str(&format!("POLICY_OVER_HIGH={}\n", policy_over_high.0));

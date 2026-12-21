@@ -8,6 +8,22 @@ ui_print "- 恒压充电模块 ${_ver} Rust 统一多机型版"
 [ -n "$_model" ] && ui_print "- 当前设备: ${_model} | 内核: ${_krel:-unknown}"
 ui_print "- 支持 UFCS、PPS 自适应功率恒压充电加速，闭环温控，旁路让渡，多 KMI 内核钩子与曲线记录"
 
+set_perm_recursive "$MODPATH/bin" 0 0 0755 0755
+
+# 非欧加 oplus_chg_v2 平台刷入期硬拦截（避免误刷至华为/小米/vivo 等不兼容机型）
+if [ -x "$MODPATH/bin/cvchg" ]; then
+    if ! _plat_msg=$(MODDIR="$MODPATH" "$MODPATH/bin/cvchg" check-platform 2>&1); then
+        ui_print "! 错误: 当前设备不支持恒压充电模块 (cvchg)"
+        ui_print "! 原因: ${_plat_msg:-未检测到 oplus_chg_v2 充电投票框架}"
+        ui_print "! 说明: 仅支持搭载 oplus_chg_v2 驱动的 OPPO / 一加 / 真我 (realme) 机型"
+        abort "! 已中止安装：不兼容的充电平台"
+    fi
+    [ -n "$_plat_msg" ] && ui_print "- 平台校验通过: ${_plat_msg}"
+elif [ ! -d /proc/oplus-votable ]; then
+    ui_print "! 错误: 未检测到 /proc/oplus-votable，仅支持 OPPO / 一加 / 真我 (oplus_chg_v2) 机型"
+    abort "! 已中止安装：不兼容的充电平台"
+fi
+
 _kept_conf=0
 _modpath_norm=${MODPATH%/}
 if [ -n "$_modpath_norm" ] && [ "$_modpath_norm" != "/data/adb/modules/cvchg" ]; then
@@ -39,7 +55,6 @@ if [ -n "$_modpath_norm" ] && [ "$_modpath_norm" != "/data/adb/modules/cvchg" ];
     fi
 fi
 
-set_perm_recursive "$MODPATH/bin" 0 0 0755 0755
 [ -f "$MODPATH/bin/cvchg.ko" ] && set_perm "$MODPATH/bin/cvchg.ko" 0 0 0644
 if [ -d "$MODPATH/bin/ko" ]; then
     set_perm_recursive "$MODPATH/bin/ko" 0 0 0755 0644

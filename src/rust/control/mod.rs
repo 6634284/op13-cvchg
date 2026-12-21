@@ -38,14 +38,17 @@ pub use pid::{
     PPS_PRE_WARN_MARGIN_MV,
 };
 #[cfg(test)]
-pub use pid::{compute_pps_envelope, HIGH_R_COARSE_CAP_MA, PPS_HOLD_MAX_MS, PPS_RAMP_SETTLE_MS};
+pub use pid::{
+    compute_pps_envelope, HIGH_R_COARSE_CAP_MA, HIGH_SOC_GENTLE_COARSE_CAP_MA, PPS_HOLD_MAX_MS,
+    PPS_RAMP_SETTLE_MS,
+};
 pub use thermal::ThermalState;
 #[cfg(test)]
 pub use thermal::thermal_anti_windup_margin;
 pub use thresholds::{
     compute_eff_thresholds_full, effective_temp_bounds, eval_timer_reset_throttle, file_meta_sig,
     high_v_mv, is_ladder_available, need_ladder_hook, parse_warm_stat, read_effective_temp_bounds,
-    read_kernel_safety_shadow, should_conservative_engage, EffThresholds, FullTermOutcome,
+    read_kernel_safety, should_conservative_engage, EffThresholds, FullTermOutcome,
     FullTermTracker, KernelSafetyShadowTracker, SustainedPeakTracker, TempBounds,
 };
 #[cfg(test)]
@@ -241,6 +244,7 @@ pub(crate) struct Controller {
     cap_logged: i64,
     cv_only: bool,
     cv_unlock_hits: i64,
+    high_soc_ramp: bool,
     failsafe_hits: i64,
     failsafe_latched: bool,
     failsafe_since_ms: u64,
@@ -361,6 +365,7 @@ impl Controller {
             cap_logged: 0,
             cv_only: false,
             cv_unlock_hits: 0,
+            high_soc_ramp: false,
             failsafe_hits: 0,
             failsafe_latched: false,
             failsafe_since_ms: 0,
@@ -563,12 +568,13 @@ impl Controller {
             | (u8::from(self.cfg.vooc_enable != self.vooc_boot) << 1)
             | (u8::from(self.cfg.pps_enable != self.pps_boot) << 2);
 
+        let reported_target = if self.engaged { self.target_current } else { 0 };
         let sig = format!(
             "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
             phase,
             u8::from(self.engaged),
             u8::from(self.cv_only),
-            self.target_current,
+            reported_target,
             ceil_v,
             pred_v,
             self.timer_reset_count,
@@ -585,7 +591,7 @@ impl Controller {
             phase,
             u8::from(self.engaged),
             u8::from(self.cv_only),
-            self.target_current,
+            reported_target,
             ceil_v,
             pred_v,
             self.timer_reset_count,
@@ -1081,6 +1087,7 @@ impl Controller {
         self.engaged = false;
         self.cv_only = false;
         self.cv_unlock_hits = 0;
+        self.high_soc_ramp = false;
         self.full_term.reset();
         self.drop_lo_since_ms = 0;
         self.pid.reset_for_proto_switch(0);
@@ -1265,7 +1272,30 @@ impl Controller {
             }
             return;
         }
-        if self.batt.ui_soc >= self.cfg.soc_cv_only || self.batt.vbat_mv >= self.eff.vbat_cv_only {
+        if self.batt.vbat_mv >= self.eff.vbat_cv_only {
+            self.high_soc_ramp = false;
+        } else if self.batt.ui_soc >= self.cfg.soc_cv_only {
+            if !self.engaged && self.batt.vbat_mv < self.eff.stop {
+                if !self.high_soc_ramp {
+                    self.high_soc_ramp = true;
+                    log_line(&format!(
+                        "HIGH_SOC_GENTLE_RAMP soc={} vbat={} < stop={} -> defer CV_ONLY until stop zone",
+                        self.batt.ui_soc, self.batt.vbat_mv, self.eff.stop
+                    ));
+                }
+                return;
+            }
+            if self.high_soc_ramp {
+                if self.batt.vbat_mv < self.eff.stop {
+                    return;
+                }
+                self.high_soc_ramp = false;
+            }
+        } else {
+            self.high_soc_ramp = false;
+            return;
+        }
+        {
             self.cv_only = true;
             self.pid.soft_cap_ma = None;
             self.pid.soft_cap_stable_hits = 0;
@@ -1347,7 +1377,11 @@ impl Controller {
             self.target_current = 0;
         }
         if !self.cv_only {
-            if self.batt.charge_type == 8 {
+            if self.high_soc_ramp {
+                if self.target_current < 1200 {
+                    self.target_current = 1200;
+                }
+            } else if self.batt.charge_type == 8 {
                 // Relative PPS high-voltage initial gate: `eff.setpoint - 250` (4300mV on OP13, 4210mV on OP12).
                 if self.batt.vbat_mv >= self.eff.setpoint - 250 || self.batt.ui_soc >= 75 {
                     let pps_init = (ibat_ibus + 500).clamp(1200, 2000);
@@ -1362,6 +1396,9 @@ impl Controller {
             }
         } else if self.target_current < 300 && self.batt.vbat_mv < self.eff.setpoint {
             self.target_current = 300;
+        }
+        if let Some(ks) = read_kernel_safety(&self.env, self.batt.charge_type).vote {
+            self.target_current = self.target_current.min(ks.limit.0.max(0));
         }
         self.target_current = self
             .target_current
@@ -1404,6 +1441,7 @@ impl Controller {
         ));
         self.last_chgtype = next;
         self.drop_lo_since_ms = 0;
+        self.high_soc_ramp = false;
         self.last_written_ma = -1;
         self.last_win_voter = None;
         self.pid.reset_for_proto_switch(now);
@@ -1589,17 +1627,18 @@ impl Controller {
         true
     }
 
-    fn observe_kernel_safety_shadow(&mut self) {
+    fn observe_kernel_safety(&mut self) -> Option<BusMa> {
         if !self.engaged || !self.caps.supports_proto(self.batt.charge_type) {
-            return;
+            return None;
         }
-        let res = read_kernel_safety_shadow(&self.env, self.batt.charge_type);
+        let res = read_kernel_safety(&self.env, self.batt.charge_type);
         for line in self
             .safety_shadow
             .observe(self.batt.charge_type, &res, BusMa(self.target_current))
         {
             log_line(&line);
         }
+        res.vote.map(|v| BusMa(v.limit.0.max(0)))
     }
 
     fn cleanup(&mut self) {
@@ -2542,8 +2581,8 @@ impl Controller {
                 self.sync_kernel_hooks();
             }
 
-            // Shadow-only observation of OEM hardware/connector thermal safety voters
-            self.observe_kernel_safety_shadow();
+            // Active OEM hardware/connector thermal safety voters (promoted from shadow soak to Stage B)
+            let kernel_safety = self.observe_kernel_safety();
 
             self.set_cv_only();
             if self.batt.vbat_mv >= self.eff.warn {
@@ -2583,7 +2622,7 @@ impl Controller {
                 && !self.batt.discharging
                 && self.batt.charge_type == 15
                 && self.v_high_ok()
-                && self.batt.vbat_mv < self.eff.setpoint - self.cfg.timer_reset_vbat_margin
+                && self.batt.vbat_mv <= self.eff.setpoint - self.cfg.timer_reset_vbat_margin
                 && self.batt.ui_soc < self.cfg.timer_reset_soc
                 && self.timer_reset_count < self.cfg.timer_reset_max
                 && self.batt.batt_temp < tb.engage_max.0 - 20
@@ -2642,11 +2681,15 @@ impl Controller {
                         cap: Some(BusMa(self.cap_current.max(300))),
                         thermal: Some(BusMa(self.ceiling.max(300))),
                         pps_env: None,
-                        kernel_safety: None,
+                        kernel_safety,
                     },
                     BusMa(self.last_written_ma),
                 );
-                self.target_current = dec.target.0.max(300).min(self.cap_current.max(300));
+                self.target_current = if dec.win_voter == VoteSource::KernelSafety {
+                    dec.target.0.max(0)
+                } else {
+                    dec.target.0.max(300).min(self.cap_current.max(300))
+                };
                 if !self.write_current(self.target_current, false) {
                     continue;
                 }
@@ -2757,6 +2800,19 @@ impl Controller {
                 FullTermOutcome::None => {}
             }
 
+            if let Some(ks) = kernel_safety {
+                if self.target_current > ks.0 {
+                    self.target_current = ks.0.min(self.ceiling);
+                    if !self.write_current(self.target_current, false) {
+                        continue;
+                    }
+                    self.note_win_voter(
+                        VoteSource::KernelSafety,
+                        BusMa(self.target_current),
+                        true,
+                    );
+                }
+            }
             if self.target_current > self.ceiling {
                 self.target_current = self.ceiling;
                 if !self.write_current(self.target_current, false) {
@@ -2796,11 +2852,15 @@ impl Controller {
                         cap: Some(BusMa(self.cap_current.max(300))),
                         thermal: Some(BusMa(self.ceiling.max(300))),
                         pps_env: None,
-                        kernel_safety: None,
+                        kernel_safety,
                     },
                     BusMa(self.last_written_ma),
                 );
-                self.target_current = dec.target.0.max(300);
+                self.target_current = if dec.win_voter == VoteSource::KernelSafety {
+                    dec.target.0.max(0)
+                } else {
+                    dec.target.0.max(300)
+                };
                 self.pid
                     .latch_overvolt_soft_cap(BusMa(self.target_current), self.cv_only);
                 if !self.write_current(self.target_current, false) {
@@ -2832,6 +2892,7 @@ impl Controller {
                 self.policy.cell_series.as_u8(),
                 self.batt.vbat_mv,
                 v_high,
+                self.batt.led_on,
             );
 
             let pps_env = compute_pps_envelope_with_ctx(
@@ -2873,6 +2934,7 @@ impl Controller {
                 PidStepContext {
                     led_on: self.batt.led_on,
                     cool_mode,
+                    kernel_safety,
                 },
             );
             if !was_ir_hold && self.pid.ir_drop_hold {
@@ -2960,6 +3022,22 @@ impl Controller {
     pub(crate) fn test_set_cv_only(&mut self) -> (bool, i64) {
         self.set_cv_only();
         (self.cv_only, self.target_current)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_set_initial_target(&mut self, now_t: u64) -> i64 {
+        self.set_initial_target(now_t);
+        self.target_current
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_high_soc_ramp(&self) -> bool {
+        self.high_soc_ramp
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_write_state_file(&mut self) {
+        self.write_state_file();
     }
 
     #[cfg(test)]

@@ -10,7 +10,8 @@ use std::process::Command;
 
 use crate::sys::{
     cvchg_loaded, find_cmd, find_shell_back_tz, get_device_model, parse_i64_strict,
-    read_battery_log, read_full, read_trimmed, write_atomic, SysEnv, UFCS_CAP_MAX, VOT_NODES,
+    read_battery_log, read_device_power_w, read_full, read_trimmed, read_ufcs_hw_max_ma,
+    write_atomic, SysEnv, VOT_NODES,
 };
 use crate::units::{BusMa, CellMv, CellSeries, Temp01C};
 
@@ -188,6 +189,8 @@ pub struct DeviceProfile {
     pub failsafe_mv: i64,
     pub cap_max_ma: i64,
     pub pps_cap_max_ma: i64,
+    /// Stock DTBO SVOOC max power rating (W), used to detect devices whose native UFCS cap is lower than SVOOC.
+    pub vooc_max_w: i64,
     /// Stock DTBO OVER_HIGH threshold (0.1°C): `500` on MT6993 (Dimensity 9500), `510` otherwise.
     pub over_high_temp_01c: i64,
     pub calibrated: bool,
@@ -220,34 +223,37 @@ macro_rules! dev_profile {
     (
         $model:expr, $name:expr, $soc:expr, $series:expr,
         fv: $fv:expr, sp: $sp:expr, pps_sp: $pps_sp:expr, pps_clamp: $pps_clamp:expr,
-        vmax: $vmax:expr, hred: $hred:expr, fs: $fs:expr, pps_cap: $pps_cap:expr,
-        cal: $cal:expr
+        vmax: $vmax:expr, hred: $hred:expr, fs: $fs:expr, ufcs_cap: $ufcs_cap:expr,
+        pps_cap: $pps_cap:expr, vooc_w: $vooc_w:expr, cal: $cal:expr
     ) => {
         dev_profile!(
             $model, $name, $soc, $series,
             fv: $fv, sp: $sp, pps_sp: $pps_sp, pps_clamp: $pps_clamp,
             ufcs_clamp: $pps_clamp, vmax: $vmax, hred: $hred, fs: $fs,
-            pps_cap: $pps_cap, over_high: 510, cal: $cal
+            ufcs_cap: $ufcs_cap, pps_cap: $pps_cap, vooc_w: $vooc_w,
+            over_high: 510, cal: $cal
         )
     };
     (
         $model:expr, $name:expr, $soc:expr, $series:expr,
         fv: $fv:expr, sp: $sp:expr, pps_sp: $pps_sp:expr, pps_clamp: $pps_clamp:expr,
-        vmax: $vmax:expr, hred: $hred:expr, fs: $fs:expr, pps_cap: $pps_cap:expr,
-        over_high: $over_high:expr, cal: $cal:expr
+        vmax: $vmax:expr, hred: $hred:expr, fs: $fs:expr, ufcs_cap: $ufcs_cap:expr,
+        pps_cap: $pps_cap:expr, vooc_w: $vooc_w:expr, over_high: $over_high:expr, cal: $cal:expr
     ) => {
         dev_profile!(
             $model, $name, $soc, $series,
             fv: $fv, sp: $sp, pps_sp: $pps_sp, pps_clamp: $pps_clamp,
             ufcs_clamp: $pps_clamp, vmax: $vmax, hred: $hred, fs: $fs,
-            pps_cap: $pps_cap, over_high: $over_high, cal: $cal
+            ufcs_cap: $ufcs_cap, pps_cap: $pps_cap, vooc_w: $vooc_w,
+            over_high: $over_high, cal: $cal
         )
     };
     (
         $model:expr, $name:expr, $soc:expr, $series:expr,
         fv: $fv:expr, sp: $sp:expr, pps_sp: $pps_sp:expr, pps_clamp: $pps_clamp:expr,
         ufcs_clamp: $ufcs_clamp:expr, vmax: $vmax:expr, hred: $hred:expr, fs: $fs:expr,
-        pps_cap: $pps_cap:expr, over_high: $over_high:expr, cal: $cal:expr
+        ufcs_cap: $ufcs_cap:expr, pps_cap: $pps_cap:expr, vooc_w: $vooc_w:expr,
+        over_high: $over_high:expr, cal: $cal:expr
     ) => {
         DeviceProfile {
             model: $model,
@@ -262,8 +268,9 @@ macro_rules! dev_profile {
             volt_max_mv: $vmax,
             hard_red_mv: $hred,
             failsafe_mv: $fs,
-            cap_max_ma: UFCS_CAP_MAX,
+            cap_max_ma: $ufcs_cap,
             pps_cap_max_ma: $pps_cap,
+            vooc_max_w: $vooc_w,
             over_high_temp_01c: $over_high,
             calibrated: $cal,
         }
@@ -271,82 +278,82 @@ macro_rules! dev_profile {
 }
 
 /// Hardware-calibrated Oplus device profiles backed by DTBO (`oplus,batt_num`, `ufcs_full_*`,
-/// `pps_full_*`, `pps_charge_third_strategy`) and `oplus_chg_v2.ko` 4-hook verification
-/// (32 Qualcomm + 22 MediaTek Dimensity 9300–9600 = 54 audited hardware models, 59 SKUs total).
-/// All 54 audited Qualcomm and MediaTek Oplus models vote in 11V-bus IBUS mA (1:1).
+/// `pps_full_*`, `pps_charge_third_strategy`, `oplus,curr_max_ma`, `oplus,vooc_power_max_w`) and
+/// `oplus_chg_v2.ko` 4-hook verification (32 Qualcomm + 22 MediaTek Dimensity 9300–9600 = 54 audited
+/// hardware models, 59 SKUs total). All 54 audited models vote in 11V-bus IBUS mA (1:1).
 pub const BUILTIN_PROFILES: &[DeviceProfile] = &[
     // ---- Android 15 / Linux 6.6 — Qualcomm SM8750 (Sun) ----
-    dev_profile!("PJZ110",  "OnePlus 13",              SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, pps_cap: 5000, cal: true),
-    dev_profile!("CPH2653", "OnePlus 13 (Global)",     SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, pps_cap: 5000, cal: true),
-    dev_profile!("CPH2655", "OnePlus 13 (NA)",         SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, pps_cap: 5000, cal: true),
-    dev_profile!("PKR110",  "OnePlus Ace 5 Pro",       SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, pps_cap: 3000, cal: true),
-    dev_profile!("PLQ110",  "OnePlus Ace 6",           SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, pps_cap: 5000, cal: true),
-    dev_profile!("PKX110",  "OnePlus 13T",             SocVendor::Qcom, 1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4480, vmax: 4555, hred: 4560, fs: 4565, pps_cap: 5000, cal: true),
-    dev_profile!("PKJ110",  "OPPO Find X8 Ultra",      SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, pps_cap: 5000, cal: true),
-    dev_profile!("PKU110",  "OPPO Find X8 Ultra Sat",  SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, pps_cap: 5000, cal: true),
-    dev_profile!("PKH110",  "OPPO Find N5",            SocVendor::Qcom, 2, fv: 4520, sp: 4520, pps_sp: 4510, pps_clamp: 4500, vmax: 4525, hred: 4530, fs: 4540, pps_cap: 5000, cal: true),
-    dev_profile!("PKH120",  "OPPO Find N5 Sat",        SocVendor::Qcom, 2, fv: 4520, sp: 4520, pps_sp: 4510, pps_clamp: 4500, vmax: 4525, hred: 4530, fs: 4540, pps_cap: 5000, cal: true),
-    dev_profile!("OPD2409", "OPPO Pad 4 Pro",          SocVendor::Qcom, 1, fv: 4485, sp: 4485, pps_sp: 4475, pps_clamp: 4450, vmax: 4490, hred: 4495, fs: 4505, pps_cap: 5000, cal: true),
-    dev_profile!("OPD2413", "OnePlus Pad 2 Pro",       SocVendor::Qcom, 1, fv: 4485, sp: 4485, pps_sp: 4475, pps_clamp: 4450, vmax: 4490, hred: 4495, fs: 4505, pps_cap: 5000, cal: true),
-    dev_profile!("RMX5010", "realme GT7 Pro",          SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, pps_cap: 5000, cal: true),
-    dev_profile!("RMX5090", "realme GT7 Pro Racing",   SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, pps_cap: 5000, cal: true),
-    dev_profile!("RMX6699", "realme GT8",              SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, pps_cap: 5000, cal: true),
+    dev_profile!("PJZ110",  "OnePlus 13",              SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, ufcs_cap: 9100,  pps_cap: 5000, vooc_w: 100, cal: true),
+    dev_profile!("CPH2653", "OnePlus 13 (Global)",     SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, ufcs_cap: 9100,  pps_cap: 5000, vooc_w: 100, cal: true),
+    dev_profile!("CPH2655", "OnePlus 13 (NA)",         SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, ufcs_cap: 9100,  pps_cap: 5000, vooc_w: 100, cal: true),
+    dev_profile!("PKR110",  "OnePlus Ace 5 Pro",       SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, ufcs_cap: 9100,  pps_cap: 3000, vooc_w: 100, cal: true),
+    dev_profile!("PLQ110",  "OnePlus Ace 6",           SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, ufcs_cap: 10950, pps_cap: 5000, vooc_w: 120, cal: true),
+    dev_profile!("PKX110",  "OnePlus 13T",             SocVendor::Qcom, 1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4480, vmax: 4555, hred: 4560, fs: 4565, ufcs_cap: 7300,  pps_cap: 5000, vooc_w: 80,  cal: true),
+    dev_profile!("PKJ110",  "OPPO Find X8 Ultra",      SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, ufcs_cap: 9100,  pps_cap: 5000, vooc_w: 100, cal: true),
+    dev_profile!("PKU110",  "OPPO Find X8 Ultra Sat",  SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, ufcs_cap: 9100,  pps_cap: 5000, vooc_w: 100, cal: true),
+    dev_profile!("PKH110",  "OPPO Find N5",            SocVendor::Qcom, 2, fv: 4520, sp: 4520, pps_sp: 4510, pps_clamp: 4500, vmax: 4525, hred: 4530, fs: 4540, ufcs_cap: 3000,  pps_cap: 5000, vooc_w: 80,  cal: true),
+    dev_profile!("PKH120",  "OPPO Find N5 Sat",        SocVendor::Qcom, 2, fv: 4520, sp: 4520, pps_sp: 4510, pps_clamp: 4500, vmax: 4525, hred: 4530, fs: 4540, ufcs_cap: 3000,  pps_cap: 5000, vooc_w: 80,  cal: true),
+    dev_profile!("OPD2409", "OPPO Pad 4 Pro",          SocVendor::Qcom, 1, fv: 4485, sp: 4485, pps_sp: 4475, pps_clamp: 4450, vmax: 4490, hred: 4495, fs: 4505, ufcs_cap: 4000,  pps_cap: 5000, vooc_w: 67,  cal: true),
+    dev_profile!("OPD2413", "OnePlus Pad 2 Pro",       SocVendor::Qcom, 1, fv: 4485, sp: 4485, pps_sp: 4475, pps_clamp: 4450, vmax: 4490, hred: 4495, fs: 4505, ufcs_cap: 4000,  pps_cap: 5000, vooc_w: 67,  cal: true),
+    dev_profile!("RMX5010", "realme GT7 Pro",          SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, ufcs_cap: 10900, pps_cap: 5000, vooc_w: 120, cal: true),
+    dev_profile!("RMX5090", "realme GT7 Pro Racing",   SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, ufcs_cap: 10900, pps_cap: 5000, vooc_w: 120, cal: true),
+    dev_profile!("RMX6699", "realme GT8",              SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, ufcs_cap: 9100,  pps_cap: 5000, vooc_w: 100, cal: true),
 
     // ---- Android 15 / Linux 6.6 — MediaTek MT6991 (Dimensity 9400 / 9400+ / 9500s) ----
-    dev_profile!("PKB110",  "OPPO Find X8",            SocVendor::Mtk,  1, fv: 4500, sp: 4500, pps_sp: 4490, pps_clamp: 4480, vmax: 4505, hred: 4510, fs: 4520, pps_cap: 5000, cal: true),
-    dev_profile!("PKC110",  "OPPO Find X8 Pro",        SocVendor::Mtk,  1, fv: 4500, sp: 4500, pps_sp: 4490, pps_clamp: 4480, vmax: 4505, hred: 4510, fs: 4520, pps_cap: 5000, cal: true),
-    dev_profile!("PKC130",  "OPPO Find X8 Pro Sat",    SocVendor::Mtk,  1, fv: 4500, sp: 4500, pps_sp: 4490, pps_clamp: 4480, vmax: 4505, hred: 4510, fs: 4520, pps_cap: 5000, cal: true),
-    dev_profile!("PKT110",  "OPPO Find X8s",           SocVendor::Mtk,  1, fv: 4540, sp: 4540, pps_sp: 4530, pps_clamp: 4480, vmax: 4545, hred: 4550, fs: 4560, pps_cap: 5000, cal: true),
-    dev_profile!("PLB110",  "OPPO Find X8s+",          SocVendor::Mtk,  1, fv: 4540, sp: 4540, pps_sp: 4530, pps_clamp: 4480, vmax: 4545, hred: 4550, fs: 4560, pps_cap: 5000, cal: true),
-    dev_profile!("PLC110",  "OnePlus Ace 5 Ultra",     SocVendor::Mtk,  2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, pps_cap: 3000, cal: true),
-    dev_profile!("RMX6688", "realme GT7",              SocVendor::Mtk,  1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4480, vmax: 4555, hred: 4560, fs: 4565, pps_cap: 5000, cal: true),
-    dev_profile!("OPD2506", "OPPO Pad 5",              SocVendor::Mtk,  1, fv: 4540, sp: 4540, pps_sp: 4530, pps_clamp: 4470, vmax: 4545, hred: 4550, fs: 4560, pps_cap: 5000, cal: true),
-    dev_profile!("OPD2601", "OPPO Pad 6",              SocVendor::Mtk,  1, fv: 4540, sp: 4540, pps_sp: 4530, pps_clamp: 4470, vmax: 4545, hred: 4550, fs: 4560, pps_cap: 5000, cal: true),
-    dev_profile!("PMG110",  "OPPO K15 Pro+",           SocVendor::Mtk,  1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4480, vmax: 4555, hred: 4560, fs: 4565, pps_cap: 5000, cal: true),
-    dev_profile!("PMH110",  "OPPO K15 Pro",            SocVendor::Mtk,  1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4480, vmax: 4555, hred: 4560, fs: 4565, pps_cap: 5000, cal: true),
-    dev_profile!("PNA110",  "OPPO Find X10 E",         SocVendor::Mtk,  1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4530, vmax: 4555, hred: 4560, fs: 4565, pps_cap: 5000, cal: true),
+    dev_profile!("PKB110",  "OPPO Find X8",            SocVendor::Mtk,  1, fv: 4500, sp: 4500, pps_sp: 4490, pps_clamp: 4480, vmax: 4505, hred: 4510, fs: 4520, ufcs_cap: 4000,  pps_cap: 5000, vooc_w: 80,  cal: true),
+    dev_profile!("PKC110",  "OPPO Find X8 Pro",        SocVendor::Mtk,  1, fv: 4500, sp: 4500, pps_sp: 4490, pps_clamp: 4480, vmax: 4505, hred: 4510, fs: 4520, ufcs_cap: 4000,  pps_cap: 5000, vooc_w: 80,  cal: true),
+    dev_profile!("PKC130",  "OPPO Find X8 Pro Sat",    SocVendor::Mtk,  1, fv: 4500, sp: 4500, pps_sp: 4490, pps_clamp: 4480, vmax: 4505, hred: 4510, fs: 4520, ufcs_cap: 4000,  pps_cap: 5000, vooc_w: 80,  cal: true),
+    dev_profile!("PKT110",  "OPPO Find X8s",           SocVendor::Mtk,  1, fv: 4540, sp: 4540, pps_sp: 4530, pps_clamp: 4480, vmax: 4545, hred: 4550, fs: 4560, ufcs_cap: 7300,  pps_cap: 5000, vooc_w: 80,  cal: true),
+    dev_profile!("PLB110",  "OPPO Find X8s+",          SocVendor::Mtk,  1, fv: 4540, sp: 4540, pps_sp: 4530, pps_clamp: 4480, vmax: 4545, hred: 4550, fs: 4560, ufcs_cap: 7300,  pps_cap: 5000, vooc_w: 80,  cal: true),
+    dev_profile!("PLC110",  "OnePlus Ace 5 Ultra",     SocVendor::Mtk,  2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, ufcs_cap: 9100,  pps_cap: 3000, vooc_w: 100, cal: true),
+    dev_profile!("RMX6688", "realme GT7",              SocVendor::Mtk,  1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4480, vmax: 4555, hred: 4560, fs: 4565, ufcs_cap: 9100,  pps_cap: 5000, vooc_w: 100, cal: true),
+    dev_profile!("OPD2506", "OPPO Pad 5",              SocVendor::Mtk,  1, fv: 4540, sp: 4540, pps_sp: 4530, pps_clamp: 4470, vmax: 4545, hred: 4550, fs: 4560, ufcs_cap: 6100,  pps_cap: 5000, vooc_w: 67,  cal: true),
+    dev_profile!("OPD2601", "OPPO Pad 6",              SocVendor::Mtk,  1, fv: 4540, sp: 4540, pps_sp: 4530, pps_clamp: 4470, vmax: 4545, hred: 4550, fs: 4560, ufcs_cap: 6100,  pps_cap: 5000, vooc_w: 67,  cal: true),
+    dev_profile!("PMG110",  "OPPO K15 Pro+",           SocVendor::Mtk,  1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4480, vmax: 4555, hred: 4560, fs: 4565, ufcs_cap: 9100,  pps_cap: 5000, vooc_w: 100, cal: true),
+    dev_profile!("PMH110",  "OPPO K15 Pro",            SocVendor::Mtk,  1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4480, vmax: 4555, hred: 4560, fs: 4565, ufcs_cap: 7300,  pps_cap: 5000, vooc_w: 80,  cal: true),
+    dev_profile!("PNA110",  "OPPO Find X10 E",         SocVendor::Mtk,  1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4530, vmax: 4555, hred: 4560, fs: 4565, ufcs_cap: 7300,  pps_cap: 5000, vooc_w: 80,  cal: true),
 
     // ---- Android 16/17 / Linux 6.12 — Qualcomm SM8850 (Canoe) ----
-    dev_profile!("PLK110",  "OnePlus 15",              SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, pps_cap: 5000, cal: true),
-    dev_profile!("CPH2745", "OnePlus 15 (Global)",     SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, pps_cap: 5000, cal: true),
-    dev_profile!("CPH2747", "OnePlus 15 (NA)",         SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, pps_cap: 5000, cal: true),
-    dev_profile!("PLZ110",  "OnePlus 15T",             SocVendor::Qcom, 1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4530, vmax: 4555, hred: 4560, fs: 4565, pps_cap: 5000, cal: true),
-    dev_profile!("PLP110",  "OPPO Find N6",            SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4500, vmax: 4565, hred: 4570, fs: 4575, pps_cap: 5000, cal: true),
-    dev_profile!("PLP120",  "OPPO Find N6 Sat",        SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4500, vmax: 4565, hred: 4570, fs: 4575, pps_cap: 5000, cal: true),
-    dev_profile!("PMA110",  "OPPO Canoe 1S (PMA110)",  SocVendor::Qcom, 1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4530, vmax: 4555, hred: 4560, fs: 4565, pps_cap: 5000, cal: true),
-    dev_profile!("PMA120",  "OPPO Canoe 1S (PMA120)",  SocVendor::Qcom, 1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4530, vmax: 4555, hred: 4560, fs: 4565, pps_cap: 5000, cal: true),
-    dev_profile!("PMS110",  "Oplus Canoe 9000 (PMS)",  SocVendor::Qcom, 1, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4550, vmax: 4565, hred: 4570, fs: 4575, pps_cap: 5000, cal: true),
-    dev_profile!("PYF110",  "Oplus Canoe 9000 (PYF)",  SocVendor::Qcom, 1, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4550, vmax: 4565, hred: 4570, fs: 4575, pps_cap: 5000, cal: true),
-    dev_profile!("OPD2511", "OPPO Pad 5 Pro",          SocVendor::Qcom, 1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4480, vmax: 4555, hred: 4560, fs: 4565, pps_cap: 5000, cal: true),
-    dev_profile!("OPD2513", "OnePlus Pad 3 Pro",       SocVendor::Qcom, 1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4480, vmax: 4555, hred: 4560, fs: 4565, pps_cap: 5000, cal: true),
-    dev_profile!("RMX5200", "realme GT8 Pro",          SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, pps_cap: 5000, cal: true),
+    dev_profile!("PLK110",  "OnePlus 15",              SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, ufcs_cap: 10900, pps_cap: 5000, vooc_w: 120, cal: true),
+    dev_profile!("CPH2745", "OnePlus 15 (Global)",     SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, ufcs_cap: 10900, pps_cap: 5000, vooc_w: 120, cal: true),
+    dev_profile!("CPH2747", "OnePlus 15 (NA)",         SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, ufcs_cap: 10900, pps_cap: 5000, vooc_w: 120, cal: true),
+    dev_profile!("PLZ110",  "OnePlus 15T",             SocVendor::Qcom, 1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4530, vmax: 4555, hred: 4560, fs: 4565, ufcs_cap: 9100,  pps_cap: 5000, vooc_w: 100, cal: true),
+    dev_profile!("PLP110",  "OPPO Find N6",            SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4500, vmax: 4565, hred: 4570, fs: 4575, ufcs_cap: 7300,  pps_cap: 5000, vooc_w: 80,  cal: true),
+    dev_profile!("PLP120",  "OPPO Find N6 Sat",        SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4500, vmax: 4565, hred: 4570, fs: 4575, ufcs_cap: 7300,  pps_cap: 5000, vooc_w: 80,  cal: true),
+    dev_profile!("PMA110",  "OPPO Canoe 1S (PMA110)",  SocVendor::Qcom, 1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4530, vmax: 4555, hred: 4560, fs: 4565, ufcs_cap: 9100,  pps_cap: 5000, vooc_w: 100, cal: true),
+    dev_profile!("PMA120",  "OPPO Canoe 1S (PMA120)",  SocVendor::Qcom, 1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4530, vmax: 4555, hred: 4560, fs: 4565, ufcs_cap: 9100,  pps_cap: 5000, vooc_w: 100, cal: true),
+    dev_profile!("PMS110",  "Oplus Canoe 9000 (PMS)",  SocVendor::Qcom, 1, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4550, vmax: 4565, hred: 4570, fs: 4575, ufcs_cap: 9100,  pps_cap: 5000, vooc_w: 100, cal: true),
+    dev_profile!("PYF110",  "Oplus Canoe 9000 (PYF)",  SocVendor::Qcom, 1, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4550, vmax: 4565, hred: 4570, fs: 4575, ufcs_cap: 9100,  pps_cap: 5000, vooc_w: 100, cal: true),
+    dev_profile!("OPD2511", "OPPO Pad 5 Pro",          SocVendor::Qcom, 1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4480, vmax: 4555, hred: 4560, fs: 4565, ufcs_cap: 6100,  pps_cap: 5000, vooc_w: 67,  cal: true),
+    dev_profile!("OPD2513", "OnePlus Pad 3 Pro",       SocVendor::Qcom, 1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4480, vmax: 4555, hred: 4560, fs: 4565, ufcs_cap: 6100,  pps_cap: 5000, vooc_w: 67,  cal: true),
+    dev_profile!("RMX5200", "realme GT8 Pro",          SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, ufcs_cap: 10900, pps_cap: 5000, vooc_w: 120, cal: true),
 
     // ---- Android 16/17 / Linux 6.12 — MediaTek MT6993 (Dimensity 9500 / 9500+) ----
-    dev_profile!("PLG110",  "OPPO Find X9 Pro",        SocVendor::Mtk,  1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4480, vmax: 4555, hred: 4560, fs: 4565, pps_cap: 5000, over_high: 500, cal: true),
-    dev_profile!("PLG120",  "OPPO Find X9 Pro Sat",    SocVendor::Mtk,  1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4480, vmax: 4555, hred: 4560, fs: 4565, pps_cap: 5000, over_high: 500, cal: true),
-    dev_profile!("PLJ110",  "OPPO Find X9",            SocVendor::Mtk,  1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4480, vmax: 4555, hred: 4560, fs: 4565, pps_cap: 5000, over_high: 500, cal: true),
-    dev_profile!("PME110",  "OPPO Find X9s Pro",       SocVendor::Mtk,  1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4530, vmax: 4555, hred: 4560, fs: 4565, pps_cap: 5000, over_high: 500, cal: true),
-    dev_profile!("PMB110",  "OnePlus Ace 6 Ultra",     SocVendor::Mtk,  2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4550, vmax: 4565, hred: 4570, fs: 4575, pps_cap: 5000, over_high: 500, cal: true),
-    dev_profile!("PMW110",  "OPPO Find X10",           SocVendor::Mtk,  1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4530, vmax: 4555, hred: 4560, fs: 4565, pps_cap: 5000, cal: true),
+    dev_profile!("PLG110",  "OPPO Find X9 Pro",        SocVendor::Mtk,  1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4480, vmax: 4555, hred: 4560, fs: 4565, ufcs_cap: 7300,  pps_cap: 5000, vooc_w: 80,  over_high: 500, cal: true),
+    dev_profile!("PLG120",  "OPPO Find X9 Pro Sat",    SocVendor::Mtk,  1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4480, vmax: 4555, hred: 4560, fs: 4565, ufcs_cap: 7300,  pps_cap: 5000, vooc_w: 80,  over_high: 500, cal: true),
+    dev_profile!("PLJ110",  "OPPO Find X9",            SocVendor::Mtk,  1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4480, vmax: 4555, hred: 4560, fs: 4565, ufcs_cap: 7300,  pps_cap: 5000, vooc_w: 80,  over_high: 500, cal: true),
+    dev_profile!("PME110",  "OPPO Find X9s Pro",       SocVendor::Mtk,  1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4530, vmax: 4555, hred: 4560, fs: 4565, ufcs_cap: 7300,  pps_cap: 5000, vooc_w: 80,  over_high: 500, cal: true),
+    dev_profile!("PMB110",  "OnePlus Ace 6 Ultra",     SocVendor::Mtk,  2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4550, vmax: 4565, hred: 4570, fs: 4575, ufcs_cap: 10950, pps_cap: 5000, vooc_w: 120, over_high: 500, cal: true),
+    dev_profile!("PMW110",  "OPPO Find X10",           SocVendor::Mtk,  1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4530, vmax: 4555, hred: 4560, fs: 4565, ufcs_cap: 7300,  pps_cap: 5000, vooc_w: 80,  cal: true),
 
     // ---- Android 17 / Linux 6.18 — Qualcomm Art & MediaTek MT6995 (Dimensity 9600) ----
-    dev_profile!("PYB110",  "Oplus Art 2S (PYB110)",   SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4550, vmax: 4565, hred: 4570, fs: 4575, pps_cap: 5000, cal: true),
-    dev_profile!("PMX110",  "OPPO Find X10 Pro Max",   SocVendor::Mtk,  1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4530, vmax: 4555, hred: 4560, fs: 4565, pps_cap: 5000, cal: true),
+    dev_profile!("PYB110",  "Oplus Art 2S (PYB110)",   SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4550, vmax: 4565, hred: 4570, fs: 4575, ufcs_cap: 9100,  pps_cap: 5000, vooc_w: 100, cal: true),
+    dev_profile!("PMX110",  "OPPO Find X10 Pro Max",   SocVendor::Mtk,  1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4530, vmax: 4555, hred: 4560, fs: 4565, ufcs_cap: 7300,  pps_cap: 5000, vooc_w: 80,  cal: true),
 
     // ---- Android 14 / Linux 6.1 — Qualcomm SM8650 (Pineapple) ----
-    dev_profile!("PJD110",  "OnePlus 12",              SocVendor::Qcom, 2, fv: 4470, sp: 4470, pps_sp: 4460, pps_clamp: 4450, vmax: 4475, hred: 4480, fs: 4490, pps_cap: 3000, cal: true),
-    dev_profile!("PHY110",  "OPPO Find X7 Ultra",      SocVendor::Qcom, 2, fv: 4470, sp: 4470, pps_sp: 4460, pps_clamp: 4450, vmax: 4475, hred: 4480, fs: 4490, pps_cap: 3000, cal: true),
-    dev_profile!("PJX110",  "OnePlus Ace 3 Pro",       SocVendor::Qcom, 2, fv: 4540, sp: 4540, pps_sp: 4530, pps_clamp: 4450, vmax: 4545, hred: 4550, fs: 4560, pps_cap: 3000, cal: true),
-    dev_profile!("PKG110",  "OnePlus Ace 5",           SocVendor::Qcom, 1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4480, vmax: 4555, hred: 4560, fs: 4565, pps_cap: 5000, cal: true),
-    dev_profile!("RMX3800", "realme GT6",              SocVendor::Qcom, 2, fv: 4540, sp: 4540, pps_sp: 4530, pps_clamp: 4450, vmax: 4545, hred: 4550, fs: 4560, pps_cap: 5000, cal: true),
-    dev_profile!("RMX3888", "realme GT5 Pro",          SocVendor::Qcom, 2, fv: 4470, sp: 4470, pps_sp: 4460, pps_clamp: 4450, vmax: 4475, hred: 4480, fs: 4490, pps_cap: 5000, cal: true),
-    dev_profile!("OPD2401", "OnePlus Pad Pro",         SocVendor::Qcom, 1, fv: 4500, sp: 4500, pps_sp: 4490, pps_clamp: 4450, vmax: 4505, hred: 4510, fs: 4520, pps_cap: 3000, cal: true),
-    dev_profile!("OPD2404", "OPPO Pad 3 Pro",          SocVendor::Qcom, 1, fv: 4500, sp: 4500, pps_sp: 4490, pps_clamp: 4450, vmax: 4505, hred: 4510, fs: 4520, pps_cap: 3000, cal: true),
+    dev_profile!("PJD110",  "OnePlus 12",              SocVendor::Qcom, 2, fv: 4470, sp: 4470, pps_sp: 4460, pps_clamp: 4450, vmax: 4475, hred: 4480, fs: 4490, ufcs_cap: 3000,  pps_cap: 3000, vooc_w: 100, cal: true),
+    dev_profile!("PHY110",  "OPPO Find X7 Ultra",      SocVendor::Qcom, 2, fv: 4470, sp: 4470, pps_sp: 4460, pps_clamp: 4450, vmax: 4475, hred: 4480, fs: 4490, ufcs_cap: 3000,  pps_cap: 3000, vooc_w: 100, cal: true),
+    dev_profile!("PJX110",  "OnePlus Ace 3 Pro",       SocVendor::Qcom, 2, fv: 4540, sp: 4540, pps_sp: 4530, pps_clamp: 4450, vmax: 4545, hred: 4550, fs: 4560, ufcs_cap: 3000,  pps_cap: 3000, vooc_w: 100, cal: true),
+    dev_profile!("PKG110",  "OnePlus Ace 5",           SocVendor::Qcom, 1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4480, vmax: 4555, hred: 4560, fs: 4565, ufcs_cap: 3000,  pps_cap: 5000, vooc_w: 80,  cal: true),
+    dev_profile!("RMX3800", "realme GT6",              SocVendor::Qcom, 2, fv: 4540, sp: 4540, pps_sp: 4530, pps_clamp: 4450, vmax: 4545, hred: 4550, fs: 4560, ufcs_cap: 3000,  pps_cap: 5000, vooc_w: 120, cal: true),
+    dev_profile!("RMX3888", "realme GT5 Pro",          SocVendor::Qcom, 2, fv: 4470, sp: 4470, pps_sp: 4460, pps_clamp: 4450, vmax: 4475, hred: 4480, fs: 4490, ufcs_cap: 3000,  pps_cap: 5000, vooc_w: 100, cal: true),
+    dev_profile!("OPD2401", "OnePlus Pad Pro",         SocVendor::Qcom, 1, fv: 4500, sp: 4500, pps_sp: 4490, pps_clamp: 4450, vmax: 4505, hred: 4510, fs: 4520, ufcs_cap: 3000,  pps_cap: 3000, vooc_w: 67,  cal: true),
+    dev_profile!("OPD2404", "OPPO Pad 3 Pro",          SocVendor::Qcom, 1, fv: 4500, sp: 4500, pps_sp: 4490, pps_clamp: 4450, vmax: 4505, hred: 4510, fs: 4520, ufcs_cap: 3000,  pps_cap: 3000, vooc_w: 67,  cal: true),
 
     // ---- Android 14 / Linux 6.1 — MediaTek MT6989 (Dimensity 9300 / 9300+ / 9400e) ----
-    dev_profile!("PHZ110",  "OPPO Find X7",            SocVendor::Mtk,  2, fv: 4470, sp: 4470, pps_sp: 4460, pps_clamp: 4450, vmax: 4475, hred: 4480, fs: 4490, pps_cap: 3000, cal: true),
-    dev_profile!("RMX5060", "realme Neo7",             SocVendor::Mtk,  1, fv: 4500, sp: 4500, pps_sp: 4490, pps_clamp: 4470, vmax: 4505, hred: 4510, fs: 4520, pps_cap: 5000, cal: true),
-    dev_profile!("PLF110",  "OnePlus Ace 5 Racing",    SocVendor::Mtk,  1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4470, vmax: 4555, hred: 4560, fs: 4565, pps_cap: 3000, cal: true),
+    dev_profile!("PHZ110",  "OPPO Find X7",            SocVendor::Mtk,  2, fv: 4470, sp: 4470, pps_sp: 4460, pps_clamp: 4450, vmax: 4475, hred: 4480, fs: 4490, ufcs_cap: 3000,  pps_cap: 3000, vooc_w: 100, cal: true),
+    dev_profile!("RMX5060", "realme Neo7",             SocVendor::Mtk,  1, fv: 4500, sp: 4500, pps_sp: 4490, pps_clamp: 4470, vmax: 4505, hred: 4510, fs: 4520, ufcs_cap: 4000,  pps_cap: 5000, vooc_w: 80,  cal: true),
+    dev_profile!("PLF110",  "OnePlus Ace 5 Racing",    SocVendor::Mtk,  1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4470, vmax: 4555, hred: 4560, fs: 4565, ufcs_cap: 7300,  pps_cap: 3000, vooc_w: 80,  cal: true),
 ];
 
 /// Exact or separator-bounded variant match (e.g. `PJZ110`, `PJZ110-CN`, `CPH2653_EEA`).
@@ -399,6 +406,7 @@ pub struct DevicePolicy {
     pub failsafe_recover: CellMv,
     pub cap_max: BusMa,
     pub pps_cap_max: BusMa,
+    pub vooc_max_w: i64,
     pub over_high_temp: Temp01C,
     pub warm_target_temp: Temp01C,
 }
@@ -452,12 +460,14 @@ impl DevicePolicy {
                 failsafe_recover: CellMv(fs_rec),
                 cap_max: BusMa(p.cap_max_ma),
                 pps_cap_max: BusMa(p.pps_cap_max_ma),
+                vooc_max_w: p.vooc_max_w,
                 over_high_temp: Temp01C(p.over_high_temp_01c),
                 warm_target_temp: Temp01C(p.warm_target_temp_01c()),
             };
         }
 
-        // Unknown device: conservative fallback (factory FV clamped to 4350..4560, or 4450 mV if absent).
+        // Unknown device: conservative fallback (factory FV clamped to 4350..4560, or 4450 mV if absent;
+        // UFCS default cap conservative 9100 mA unless runtime UFCS_CURR:MAX_VOTER specifies a tighter ceiling).
         let fv = dev
             .factory_fv_mv
             .map(|v| v.clamp(4350, 4560))
@@ -492,8 +502,9 @@ impl DevicePolicy {
             hard_red: CellMv(hred),
             failsafe: CellMv(fs),
             failsafe_recover: CellMv(fs_rec),
-            cap_max: BusMa(UFCS_CAP_MAX),
+            cap_max: BusMa(9100),
             pps_cap_max: BusMa(5000),
+            vooc_max_w: 0,
             over_high_temp: Temp01C(510),
             warm_target_temp: Temp01C(500),
         }
@@ -501,7 +512,28 @@ impl DevicePolicy {
 
     pub fn resolve(env: &SysEnv, cell_series_override: u8) -> Self {
         let dev = resolve_device(env, cell_series_override);
-        Self::from_resolved(&dev)
+        let mut pol = Self::from_resolved(&dev);
+        if pol.profile.is_none() {
+            let hw_ufcs = read_ufcs_hw_max_ma(env);
+            if (1500..=11_500).contains(&hw_ufcs) {
+                pol.cap_max = BusMa(hw_ufcs);
+            }
+            let dev_w = read_device_power_w(env);
+            if dev_w > 0 {
+                pol.vooc_max_w = dev_w;
+            }
+        }
+        pol
+    }
+
+    /// Approximate stock UFCS rated power (W) from 11V-bus `cap_max`.
+    pub const fn ufcs_max_w(&self) -> i64 {
+        (self.cap_max.0 * 11 + 500) / 1000
+    }
+
+    /// True when the device's stock private UFCS rating is meaningfully lower (>=10W) than its SVOOC rating.
+    pub const fn ufcs_below_svooc(&self) -> bool {
+        self.vooc_max_w > 0 && self.ufcs_max_w() + 10 <= self.vooc_max_w
     }
 
     /// Default userspace high-temp handover threshold (`min(500, warm_target_temp)`):

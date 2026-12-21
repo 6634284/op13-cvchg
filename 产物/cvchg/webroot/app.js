@@ -104,7 +104,7 @@
     ["TIMER_RESET_SOC",         "inTrSoc",            "TIMER_RESET_SOC",         1,  80,    false],
     ["TIMER_RESET_MAX",         "inTrMax",            "TIMER_RESET_MAX",         1,  8,     false],
     ["TIMER_RESET_PULSE_MS",    "inTrPulse",          "TIMER_RESET_PULSE_MS",    1,  2000,  false],
-    ["TIMER_RESET_VBAT_MARGIN", "inTrMargin",         "TIMER_RESET_VBAT_MARGIN", 1,  50,    false],
+    ["TIMER_RESET_VBAT_MARGIN", "inTrMargin",         "TIMER_RESET_VBAT_MARGIN", 1,  25,    false],
     ["KP",                      "inKp",               "KP",                      1,  2,     false],
     ["KI",                      "inKi",               "KI",                      1,  1,     false],
     ["KD",                      "inKd",               "KD",                      1,  6,     false],
@@ -630,6 +630,10 @@
     var fvDefault = num(s.POLICY_FV_DEFAULT, 4560);
     var ppsClamp = num(s.POLICY_PPS_CLAMP_MV, 4480);
     var ppsValMax = num(s.POLICY_PPS_VALIDATE_MAX_MV, Math.min(ppsClamp + 10, 4550));
+    var capMax = num(s.POLICY_CAP_MAX, 9100);
+    var ufcsMaxW = num(s.POLICY_UFCS_MAX_W, Math.round(capMax * 11 / 1000));
+    var svoocMaxW = num(s.POLICY_SVOOC_MAX_W, 0);
+    var ufcsLtSvooc = s.POLICY_UFCS_LT_SVOOC === "1" || (svoocMaxW > 0 && ufcsMaxW + 10 <= svoocMaxW);
     var ppsCapMax = num(s.POLICY_PPS_CAP_MAX, 5000);
     var warmTarget = num(s.POLICY_WARM_TARGET, 500);
     var overHigh = num(s.POLICY_OVER_HIGH, 510);
@@ -638,6 +642,10 @@
       fvDefault: fvDefault,
       ppsClamp: ppsClamp,
       ppsValMax: ppsValMax,
+      capMax: capMax,
+      ufcsMaxW: ufcsMaxW,
+      svoocMaxW: svoocMaxW,
+      ufcsLtSvooc: ufcsLtSvooc,
       ppsCapMax: ppsCapMax,
       warmTarget: warmTarget,
       overHigh: overHigh,
@@ -903,7 +911,10 @@
       d.CFG_ENGAGE_RESUME_TEMP || "",
       d.CFG_FAILSAFE_RECOVER_MV || "",
       d.POLICY_WARM_TARGET || "",
-      d.POLICY_ENGAGE_MAX_TEMP || ""
+      d.POLICY_ENGAGE_MAX_TEMP || "",
+      d.POLICY_UFCS_LT_SVOOC || "",
+      d.POLICY_UFCS_MAX_W || "",
+      d.POLICY_SVOOC_MAX_W || ""
     ].join("|");
     if (key === lastNoticeKey) return;
     lastNoticeKey = key;
@@ -953,6 +964,9 @@
     if (d.CTL_PHASE === "failsafe") {
       var recMv = num(d.CFG_FAILSAFE_RECOVER_MV, 4200);
       pushNotice("danger", "已触发 FAILSAFE 过压锁存保护（CHG_DISABLE=1），需单芯电压回落至 " + recMv + "mV 以下或物理拔线恢复。");
+    }
+    if (pol.ufcsLtSvooc && d.CFG_VOOC_ENABLE === "0") {
+      pushNotice("warn", "当前机型原厂 UFCS 最高仅约 " + pol.ufcsMaxW + "W（" + pol.capMax + "mA），低于 SVOOC 的 " + pol.svoocMaxW + "W；禁用 SVOOC 会导致原厂充电器降速，建议恢复开启 SVOOC 或使用第三方 PPS。");
     }
     var protoConflict = d.WIRED_ONLINE === "1" && (
       (d.CHARGE_TYPE === "15" && d.CFG_UFCS_ENABLE === "0") ||
@@ -1947,9 +1961,9 @@
       var l = lines[i];
       if (!l) continue;
       if (f === "events") {
-        if (/ENGAGE|RE-ENGAGE|CAP |CV_ONLY|CV_UNLATCH|HIGH_TEMP_RELEASE|HIGH_TEMP_HOLD|HIGH_TEMP_BOOT_HOLD|HIGH_TEMP_RESUME|LOW_TEMP_RELEASE|LOW_TEMP_HOLD|LOW_TEMP_RESUME|HIGH_R_MODE|IR_DROP_HOLD|TIMER_RESET|TERMINATE|DONE_FULL_RESUME|WARM_HOOK|FULL_HOOK|LADDER_HOOK|LADDER_MV|PDO_HOOK|PLC_BYPASS|PLC_RESUME|SHELL_INJECT|BYPASS_FORCE_BUCK|BUS_DROP|DROP_RESET|DROP_DECAY|FAILSAFE|HARD_RED|EMERG|PROTO_SWITCH|PROTO_LOST|UFCS_ENABLE|VOOC_ENABLE|PPS_ENABLE|ALL_PROTOCOLS_DISABLED|STOP_AND_CLEAR|CONTROLLER_PANIC|start /.test(l)) filtered.push(l);
+        if (/ENGAGE|RE-ENGAGE|CAP |CV_ONLY|CV_UNLATCH|HIGH_SOC_GENTLE_RAMP|HIGH_TEMP_RELEASE|HIGH_TEMP_HOLD|HIGH_TEMP_BOOT_HOLD|HIGH_TEMP_RESUME|LOW_TEMP_RELEASE|LOW_TEMP_HOLD|LOW_TEMP_RESUME|HIGH_R_MODE|IR_DROP_HOLD|KERNEL_SAFETY|TIMER_RESET|TERMINATE|DONE_FULL_RESUME|WARM_HOOK|FULL_HOOK|LADDER_HOOK|LADDER_MV|PDO_HOOK|PLC_BYPASS|PLC_RESUME|SHELL_INJECT|BYPASS_FORCE_BUCK|BUS_DROP|DROP_RESET|DROP_DECAY|FAILSAFE|HARD_RED|EMERG|PROTO_SWITCH|PROTO_LOST|UFCS_ENABLE|VOOC_ENABLE|PPS_ENABLE|ALL_PROTOCOLS_DISABLED|STOP_AND_CLEAR|CONTROLLER_PANIC|start /.test(l)) filtered.push(l);
       } else if (f === "warn") {
-        if (/FAILSAFE|HARD_RED|EMERG|BUS_DROP|DROP_GATE|drop limit|HIGH_TEMP_RELEASE|HIGH_TEMP_HOLD|HIGH_TEMP_BOOT_HOLD|LOW_TEMP_RELEASE|LOW_TEMP_HOLD|HIGH_R_MODE|IR_DROP_HOLD|LADDER_HOOK_DEAD|ALL_PROTOCOLS_DISABLED|STOP_AND_CLEAR|CONTROLLER_PANIC|PANIC|FAIL|ERROR|MISSING|REPLUG|RELEASE_ALL|CLEANUP|PROTO_LOST/.test(l)) filtered.push(l);
+        if (/FAILSAFE|HARD_RED|EMERG|BUS_DROP|DROP_GATE|drop limit|HIGH_TEMP_RELEASE|HIGH_TEMP_HOLD|HIGH_TEMP_BOOT_HOLD|LOW_TEMP_RELEASE|LOW_TEMP_HOLD|HIGH_R_MODE|IR_DROP_HOLD|KERNEL_SAFETY|LADDER_HOOK_DEAD|ALL_PROTOCOLS_DISABLED|STOP_AND_CLEAR|CONTROLLER_PANIC|PANIC|FAIL|ERROR|MISSING|REPLUG|RELEASE_ALL|CLEANUP|PROTO_LOST/.test(l)) filtered.push(l);
       } else {
         filtered.push(l);
       }
@@ -2833,6 +2847,20 @@
         var pAfter = switchId === "ppsSwitch" ? false : isSwitchOn("ppsSwitch");
         if (!uAfter && !vAfter && !pAfter) {
           toast("至少保留一种快充协议，不能同时关闭 UFCS / VOOC / PPS");
+          return;
+        }
+      }
+      if (!nextOn && switchId === "voocSwitch") {
+        var pol = getPolicy(state.status);
+        if (pol.ufcsLtSvooc) {
+          openModal(
+            "低 UFCS 机型禁用 SVOOC 提示",
+            "当前机型原厂私有 UFCS 上限约 " + pol.ufcsMaxW + "W（" + pol.capMax + "mA），明显低于 SVOOC 的 " + pol.svoocMaxW + "W。禁用 SVOOC 后使用原厂充电器会大幅降速；建议保持 SVOOC 开启或改用第三方 PPS。确定仍要禁用 SVOOC 吗？",
+            function () {
+              togglePendingSwitch("voocSwitch");
+            },
+            false
+          );
           return;
         }
       }

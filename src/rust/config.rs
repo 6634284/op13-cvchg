@@ -11,7 +11,7 @@ use std::path::Path;
 use crate::device::DevicePolicy;
 #[cfg(test)]
 use crate::device::ResolvedDevice;
-use crate::sys::{parse_u64_strict, write_atomic, DirLock, SysEnv};
+use crate::sys::{parse_u64_strict, write_atomic, DirLock, SysEnv, UFCS_CAP_MAX};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConfError {
@@ -121,7 +121,7 @@ impl Config {
             timer_reset_soc: 80,
             timer_reset_max: 8,
             timer_reset_pulse_ms: 2000,
-            timer_reset_vbat_margin: 50,
+            timer_reset_vbat_margin: 25,
             max_reengage: 3,
             kp: 2,
             ki: 1,
@@ -307,8 +307,8 @@ impl Config {
         if self.engage_resume_temp < 300 || self.engage_resume_temp >= self.engage_max_temp {
             self.engage_resume_temp = (self.engage_max_temp - 20).max(300);
         }
-        if !(500..=max_cap).contains(&self.cap_max) {
-            self.cap_max = max_cap;
+        if !(500..=UFCS_CAP_MAX).contains(&self.cap_max) {
+            self.cap_max = max_cap.clamp(500, UFCS_CAP_MAX);
         }
         if !(500..=max_pps_cap).contains(&self.pps_cap_max) {
             self.pps_cap_max = max_pps_cap;
@@ -382,7 +382,7 @@ impl Config {
             self.timer_reset_pulse_ms = 2000;
         }
         if !(0..=200).contains(&self.timer_reset_vbat_margin) {
-            self.timer_reset_vbat_margin = 50;
+            self.timer_reset_vbat_margin = 25;
         }
         if self.max_reengage > 10 {
             self.max_reengage = 3;
@@ -454,7 +454,6 @@ impl Config {
             })
         };
         let max_engage_t = policy.default_engage_max_temp_01c().0;
-        let max_cap = policy.cap_max.0;
         let max_pps_cap = policy.pps_cap_max.0;
         let pps_val_max = Self::pps_no_ladder_validate_max(policy);
 
@@ -506,7 +505,7 @@ impl Config {
         if !(300..=max_engage_t).contains(&self.full_hook_max_temp) {
             return err("invalid_value", "FULL_HOOK_MAX_TEMP");
         }
-        if !(500..=max_cap).contains(&self.cap_max) {
+        if !(500..=UFCS_CAP_MAX).contains(&self.cap_max) {
             return err("invalid_value", "CAP_MAX");
         }
         if !(500..=max_pps_cap).contains(&self.pps_cap_max) {
@@ -936,7 +935,7 @@ pub fn render_default_conf_for_policy(policy: &DevicePolicy) -> String {
          ENGAGE_MAX_TEMP={engage_max_temp}\n\
          ENGAGE_RESUME_TEMP={engage_resume_temp}\n\
          \n\
-         # ---- 协议电流上限 & 重接管（CAP_MAX 全局 500..{cap_max}；PPS<=PPS_CAP_MAX）----\n\
+         # ---- 协议电流上限 & 重接管（CAP_MAX 500..13700，本机 DTBO 默认 {cap_max}；PPS<=PPS_CAP_MAX）----\n\
          # UFCS 依 ADAPTER_IMAX_VOTER 与实测功率动态封顶（11V 总线 IBUS 口径）。\n\
          CAP_MAX={cap_max}\n\
          PPS_CAP_MAX={pps_cap_max}\n\
