@@ -9,8 +9,7 @@ use std::path::Path;
 use crate::config::Config;
 use crate::device::DevicePolicy;
 use crate::sys::{
-    cvchg_loaded, parse_i64_strict, parse_votable_status_line, read_full, read_trimmed, SysEnv,
-    VotableStatusLine,
+    parse_i64_strict, parse_votable_status_line, read_full, read_trimmed, SysEnv, VotableStatusLine,
 };
 use crate::units::{BusMa, CellMa, CellMv, CellSeries, Temp01C};
 
@@ -93,12 +92,6 @@ pub fn compute_eff_thresholds_with_ladder(
 #[cfg(test)]
 pub fn compute_eff_thresholds(cfg: &Config, chgtype: i64) -> EffThresholds {
     compute_eff_thresholds_with_ladder(cfg, chgtype, true)
-}
-
-/// Shared availability check used by both `compute_eff_thresholds_full` and `sync_kernel_hooks`
-/// so threshold clamping and kernel hook activation never diverge.
-pub fn is_ladder_available(env: &SysEnv, cfg: &Config, ladder_dead: bool) -> bool {
-    cvchg_loaded(env) && cfg.ladder_hook_enable == 1 && !ladder_dead
 }
 
 /// Returns true when the active protocol's effective setpoint exceeds the device's stock

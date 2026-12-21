@@ -1,0 +1,1002 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// First-order RC battery + Oplus UFCS/PPS charger closed-loop physical simulator.
+// Drives the exact production `ControlEngine::step_tick()` + `finish_timer_reset()`
+// across multi-device profiles, topologies (1S/2S), thermal/load/aging disturbances,
+// and protocol transitions to catch closed-loop regressions without hardware.
+
+use crate::config::Config;
+use crate::control::arbiter::VoteSource;
+use crate::control::engine::{
+    ControlEngine, StartupObs, TickAction, TickObs, FAILSAFE_MAX_TRIPS,
+};
+use crate::control::thresholds::{
+    KernelSafetyParseResult, KernelSafetyVote, WarmStat,
+};
+use crate::device::{lookup_profile, DevicePolicy, PlatformCaps, ResolvedDevice};
+use crate::sys::BatteryLog;
+use crate::units::{BusMa, CellSeries, Temp01C};
+
+/// Realistic 4.55V/4.56V silicon-carbon single-cell OCV(SOC) curve (mV).
+fn ocv_curve_mv(soc_pct: f64, ocv_offset_mv: f64) -> f64 {
+    const TABLE: &[(f64, f64)] = &[
+        (0.0, 3400.0),
+        (10.0, 3650.0),
+        (20.0, 3730.0),
+        (40.0, 3870.0),
+        (60.0, 4030.0),
+        (70.0, 4135.0),
+        (80.0, 4245.0),
+        (85.0, 4310.0),
+        (90.0, 4380.0),
+        (95.0, 4450.0),
+        (98.0, 4492.0),
+        (100.0, 4520.0),
+    ];
+    let s = soc_pct.clamp(0.0, 100.0);
+    for win in TABLE.windows(2) {
+        let (s0, v0) = win[0];
+        let (s1, v1) = win[1];
+        if s >= s0 && s <= s1 {
+            let t = (s - s0) / (s1 - s0);
+            return v0 + (v1 - v0) * t + ocv_offset_mv;
+        }
+    }
+    4520.0 + ocv_offset_mv
+}
+
+/// Build a calibrated `DevicePolicy` + default `Config` + full `PlatformCaps` for any built-in SKU.
+pub(crate) fn policy_and_config_for_model(model: &str) -> (DevicePolicy, Config, PlatformCaps) {
+    let p = lookup_profile(model).unwrap_or_else(|| panic!("missing builtin profile {}", model));
+    let resolved = ResolvedDevice {
+        model: p.model.to_string(),
+        soc_vendor: p.soc_vendor,
+        cell_series: p.cell_series,
+        cell_series_source: "profile",
+        kmi_key: "6.6-android15-8-4k".to_string(),
+        profile_label: format!("{} (calibrated)", p.model),
+        profile: Some(p),
+        factory_fv_mv: Some(p.fv_default_mv),
+        pps_no_ladder_clamp_mv: p.pps_no_ladder_clamp_mv,
+    };
+    let policy = DevicePolicy::from_resolved(&resolved);
+    let cfg = Config::default_for(&policy);
+    let caps = PlatformCaps {
+        has_ufcs_curr: true,
+        has_pps_curr: true,
+        has_ufcs_disable: true,
+        has_vooc_disable: true,
+        has_pps_disable: true,
+        has_fv_max: true,
+        has_cool_down: true,
+        has_gauge_update: true,
+        has_chg_disable: true,
+        has_plc_force_buck: true,
+        has_shell_back_tz: true,
+    };
+    (policy, cfg, caps)
+}
+
+#[derive(Clone, Debug)]
+struct SimDisturbance {
+    start_s: f64,
+    end_s: f64,
+    kind: DisturbanceKind,
+}
+
+#[derive(Clone, Debug)]
+enum DisturbanceKind {
+    /// Screen-on system load shunt (mA drawn at cell side before battery).
+    ScreenLoad { i_sys_cell_ma: f64, led_on: bool },
+    /// Force VBUS collapse to 5V (e.g. heavy load or unstable cable).
+    ForceVbus5v,
+    /// Transient `cpa_power = 0` drop (simulates OEM CPA drop).
+    CpaPowerZero,
+    /// OEM `KernelSafety` voter injection (`limit_ma == 0` is hard stop).
+    KernelSafety { voter: &'static str, limit_ma: i64 },
+    /// ColorOS PLC bypass charging active.
+    PlcBypass,
+    /// Adapter thermal throttle capping actual bus current until `TIMER_RESET`.
+    AdapterThrottle { cap_bus_ma: f64 },
+    /// External thermal ramp (e.g. heavy gaming or cold outdoor recovery).
+    ExternalHeatRate { d_temp_01c_per_s: f64 },
+    /// Protocol switch (e.g. UFCS 15 -> PPS 8).
+    SwitchProto { proto: i64, power_mw: i64 },
+    /// Hardware runaway OVP fault (adds voltage surge whenever charging current > 400mA).
+    OvpSurge { extra_mv: f64 },
+    /// Physical USB unplug.
+    Unplug,
+}
+
+#[derive(Clone, Debug)]
+struct SimScenario {
+    model: &'static str,
+    proto: i64,
+    power_mw: i64,
+    start_soc: f64,
+    start_temp_01c: f64,
+    ambient_temp_01c: f64,
+    base_r_mohm: f64,
+    cell_capacity_mah: f64,
+    gauge_period_ms: u64,
+    duration_s: f64,
+    cvchg_loaded: bool,
+    warm_stat: Option<WarmStat>,
+    cfg_override: Option<Config>,
+    disturbances: Vec<SimDisturbance>,
+}
+
+impl SimScenario {
+    fn base_op13(proto: i64, power_mw: i64) -> Self {
+        Self {
+            model: "PJZ110",
+            proto,
+            power_mw,
+            start_soc: 45.0,
+            start_temp_01c: 320.0,
+            ambient_temp_01c: 260.0,
+            base_r_mohm: 44.0,
+            cell_capacity_mah: 3000.0, // 2S 6000mAh pack -> 3000mAh per cell
+            gauge_period_ms: 1000,
+            duration_s: 600.0,
+            cvchg_loaded: true,
+            warm_stat: None,
+            cfg_override: None,
+            disturbances: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct SimReport {
+    ticks: usize,
+    sim_secs: f64,
+    start_soc: i64,
+    end_soc: i64,
+    max_vbat_mv: i64,
+    min_vbat_mv: i64,
+    max_temp_01c: i64,
+    peak_bus_ma: i64,
+    min_engaged_target_ma: i64,
+    ramp_to_80pct_cap_s: Option<f64>,
+    engage_count: usize,
+    reengage_count: usize,
+    failsafe_events: usize,
+    failsafe_latches: usize,
+    failsafe_breaker: bool,
+    hard_red_events: usize,
+    emerg_events: usize,
+    bus_drop_events: usize,
+    timer_reset_events: usize,
+    high_temp_releases: usize,
+    high_temp_resumes: usize,
+    low_temp_holds: usize,
+    low_temp_resumes: usize,
+    plc_holds: usize,
+    plc_resumes: usize,
+    proto_switches: usize,
+    terminated: bool,
+    high_r_latched: bool,
+    soft_cap_locked: bool,
+    saw_ladder_hook_on: bool,
+    saw_kernel_safety_win: bool,
+    saw_cap_invalid_release: bool,
+    final_phase: &'static str,
+    exit_code: Option<i32>,
+}
+
+struct SimPlant {
+    series: CellSeries,
+    fv_default_mv: f64,
+    ocv_offset_mv: f64,
+    capacity_mah: f64,
+    soc_pct: f64,
+    temp_01c: f64,
+    ambient_01c: f64,
+    base_r_mohm: f64,
+    v_rc_mv: f64,
+
+    proto: i64,
+    power_mw: i64,
+    cmd_bus_ma: f64,
+    cmd_changed_ms: u64,
+    actual_bus_ma: f64,
+    actual_vbus_mv: f64,
+    chg_disabled: bool,
+    forces_active: bool,
+    throttle_cleared_at_s: f64,
+
+    gauge_period_ms: u64,
+    last_gauge_ms: u64,
+    sampled_vbat_mv: i64,
+    sampled_ibat_ma: i64,
+    sampled_discharging: bool,
+}
+
+impl SimPlant {
+    fn new(sc: &SimScenario, policy: &DevicePolicy) -> Self {
+        let ocv_offset_mv = (policy.fv_default.0 - 4560) as f64;
+        let init_bus = (sc.power_mw / 11).min(1800) as f64;
+        let series = policy.cell_series;
+        let i_cell = if series == CellSeries::S1 {
+            init_bus * 2.0
+        } else {
+            init_bus
+        };
+        let r_eff = Self::eff_r_mohm(sc.base_r_mohm, sc.start_temp_01c);
+        let v0 = ocv_curve_mv(sc.start_soc, ocv_offset_mv) + i_cell * r_eff / 1000.0;
+        let vbus0 = (2.0 * v0 + 150.0).clamp(8000.0, 9400.0);
+        Self {
+            series,
+            fv_default_mv: policy.fv_default.0 as f64,
+            ocv_offset_mv,
+            capacity_mah: sc.cell_capacity_mah,
+            soc_pct: sc.start_soc,
+            temp_01c: sc.start_temp_01c,
+            ambient_01c: sc.ambient_temp_01c,
+            base_r_mohm: sc.base_r_mohm,
+            v_rc_mv: i_cell * r_eff * 0.25 / 1000.0,
+            proto: sc.proto,
+            power_mw: sc.power_mw,
+            cmd_bus_ma: init_bus,
+            cmd_changed_ms: 0,
+            actual_bus_ma: init_bus,
+            actual_vbus_mv: vbus0,
+            chg_disabled: false,
+            forces_active: false,
+            throttle_cleared_at_s: -1.0,
+            gauge_period_ms: sc.gauge_period_ms.max(200),
+            last_gauge_ms: 0,
+            sampled_vbat_mv: v0.round() as i64,
+            sampled_ibat_ma: i_cell.round() as i64,
+            sampled_discharging: false,
+        }
+    }
+
+    fn eff_r_mohm(base_r_mohm: f64, temp_01c: f64) -> f64 {
+        // Below 22.0°C (220), Li-ion cell DCIR rises sharply (~7 mOhm per °C).
+        let cold_c = ((220.0 - temp_01c).max(0.0)) / 10.0;
+        base_r_mohm + cold_c * 7.5
+    }
+
+    fn step_physics(
+        &mut self,
+        dt_ms: u64,
+        now_ms: u64,
+        sim_s: f64,
+        sc: &SimScenario,
+    ) -> (BatteryLog, i64, i64, bool, String, KernelSafetyParseResult, bool) {
+        let dt_s = (dt_ms as f64) / 1000.0;
+
+        // Evaluate active disturbances
+        let mut i_sys_cell_ma = 120.0; // idle system baseline
+        let mut led_on = false;
+        let mut force_vbus_5v = false;
+        let mut cpa_zero = false;
+        let mut plc_on = false;
+        let mut throttle_cap: Option<f64> = None;
+        let mut ext_heat_rate = 0.0;
+        let mut ovp_surge_mv = 0.0;
+        let mut unplugged = false;
+        let mut ks = KernelSafetyParseResult::default();
+
+        for d in &sc.disturbances {
+            if sim_s >= d.start_s && sim_s <= d.end_s {
+                match d.kind {
+                    DisturbanceKind::ScreenLoad {
+                        i_sys_cell_ma: load,
+                        led_on: lon,
+                    } => {
+                        i_sys_cell_ma = load;
+                        led_on = lon;
+                    }
+                    DisturbanceKind::ForceVbus5v => force_vbus_5v = true,
+                    DisturbanceKind::CpaPowerZero => cpa_zero = true,
+                    DisturbanceKind::KernelSafety { voter, limit_ma } => {
+                        ks.vote = Some(KernelSafetyVote {
+                            voter: voter.to_string(),
+                            limit: BusMa(limit_ma),
+                            hard_stop: limit_ma == 0,
+                        });
+                    }
+                    DisturbanceKind::PlcBypass => plc_on = true,
+                    DisturbanceKind::AdapterThrottle { cap_bus_ma } => {
+                        if self.throttle_cleared_at_s < d.start_s {
+                            throttle_cap = Some(cap_bus_ma);
+                        }
+                    }
+                    DisturbanceKind::ExternalHeatRate { d_temp_01c_per_s } => {
+                        ext_heat_rate += d_temp_01c_per_s;
+                    }
+                    DisturbanceKind::SwitchProto { proto, power_mw } => {
+                        self.proto = proto;
+                        self.power_mw = power_mw;
+                    }
+                    DisturbanceKind::OvpSurge { extra_mv } => ovp_surge_mv += extra_mv,
+                    DisturbanceKind::Unplug => unplugged = true,
+                }
+            }
+        }
+
+        if unplugged {
+            let b = BatteryLog {
+                vbat_mv: ocv_curve_mv(self.soc_pct, self.ocv_offset_mv).round() as i64,
+                ibat_ma: i_sys_cell_ma.round() as i64,
+                discharging: true,
+                ui_soc: self.soc_pct.round().clamp(0.0, 100.0) as i64,
+                batt_temp: self.temp_01c.round() as i64,
+                wired_online: 0,
+                charge_type: 0,
+                wired_vbus_mv: 0,
+                led_on,
+                ..Default::default()
+            };
+            return (b, 0, 0, false, String::new(), ks, false);
+        }
+
+        let r_now = Self::eff_r_mohm(self.base_r_mohm, self.temp_01c);
+        let ocv_now = ocv_curve_mv(self.soc_pct, self.ocv_offset_mv);
+        let adapter_max_bus = (self.power_mw / 11) as f64;
+        let desired_bus = if self.chg_disabled || plc_on {
+            0.0
+        } else if !self.forces_active {
+            // Stock kernel CC-CV fallback when cvchg is not engaged (respects hardware FV & 100% full taper)
+            if self.soc_pct >= 99.9 {
+                0.0
+            } else {
+                let stock_cc: f64 = if force_vbus_5v { 1500.0 } else { 2000.0 };
+                let stock_cv = ((self.fv_default_mv - ocv_now).max(0.0) * 1000.0 / r_now)
+                    / (if self.series == CellSeries::S1 && !force_vbus_5v {
+                        2.0
+                    } else {
+                        1.0
+                    });
+                stock_cc.min(stock_cv).min(adapter_max_bus)
+            }
+        } else {
+            let mut target = self.cmd_bus_ma.min(adapter_max_bus);
+            if let Some(tc) = throttle_cap {
+                target = target.min(tc);
+            }
+            target.max(0.0)
+        };
+
+        // Charger current & VBUS dynamics
+        let high_v = !force_vbus_5v && !self.chg_disabled && !plc_on;
+        if !high_v {
+            self.actual_vbus_mv = 5000.0;
+            let cap_5v = if self.chg_disabled || plc_on { 0.0 } else { 1500.0 };
+            self.actual_bus_ma += (desired_bus.min(cap_5v) - self.actual_bus_ma) * (dt_s / 0.5).min(1.0);
+        } else if self.proto == 8 {
+            // PPS plant: honors kernel `now_curr == target_curr` +40mV/500ms VBUS step gate!
+            // If `cmd_bus_ma` just changed within 450ms AND target > actual, upward VBUS stepping pauses;
+            // downward pullback always responds promptly (-100mV fast drop channel).
+            let quiet_ms = now_ms.saturating_sub(self.cmd_changed_ms);
+            if desired_bus < self.actual_bus_ma {
+                let max_drop = 1400.0 * dt_s;
+                self.actual_bus_ma = (self.actual_bus_ma - max_drop).max(desired_bus);
+            } else if quiet_ms >= 450 || desired_bus <= self.actual_bus_ma + 50.0 {
+                // Upward PPS ramp: ~600mA/s steady when VBUS stepper is uninterrupted
+                let max_rise = 700.0 * dt_s;
+                self.actual_bus_ma = (self.actual_bus_ma + max_rise).min(desired_bus);
+            }
+            let r_eff = Self::eff_r_mohm(self.base_r_mohm, self.temp_01c);
+            let i_cell_est = self.actual_bus_ma * (if self.series == CellSeries::S1 { 2.0 } else { 1.0 });
+            let vbat_est = ocv_curve_mv(self.soc_pct, self.ocv_offset_mv) + i_cell_est * r_eff / 1000.0;
+            let target_vbus = (2.0 * vbat_est + 0.35 * self.actual_bus_ma).clamp(8000.0, 9600.0);
+            let max_dv = 80.0 * dt_s; // 40mV / 500ms
+            let diff = target_vbus - self.actual_vbus_mv;
+            self.actual_vbus_mv += diff.clamp(-max_dv * 2.5, max_dv);
+        } else {
+            // UFCS plant: rapid ADSP tracking (~1800 mA/s)
+            let max_step = 1800.0 * dt_s;
+            let diff = desired_bus - self.actual_bus_ma;
+            self.actual_bus_ma += diff.clamp(-max_step * 1.5, max_step);
+            let r_eff = Self::eff_r_mohm(self.base_r_mohm, self.temp_01c);
+            let i_cell_est = self.actual_bus_ma * (if self.series == CellSeries::S1 { 2.0 } else { 1.0 });
+            let vbat_est = ocv_curve_mv(self.soc_pct, self.ocv_offset_mv) + i_cell_est * r_eff / 1000.0;
+            self.actual_vbus_mv = (2.0 * vbat_est + 120.0).clamp(7800.0, 9600.0);
+        }
+
+        // Cell-side current (1S 2:1 charge pump doubles bus current into cell when high_v)
+        let cp_ratio = if self.series == CellSeries::S1 && high_v {
+            2.0
+        } else {
+            1.0
+        };
+        let i_chg_cell = self.actual_bus_ma * cp_ratio;
+        let net_cell_ma = i_chg_cell - i_sys_cell_ma;
+        let discharging = net_cell_ma < 0.0;
+        let ibat_abs_ma = net_cell_ma.abs();
+
+        // Integrate SOC
+        let d_soc = (net_cell_ma / self.capacity_mah) * (dt_s / 3600.0) * 100.0;
+        self.soc_pct = (self.soc_pct + d_soc).clamp(0.0, 100.0);
+
+        // First-order RC polarization + ohmic IR drop
+        let r_eff = Self::eff_r_mohm(self.base_r_mohm, self.temp_01c);
+        let r_ohmic = r_eff * 0.75;
+        let r_pol = r_eff * 0.25;
+        let v_rc_target = net_cell_ma * r_pol / 1000.0;
+        let alpha_rc = (dt_s / 2.0).min(1.0);
+        self.v_rc_mv += (v_rc_target - self.v_rc_mv) * alpha_rc;
+        let surge = if i_chg_cell > 400.0 { ovp_surge_mv } else { 0.0 };
+        let vbat_true_mv = (ocv_curve_mv(self.soc_pct, self.ocv_offset_mv)
+            + net_cell_ma * r_ohmic / 1000.0
+            + self.v_rc_mv
+            + surge)
+            .clamp(3000.0, 4750.0);
+
+        // First-order thermal RC model
+        let i_a = net_cell_ma.max(0.0) / 1000.0;
+        let joule_w = i_a * i_a * (r_eff / 1000.0) * (self.series as i64 as f64);
+        let load_w = (i_sys_cell_ma / 1000.0) * 4.0 * 0.35;
+        let heat_rate_01c_s = (joule_w + load_w) * 0.045 + ext_heat_rate;
+        let cool_rate_01c_s = (self.temp_01c - self.ambient_01c) / 420.0;
+        self.temp_01c = (self.temp_01c + (heat_rate_01c_s - cool_rate_01c_s) * dt_s).clamp(0.0, 600.0);
+
+        // Gauge sample-and-hold cadence (models normal 1s vs slow_mode 4s refresh)
+        if self.last_gauge_ms == 0 || now_ms.saturating_sub(self.last_gauge_ms) >= self.gauge_period_ms {
+            self.last_gauge_ms = now_ms;
+            self.sampled_vbat_mv = vbat_true_mv.round() as i64;
+            self.sampled_ibat_ma = ibat_abs_ma.round() as i64;
+            self.sampled_discharging = discharging;
+        }
+
+        let b = BatteryLog {
+            vbat_mv: self.sampled_vbat_mv,
+            ibat_ma: self.sampled_ibat_ma,
+            discharging: self.sampled_discharging,
+            ui_soc: self.soc_pct.round().clamp(0.0, 100.0) as i64,
+            batt_temp: self.temp_01c.round() as i64,
+            wired_online: 1,
+            charge_type: self.proto,
+            wired_vbus_mv: self.actual_vbus_mv.round() as i64,
+            led_on,
+            ..Default::default()
+        };
+        let adp_mw = if cpa_zero { 0 } else { self.power_mw };
+        let cpa_mw = if cpa_zero { 0 } else { self.power_mw };
+        let plc_st = if plc_on { "2".to_string() } else { "0".to_string() };
+        (b, adp_mw, cpa_mw, plc_on, plc_st, ks, true)
+    }
+}
+
+fn run_closed_loop_sim(sc: &SimScenario) -> SimReport {
+    let (policy, default_cfg, caps) = policy_and_config_for_model(sc.model);
+    let cfg = sc.cfg_override.clone().unwrap_or(default_cfg);
+    let (mut engine, _logs) = ControlEngine::new(cfg, policy.clone(), caps, sc.cvchg_loaded);
+    let mut plant = SimPlant::new(sc, &policy);
+
+    let mut now_ms: u64 = 10_000;
+    let init_actions = engine.init_session(&StartupObs {
+        now_ms,
+        dry_run: false,
+        init_temp: Some(sc.start_temp_01c.round() as i64),
+        ht_hold_exists: false,
+        plc_on: false,
+        plc_status: "0".to_string(),
+        warm_stat: sc.warm_stat,
+    });
+    for a in &init_actions {
+        if matches!(a, TickAction::Release { .. }) {
+            plant.forces_active = false;
+        }
+    }
+
+    let mut rep = SimReport {
+        start_soc: sc.start_soc.round() as i64,
+        min_vbat_mv: i64::MAX,
+        min_engaged_target_ma: i64::MAX,
+        ..Default::default()
+    };
+
+    let mut ht_hold_file = false;
+    let mut engage_start_s: Option<f64> = None;
+    let mut zero_sleep_streak = 0u32;
+    let end_ms = now_ms + (sc.duration_s * 1000.0) as u64;
+    let mut prev_dt_ms = 500u64;
+
+    while now_ms <= end_ms {
+        let sim_s = (now_ms - 10_000) as f64 / 1000.0;
+        let (batt, adp_mw, cpa_mw, plc_on, plc_st, ks, usb_on) =
+            plant.step_physics(prev_dt_ms, now_ms, sim_s, sc);
+
+        rep.max_vbat_mv = rep.max_vbat_mv.max(batt.vbat_mv);
+        rep.min_vbat_mv = rep.min_vbat_mv.min(batt.vbat_mv);
+        rep.max_temp_01c = rep.max_temp_01c.max(batt.batt_temp);
+        rep.end_soc = batt.ui_soc;
+
+        let obs = TickObs {
+            now_ms,
+            dry_run: false,
+            usb_online: Some(usb_on),
+            batt: Some(batt),
+            adapter_power: adp_mw,
+            cpa_power: cpa_mw,
+            adapter_imax: 0,
+            warm_stat: sc.warm_stat,
+            cvchg_loaded: sc.cvchg_loaded,
+            plc_on,
+            plc_status: plc_st,
+            ht_hold_exists: ht_hold_file,
+            kernel_safety: ks,
+            health: None,
+        };
+
+        let pre_eff_cap = engine.effective_cap_ma();
+        let out = engine.step_tick(&obs);
+        rep.ticks += 1;
+        rep.sim_secs = sim_s;
+
+        // Universal invariants checked on EVERY tick
+        let snap = engine.state_snapshot();
+        if !snap.engaged {
+            assert_eq!(snap.target_ma, 0, "disengaged state must report TARGET_MA=0");
+        }
+        let eff_cap = pre_eff_cap.max(engine.effective_cap_ma());
+
+        let mut triggered_tr = false;
+        for act in &out.actions {
+            match act {
+                TickAction::ApplyForces => plant.forces_active = true,
+                TickAction::WriteCurrent {
+                    ma,
+                    force,
+                    ufcs_dedup,
+                    ..
+                } => {
+                    assert!(*ma >= 0, "WriteCurrent must never be negative: {}", ma);
+                    if eff_cap > 0 {
+                        assert!(
+                            *ma <= eff_cap,
+                            "WriteCurrent {} exceeds effective_cap {}",
+                            ma,
+                            eff_cap
+                        );
+                    }
+                    if !*ufcs_dedup || *force {
+                        if (*ma as f64 - plant.cmd_bus_ma).abs() > 0.5 {
+                            plant.cmd_changed_ms = now_ms;
+                        }
+                        plant.cmd_bus_ma = *ma as f64;
+                    }
+                }
+                TickAction::ClearProtoCurr(_) => plant.cmd_bus_ma = 0.0,
+                TickAction::Release { .. } => {
+                    plant.forces_active = false;
+                }
+                TickAction::SetChgDisable => plant.chg_disabled = true,
+                TickAction::ClearChgDisable => plant.chg_disabled = false,
+                TickAction::SetHtHold(on) => ht_hold_file = *on,
+                TickAction::SyncKernelHooks(hi) => {
+                    if hi.want_ladder {
+                        rep.saw_ladder_hook_on = true;
+                    }
+                    if engine.failsafe_latched {
+                        assert!(
+                            !hi.want_full && !hi.want_ladder && !hi.want_warm && !hi.want_pdo,
+                            "all kernel hooks must be disabled during failsafe_latched"
+                        );
+                    }
+                }
+                TickAction::CsvRow(row) => match row.note.as_str() {
+                    "FAILSAFE" => rep.failsafe_events += 1,
+                    "FAILSAFE_BREAKER" => rep.failsafe_breaker = true,
+                    "HARD_RED" => rep.hard_red_events += 1,
+                    "EMERG" => rep.emerg_events += 1,
+                    "BUS_DROP" => rep.bus_drop_events += 1,
+                    "REENGAGE" => rep.reengage_count += 1,
+                    "HIGH_TEMP_RELEASE" => rep.high_temp_releases += 1,
+                    "LOW_TEMP_HOLD" | "LOW_TEMP_RELEASE" => rep.low_temp_holds += 1,
+                    "LOW_TEMP_RESUME" => rep.low_temp_resumes += 1,
+                    "PLC_BYPASS" => rep.plc_holds += 1,
+                    "PLC_RESUME" => rep.plc_resumes += 1,
+                    "SOFT_CAP_LOCK" => rep.soft_cap_locked = true,
+                    "HIGH_R_MODE" => rep.high_r_latched = true,
+                    _ => {}
+                },
+                TickAction::Log(msg) => {
+                    if msg.starts_with("ENGAGE ") {
+                        rep.engage_count += 1;
+                        if engage_start_s.is_none() {
+                            engage_start_s = Some(sim_s);
+                        }
+                    } else if msg.starts_with("FAILSAFE latch ") {
+                        rep.failsafe_latches += 1;
+                    } else if msg.starts_with("HIGH_TEMP_RESUME ") {
+                        rep.high_temp_resumes += 1;
+                    } else if msg.starts_with("PROTO_SWITCH ") {
+                        rep.proto_switches += 1;
+                    } else if msg.starts_with("TERMINATE") {
+                        rep.terminated = true;
+                    } else if msg.contains("cap invalid -> release") {
+                        rep.saw_cap_invalid_release = true;
+                    }
+                }
+                TickAction::TimerReset { .. } => {
+                    triggered_tr = true;
+                    rep.timer_reset_events += 1;
+                }
+                _ => {}
+            }
+        }
+
+        if engine.last_win_voter == Some(VoteSource::KernelSafety) {
+            rep.saw_kernel_safety_win = true;
+        }
+        if engine.pid.high_r_mode {
+            rep.high_r_latched = true;
+        }
+        if engine.pid.soft_cap_locked {
+            rep.soft_cap_locked = true;
+        }
+        if engine.engaged {
+            let ibus = engine.ibat_ibus().0;
+            rep.peak_bus_ma = rep.peak_bus_ma.max(ibus);
+            rep.min_engaged_target_ma = rep.min_engaged_target_ma.min(engine.target_current);
+            if rep.ramp_to_80pct_cap_s.is_none() && eff_cap > 0 {
+                if let Some(t0) = engage_start_s {
+                    if ibus >= eff_cap * 80 / 100 {
+                        rep.ramp_to_80pct_cap_s = Some(sim_s - t0);
+                    }
+                }
+            }
+        }
+
+        if triggered_tr {
+            // Simulate 2s MMI disconnect + 3s UFCS renegotiation clearing adapter throttle
+            plant.throttle_cleared_at_s = sim_s;
+            plant.actual_bus_ma = 800.0;
+            now_ms += 5000;
+            let (post_batt, _, _, _, _, _, _) =
+                plant.step_physics(5000, now_ms, (now_ms - 10_000) as f64 / 1000.0, sc);
+            let _ = engine.finish_timer_reset(Some(post_batt), now_ms, true, 2000, 3, sc.cvchg_loaded);
+            prev_dt_ms = 500;
+            zero_sleep_streak = 0;
+            continue;
+        }
+
+        if let Some(code) = out.exit_code {
+            rep.exit_code = Some(code);
+            break;
+        }
+
+        if out.sleep_ms == 0 {
+            zero_sleep_streak += 1;
+            assert!(
+                zero_sleep_streak <= 4,
+                "infinite zero-sleep spin detected in step_tick at sim_s={:.1}",
+                sim_s
+            );
+            prev_dt_ms = 200;
+            now_ms += 200;
+        } else {
+            zero_sleep_streak = 0;
+            prev_dt_ms = out.sleep_ms;
+            now_ms += out.sleep_ms;
+        }
+    }
+
+    rep.final_phase = engine.phase_name();
+    rep
+}
+
+#[test]
+fn sim_01_op13_100w_ufcs_ramp_throttle_timer_reset_and_terminate() {
+    let mut sc = SimScenario::base_op13(15, 100_000);
+    sc.start_soc = 45.0;
+    sc.start_temp_01c = 340.0;
+    sc.duration_s = 1500.0;
+    // Adapter throttles from 9100mA down to 7100mA at t=150s -> should trigger TIMER_RESET and recover!
+    sc.disturbances.push(SimDisturbance {
+        start_s: 150.0,
+        end_s: 400.0,
+        kind: DisturbanceKind::AdapterThrottle { cap_bus_ma: 7100.0 },
+    });
+
+    let rep = run_closed_loop_sim(&sc);
+    assert_eq!(rep.engage_count, 1);
+    assert!(
+        rep.ramp_to_80pct_cap_s.is_some_and(|s| s <= 30.0),
+        "100W UFCS must ramp to >=80% cap within 30s, got {:?}",
+        rep.ramp_to_80pct_cap_s
+    );
+    assert!(
+        rep.timer_reset_events >= 1,
+        "100W UFCS adapter throttle must trigger TIMER_RESET, rep={:?}",
+        rep
+    );
+    assert_eq!(rep.failsafe_events, 0, "healthy 100W UFCS must have 0 FAILSAFE");
+    assert!(!rep.high_r_latched, "healthy 44mOhm cell must not latch high_r_mode");
+    assert!(rep.max_vbat_mv <= 4575, "max_vbat={}mV exceeded safe envelope", rep.max_vbat_mv);
+    assert!(rep.end_soc > rep.start_soc, "100W UFCS must gain SOC");
+    assert!(rep.terminated, "must cleanly terminate full charge, rep={:?}", rep);
+    assert_eq!(rep.final_phase, "done_full");
+}
+
+#[test]
+fn sim_02_op13_55w_pps_healthy_ramp_and_cv_stability() {
+    let mut sc = SimScenario::base_op13(8, 55_000);
+    sc.start_soc = 55.0;
+    sc.duration_s = 600.0;
+
+    let rep = run_closed_loop_sim(&sc);
+    assert_eq!(rep.engage_count, 1);
+    assert!(
+        rep.ramp_to_80pct_cap_s.is_some_and(|s| s <= 40.0),
+        "55W PPS must ramp to >=80% cap within 40s (no PPS stepper stall), got {:?}",
+        rep.ramp_to_80pct_cap_s
+    );
+    assert_eq!(rep.failsafe_events, 0, "healthy 55W PPS must have 0 FAILSAFE");
+    assert!(!rep.high_r_latched, "healthy cell must not latch high_r_mode");
+    assert!(rep.saw_ladder_hook_on, "55W PPS 4550mV must activate ladder_hook");
+    assert!(rep.max_vbat_mv <= 4570, "max_vbat={}mV too high on 55W PPS", rep.max_vbat_mv);
+    assert!(rep.end_soc > 75, "55W PPS should make strong SOC progress, got {}", rep.end_soc);
+}
+
+#[test]
+fn sim_03_op13_33w_ufcs_relative_thresholds_no_spurious_tr() {
+    let mut sc = SimScenario::base_op13(15, 33_000);
+    sc.start_soc = 50.0;
+    sc.duration_s = 400.0;
+
+    let rep = run_closed_loop_sim(&sc);
+    assert_eq!(rep.engage_count, 1);
+    assert!(rep.peak_bus_ma >= 2800, "33W UFCS should reach ~3000mA, got {}", rep.peak_bus_ma);
+    assert_eq!(rep.timer_reset_events, 0, "33W UFCS must never falsely trigger TIMER_RESET");
+    assert_eq!(rep.failsafe_events, 0);
+}
+
+#[test]
+fn sim_04_pkx110_1s_2to1_cp_55w_pps_scaling_and_zero_fp() {
+    let mut sc = SimScenario::base_op13(8, 55_000);
+    sc.model = "PKX110"; // 1S 2:1 CP, fv=4550, pps_sp=4540
+    sc.cell_capacity_mah = 6260.0; // 1S pack capacity
+    sc.base_r_mohm = 32.0; // healthy 1S cell DCIR (~64mOhm bus-equivalent)
+    sc.start_soc = 55.0;
+    sc.duration_s = 500.0;
+
+    let rep = run_closed_loop_sim(&sc);
+    assert_eq!(rep.engage_count, 1);
+    assert!(rep.peak_bus_ma >= 4200, "1S 55W PPS should reach >=4200mA bus, got {}", rep.peak_bus_ma);
+    assert_eq!(rep.failsafe_events, 0, "1S 55W PPS must have 0 FAILSAFE");
+    assert!(!rep.high_r_latched, "healthy 1S cell must not false-positive high_r_mode");
+    assert!(rep.max_vbat_mv <= 4560, "1S PKX110 max_vbat={}mV exceeded guard", rep.max_vbat_mv);
+}
+
+#[test]
+fn sim_05_pjd110_low_fv_4470_and_plg110_mt6993_495_temp_boundary() {
+    // 1. PJD110 (4470mV low-FV SKU): PPS setpoint=4460 < 4500mV must STILL enable ladder_hook
+    //    and strictly respect its 4470mV ceiling.
+    let mut sc_pjd = SimScenario::base_op13(8, 33_000);
+    sc_pjd.model = "PJD110";
+    sc_pjd.start_soc = 75.0;
+    sc_pjd.duration_s = 400.0;
+    let rep_pjd = run_closed_loop_sim(&sc_pjd);
+    assert!(rep_pjd.saw_ladder_hook_on, "PJD110 low-FV PPS must activate ladder_hook");
+    assert_eq!(rep_pjd.failsafe_events, 0);
+    assert!(rep_pjd.max_vbat_mv <= 4480, "PJD110 max_vbat={}mV must respect 4470mV policy", rep_pjd.max_vbat_mv);
+
+    // 2. PLG110 (MT6993 OVER_HIGH=500 -> warm_target=495): must release at 49.5°C before kernel 50.0°C kill
+    //    and resume cleanly once cooled <= 47.5°C.
+    let mut sc_mtk = SimScenario::base_op13(15, 80_000);
+    sc_mtk.model = "PLG110";
+    sc_mtk.cell_capacity_mah = 6000.0;
+    sc_mtk.start_soc = 40.0;
+    sc_mtk.start_temp_01c = 460.0;
+    sc_mtk.ambient_temp_01c = 300.0;
+    sc_mtk.duration_s = 260.0;
+    sc_mtk.warm_stat = Some(WarmStat {
+        u_ok: true,
+        u_cap: true,
+        u_act: true,
+        u_orig: Temp01C(440),
+        u_tgt: Temp01C(495),
+        u_hi: Temp01C(500),
+        ..Default::default()
+    });
+    sc_mtk.disturbances.push(SimDisturbance {
+        start_s: 20.0,
+        end_s: 85.0,
+        kind: DisturbanceKind::ExternalHeatRate { d_temp_01c_per_s: 1.15 }, // heats past 49.5°C
+    });
+    sc_mtk.disturbances.push(SimDisturbance {
+        start_s: 90.0,
+        end_s: 230.0,
+        kind: DisturbanceKind::ExternalHeatRate { d_temp_01c_per_s: -0.6 }, // cools below 47.5°C
+    });
+    let rep_mtk = run_closed_loop_sim(&sc_mtk);
+    assert!(
+        rep_mtk.high_temp_releases >= 1,
+        "MT6993 must hand over to stock at 49.5°C, rep={:?}",
+        rep_mtk
+    );
+    assert!(
+        rep_mtk.high_temp_resumes >= 1,
+        "MT6993 must resume after cooling <= 47.5°C, rep={:?}",
+        rep_mtk
+    );
+}
+
+#[test]
+fn sim_06_op13_55w_pps_screen_on_heavy_shunt_no_10w_deadlock_and_bus_drop_recovery() {
+    // Part A: Screen-on 15W shunt (~1800mA cell load) in Zone 1/2 must NOT deadlock target at 1200mA!
+    let mut sc = SimScenario::base_op13(8, 55_000);
+    sc.start_soc = 52.0;
+    sc.duration_s = 220.0;
+    sc.disturbances.push(SimDisturbance {
+        start_s: 20.0,
+        end_s: 120.0,
+        kind: DisturbanceKind::ScreenLoad {
+            i_sys_cell_ma: 1800.0,
+            led_on: true,
+        },
+    });
+    let rep = run_closed_loop_sim(&sc);
+    assert!(
+        rep.min_engaged_target_ma >= 1500,
+        "screen-on heavy shunt must not deadlock target down to ~10W (1000-1200mA), got min_target={}mA",
+        rep.min_engaged_target_ma
+    );
+    assert_eq!(rep.failsafe_events, 0);
+
+    // Part B: Heavy load triggers VBUS collapse to 5V for 8s -> clean BUS_DROP + REENGAGE (no crash/lockout).
+    let mut sc_drop = SimScenario::base_op13(8, 55_000);
+    sc_drop.start_soc = 55.0;
+    sc_drop.duration_s = 160.0;
+    sc_drop.disturbances.push(SimDisturbance {
+        start_s: 40.0,
+        end_s: 52.0,
+        kind: DisturbanceKind::ForceVbus5v,
+    });
+    let rep_drop = run_closed_loop_sim(&sc_drop);
+    assert_eq!(rep_drop.bus_drop_events, 1, "5V VBUS collapse >=3.5s must emit BUS_DROP");
+    assert!(rep_drop.reengage_count >= 1, "must cleanly RE-ENGAGE after VBUS returns");
+    assert_eq!(rep_drop.failsafe_events, 0);
+}
+
+#[test]
+fn sim_07_cold_battery_cool_mode_and_low_temp_hold_resume() {
+    // 1. 17.5°C cool battery (high cold DCIR): cool_mode conservative ramp prevents OVP!
+    let mut sc_cool = SimScenario::base_op13(15, 100_000);
+    sc_cool.model = "RMX5010"; // GT7 Pro
+    sc_cool.start_soc = 65.0;
+    sc_cool.start_temp_01c = 175.0;
+    sc_cool.ambient_temp_01c = 170.0;
+    sc_cool.base_r_mohm = 60.0; // +34mOhm cold boost -> ~94mOhm effective DCIR
+    sc_cool.duration_s = 250.0;
+    let rep_cool = run_closed_loop_sim(&sc_cool);
+    assert_eq!(
+        rep_cool.failsafe_latches, 0,
+        "17.5°C cool_mode must prevent FAILSAFE latch, rep={:?}",
+        rep_cool
+    );
+
+    // 2. 13.0°C freezing battery: LOW_TEMP_HOLD until warmed >= 17.0°C, then engage cleanly!
+    let mut sc_cold = SimScenario::base_op13(8, 55_000);
+    sc_cold.start_soc = 50.0;
+    sc_cold.start_temp_01c = 130.0;
+    sc_cold.ambient_temp_01c = 180.0;
+    sc_cold.duration_s = 200.0;
+    sc_cold.disturbances.push(SimDisturbance {
+        start_s: 15.0,
+        end_s: 100.0,
+        kind: DisturbanceKind::ExternalHeatRate { d_temp_01c_per_s: 0.8 },
+    });
+    let rep_cold = run_closed_loop_sim(&sc_cold);
+    assert!(rep_cold.low_temp_holds >= 1, "temp < 15.0°C must enter LOW_TEMP_HOLD");
+    assert!(rep_cold.low_temp_resumes >= 1, "temp >= 17.0°C must trigger LOW_TEMP_RESUME");
+    assert!(rep_cold.engage_count >= 1, "must engage after low-temp resume");
+}
+
+#[test]
+fn sim_08_aging_high_r_cell_and_two_trip_failsafe_breaker_handover() {
+    // 1. Aging 115mOhm cell on 100W UFCS / 55W PPS: DCIR detector latches HIGH_R_MODE early and prevents latch!
+    let mut sc_aging = SimScenario::base_op13(15, 100_000);
+    sc_aging.start_soc = 64.0;
+    sc_aging.base_r_mohm = 115.0;
+    sc_aging.duration_s = 300.0;
+    let rep_aging = run_closed_loop_sim(&sc_aging);
+    assert!(
+        rep_aging.high_r_latched,
+        "aging 115mOhm cell must latch HIGH_R_MODE via DCIR detector, rep={:?}",
+        rep_aging
+    );
+    assert_eq!(
+        rep_aging.failsafe_latches, 0,
+        "aging cell protected by HIGH_R_MODE should avoid FAILSAFE latch, rep={:?}",
+        rep_aging
+    );
+
+    // 2. Hardware runaway OVP fault (e.g. defective PMIC/cell pushing +350mV whenever charging):
+    //    must trip FAILSAFE twice and permanently latch `failsafe_latched` circuit breaker to stock!
+    let mut sc_fault = SimScenario::base_op13(8, 55_000);
+    sc_fault.start_soc = 72.0;
+    sc_fault.base_r_mohm = 80.0;
+    sc_fault.duration_s = 120.0;
+    sc_fault.disturbances.push(SimDisturbance {
+        start_s: 5.0,
+        end_s: 110.0,
+        kind: DisturbanceKind::OvpSurge { extra_mv: 380.0 },
+    });
+    let rep_fault = run_closed_loop_sim(&sc_fault);
+    assert_eq!(
+        rep_fault.failsafe_latches, FAILSAFE_MAX_TRIPS as usize,
+        "runaway OVP fault must latch exactly {} times then stop re-engaging, rep={:?}",
+        FAILSAFE_MAX_TRIPS, rep_fault
+    );
+    assert!(rep_fault.failsafe_breaker, "must emit FAILSAFE_BREAKER event");
+    assert_eq!(rep_fault.final_phase, "failsafe_latched");
+}
+
+#[test]
+fn sim_09_plc_bypass_kernel_safety_cpa_drop_proto_switch_and_unplug() {
+    let mut sc = SimScenario::base_op13(15, 100_000);
+    sc.start_soc = 50.0;
+    sc.duration_s = 260.0;
+    // t=25..40s: OEM BTB thermal safety voter clamps to 2500mA
+    sc.disturbances.push(SimDisturbance {
+        start_s: 25.0,
+        end_s: 40.0,
+        kind: DisturbanceKind::KernelSafety {
+            voter: "BTB_TEMP_OVER_VOTER",
+            limit_ma: 2500,
+        },
+    });
+    // t=55..70s: ColorOS PLC bypass yields to stock and resumes
+    sc.disturbances.push(SimDisturbance {
+        start_s: 55.0,
+        end_s: 70.0,
+        kind: DisturbanceKind::PlcBypass,
+    });
+    // t=95..105s: transient cpa_power=0 -> cap invalid -> release -> clean re-engage
+    sc.disturbances.push(SimDisturbance {
+        start_s: 95.0,
+        end_s: 105.0,
+        kind: DisturbanceKind::CpaPowerZero,
+    });
+    // t=130..210s: direct protocol switch UFCS (15) -> PPS (8)
+    sc.disturbances.push(SimDisturbance {
+        start_s: 130.0,
+        end_s: 210.0,
+        kind: DisturbanceKind::SwitchProto {
+            proto: 8,
+            power_mw: 55_000,
+        },
+    });
+    // t=220s: physical unplug -> clean exit_code = Some(0)
+    sc.disturbances.push(SimDisturbance {
+        start_s: 220.0,
+        end_s: 260.0,
+        kind: DisturbanceKind::Unplug,
+    });
+
+    let rep = run_closed_loop_sim(&sc);
+    assert!(rep.saw_kernel_safety_win, "KernelSafety BTB voter must win Stage B arbitration");
+    assert!(rep.plc_holds >= 1 && rep.plc_resumes >= 1, "PLC bypass must hold & resume");
+    assert!(rep.saw_cap_invalid_release, "cpa_power=0 must trigger cap invalid -> release");
+    assert!(rep.proto_switches >= 1, "direct 15->8 switch must be handled");
+    assert_eq!(rep.exit_code, Some(0), "physical unplug must exit cleanly with code 0");
+}
+
+#[test]
+fn sim_10_slow_gauge_4s_refresh_pps_safety_without_overvolt() {
+    // 4-second degraded fuel-gauge refresh (`slow_mode=true`): must stay safe with 0 FAILSAFE latches
+    let mut sc = SimScenario::base_op13(8, 55_000);
+    sc.start_soc = 76.0;
+    sc.gauge_period_ms = 4000;
+    sc.duration_s = 320.0;
+
+    let rep = run_closed_loop_sim(&sc);
+    assert_eq!(rep.engage_count, 1);
+    assert_eq!(
+        rep.failsafe_latches, 0,
+        "4s slow_mode gauge must not cause FAILSAFE latch, rep={:?}",
+        rep
+    );
+    assert!(
+        rep.max_vbat_mv <= 4575,
+        "4s slow_mode max_vbat={}mV exceeded safe envelope",
+        rep.max_vbat_mv
+    );
+}
