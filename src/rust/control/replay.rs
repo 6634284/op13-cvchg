@@ -143,22 +143,28 @@ fn scan_companion_logs(csv_path: &Path) -> CompanionMeta {
 }
 
 fn infer_power_mw(rows: &[CsvRecord], proto: i64, meta: &CompanionMeta, cap_max_ma: i64) -> i64 {
+    let max_ma = rows
+        .iter()
+        .filter(|r| r.chgtype == proto)
+        .map(|r| r.recorded_target_ma.max(r.ibat_ma))
+        .max()
+        .unwrap_or(5000);
     if proto == 8 {
         if let Some(mw) = meta.pps_power_mw {
-            return mw;
+            if mw / 11 + 500 >= max_ma {
+                return mw;
+            }
         }
         return 55_000;
     }
     if proto == 15 {
         if let Some(mw) = meta.ufcs_power_mw {
-            return mw;
+            // Only reuse companion log CAP when it matches this CSV's recorded current envelope
+            // (a single cvchg.log may span both 33W and 100W UFCS sessions in the same directory).
+            if mw / 11 + 500 >= max_ma {
+                return mw;
+            }
         }
-        let max_ma = rows
-            .iter()
-            .filter(|r| r.chgtype == 15)
-            .map(|r| r.recorded_target_ma.max(r.ibat_ma))
-            .max()
-            .unwrap_or(5000);
         let est_w = (max_ma * 11 + 999) / 1000;
         let tier_w = if est_w <= 35 {
             33
@@ -487,9 +493,11 @@ fn replay_local_issue_corpus_when_present() {
             rep.final_phase
         );
 
-        // Tier-1 PJZ110 2026-12-21 baseline parity checks (recorded on v2.3.0):
+        // Tier-1 PJZ110 real-device baseline parity checks:
         // zero FAILSAFE, zero false HIGH_R_MODE on healthy OP13 pack!
-        if rel.starts_with("pjz110_tier1_baseline_20261221/") {
+        if rel.starts_with("pjz110_tier1_baseline_20261221/")
+            || rel.starts_with("pjz110_step3_verify_20261221/")
+        {
             assert_eq!(
                 rep.failsafe_events, 0,
                 "Tier-1 healthy baseline {} must have 0 FAILSAFE in replay",
