@@ -9,8 +9,6 @@ use std::fs;
 use std::path::Path;
 
 use crate::device::DevicePolicy;
-#[cfg(test)]
-use crate::device::ResolvedDevice;
 use crate::sys::{parse_u64_strict, write_atomic, DirLock, SysEnv, UFCS_CAP_MAX};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1048,12 +1046,6 @@ pub fn render_default_conf_for_policy(policy: &DevicePolicy) -> String {
         votable_div = cfg.votable_div,
         cell_series = cfg.cell_series,
     )
-}
-
-/// Compatibility wrapper delegating to `render_default_conf_for_policy`.
-#[cfg(test)]
-pub fn render_default_conf_for_device(dev: &ResolvedDevice) -> String {
-    render_default_conf_for_policy(&DevicePolicy::from_resolved(dev))
 }
 
 pub fn conf_write_default_for_policy(

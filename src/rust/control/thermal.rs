@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 
 use crate::units::{BusMa, Temp01C};
 
-/// Approved relative anti-windup margin: `(cap * 12 / 100).clamp(300, 600)`.
+/// Relative anti-windup margin: `(cap * 12 / 100).clamp(300, 600)`.
 /// Keeps 600mA on 100W/55W chargers while scaling down to 360mA on 3A PPS / 33W adapters.
 pub const fn thermal_anti_windup_margin(cap: BusMa) -> i64 {
     let raw = cap.0 * 12 / 100;
@@ -16,6 +16,21 @@ pub const fn thermal_anti_windup_margin(cap: BusMa) -> i64 {
     } else {
         raw
     }
+}
+
+/// Strongly typed single-tick input to `ThermalState::step`.
+#[derive(Clone, Copy, Debug)]
+pub struct ThermalInput {
+    pub temp: Temp01C,
+    pub cap: BusMa,
+    pub floor: BusMa,
+    pub target: Temp01C,
+    pub now_ms: u64,
+    pub cv_only: bool,
+    pub discharging: bool,
+    pub v_high_ok: bool,
+    pub ibat_ibus: BusMa,
+    pub bypass_anti_windup: bool,
 }
 
 /// Critically damped Velocity-PI thermal closed-loop outer controller.
@@ -41,96 +56,25 @@ impl ThermalState {
     }
 
     pub fn clear_all(&mut self) {
-        self.init = false;
-        self.ith_cur = 0;
-        self.ceil = 0;
-        self.pred = 0;
-        self.hist.clear();
-        self.hist_last_ms = 0;
-        self.last_ms = 0;
-        self.drop_ms = 0;
+        *self = Self::default();
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn step_typed(
-        &mut self,
-        t: Temp01C,
-        cap: BusMa,
-        floor: BusMa,
-        target: Temp01C,
-        now_t: u64,
-        cv_only: bool,
-        discharging: bool,
-        v_high_ok: bool,
-        ibat_ibus: BusMa,
-        bypass_anti_windup: bool,
-    ) -> BusMa {
-        let out = self.step_with_bypass(
-            t.0,
-            cap.0,
-            floor.0,
-            target.0,
-            now_t,
-            cv_only,
-            discharging,
-            v_high_ok,
-            ibat_ibus.0,
-            bypass_anti_windup,
-        );
-        BusMa(out)
-    }
+    pub fn step(&mut self, inp: ThermalInput) -> BusMa {
+        let t = inp.temp.0;
+        let cap = inp.cap.0;
+        let floor = inp.floor.0;
+        let target = inp.target.0;
+        let now_t = inp.now_ms;
 
-    #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
-    pub fn step(
-        &mut self,
-        t: i64,
-        cap: i64,
-        floor: i64,
-        target: i64,
-        now_t: u64,
-        cv_only: bool,
-        discharging: bool,
-        v_high_ok: bool,
-        ibat_ibus_ma: i64,
-    ) -> i64 {
-        self.step_with_bypass(
-            t,
-            cap,
-            floor,
-            target,
-            now_t,
-            cv_only,
-            discharging,
-            v_high_ok,
-            ibat_ibus_ma,
-            false,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn step_with_bypass(
-        &mut self,
-        t: i64,
-        cap: i64,
-        floor: i64,
-        target: i64,
-        now_t: u64,
-        cv_only: bool,
-        discharging: bool,
-        v_high_ok: bool,
-        ibat_ibus_ma: i64,
-        bypass_anti_windup: bool,
-    ) -> i64 {
         if cap <= 0 {
             self.ceil = 0;
             self.pred = t;
-            return 0;
+            return BusMa(0);
         }
         if cap < floor {
             self.ceil = cap;
             self.pred = t;
-            return cap;
+            return BusMa(cap);
         }
 
         if !self.init {
@@ -159,28 +103,25 @@ impl ThermalState {
 
         let (ref_ts, ref_t) = self.hist[0];
         let span_ms = now_t.saturating_sub(ref_ts);
-        let mut slope60 = if span_ms >= 15_000 {
+        let slope60 = if span_ms >= 15_000 {
             let denom = span_ms.max(20_000) as i64;
-            (t - ref_t) * 60_000 / denom
+            ((t - ref_t) * 60_000 / denom).clamp(-30, 40)
         } else {
             0
         };
-        slope60 = slope60.clamp(-30, 40);
 
-        let pred_add = (slope60 * 25 / 60).clamp(0, 8);
-        self.pred = t + pred_add;
+        self.pred = t + (slope60 * 25 / 60).clamp(0, 8);
 
         let dt_ms = now_t.saturating_sub(self.last_ms).min(5000) as i64;
         self.last_ms = now_t;
 
         const UP_MAX_S: i64 = 22;
         const DN_MAX_S: i64 = 120;
-        let anti_windup_margin = thermal_anti_windup_margin(BusMa(cap));
+        let anti_windup_margin = thermal_anti_windup_margin(inp.cap);
 
         if dt_ms > 0 {
             let err = t - target;
             let rate_ma_s = if err >= -8 || self.ith_cur < cap {
-                // Asymmetric deadzone [-4, +1] (target - 0.4C .. target + 0.1C)
                 let eff_err = if err >= 2 {
                     err - 1
                 } else if err <= -5 {
@@ -188,7 +129,6 @@ impl ThermalState {
                 } else {
                     0
                 };
-
                 let slope_term = if slope60 > 0 {
                     if err < -6 {
                         0
@@ -200,31 +140,24 @@ impl ThermalState {
                 } else {
                     10 * slope60
                 };
-
-                // Soft current scaling [0.5x .. 1.8x] matching Joule heat I^2*R
                 let scale10 = (self.ith_cur * 10 / 5000).clamp(5, 18);
                 let mut raw_rate = -(slope_term + 2 * eff_err) * scale10 / 10;
 
-                // Strict raise gating + relative anti-windup (bypassed when screen-on shunt
-                // depresses ibat_ibus while Thermal itself is the active limiting voter).
                 if raw_rate > 0
                     && (err > -3
                         || span_ms < 15_000
                         || slope60 > 0
-                        || cv_only
-                        || discharging
-                        || !v_high_ok
-                        || (!bypass_anti_windup
-                            && ibat_ibus_ma < self.ith_cur - anti_windup_margin))
+                        || inp.cv_only
+                        || inp.discharging
+                        || !inp.v_high_ok
+                        || (!inp.bypass_anti_windup
+                            && inp.ibat_ibus.0 < self.ith_cur - anti_windup_margin))
                 {
                     raw_rate = 0;
                 }
-
-                // Severe overheat floor: >= +1.5C above target and not cooling
                 if err >= 15 && slope60 >= 0 && raw_rate > -80 {
                     raw_rate = -80;
                 }
-
                 raw_rate.clamp(-DN_MAX_S, UP_MAX_S)
             } else {
                 0
@@ -239,6 +172,6 @@ impl ThermalState {
 
         self.ith_cur = self.ith_cur.clamp(floor, cap);
         self.ceil = self.ith_cur;
-        self.ceil
+        BusMa(self.ceil)
     }
 }

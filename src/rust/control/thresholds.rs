@@ -100,14 +100,6 @@ pub const fn need_ladder_hook(eff_setpoint: CellMv, policy: &DevicePolicy, chgty
     eff_setpoint.0 > policy.no_ladder_clamp_for_proto(chgtype).0
 }
 
-pub const fn high_v_mv(chgtype: i64) -> i64 {
-    match chgtype {
-        8 => 5500,
-        15 => 6500,
-        _ => 5000,
-    }
-}
-
 /// Convert cell-side charging current (`ibat_ma`, or its single-frame delta) into the
 /// 11V bus-current (IBUS) scale used by `UFCS_CURR` / `PPS_CURR` votables.
 pub const fn ibat_to_ibus_ma(ibat_ma: i64, cell_series: u8, v_high_ok: bool) -> i64 {
@@ -380,12 +372,6 @@ pub struct KernelSafetyShadowTracker {
 }
 
 impl KernelSafetyShadowTracker {
-    pub fn reset(&mut self) {
-        self.last_sig.clear();
-        self.malformed_warned = false;
-        self.missing_warned = false;
-    }
-
     /// Observe one OEM safety voter sample; returns deduplicated log lines to emit.
     pub fn observe(
         &mut self,
@@ -525,6 +511,17 @@ pub enum FullTermOutcome {
     TailFallback { duration_ms: u64 },
 }
 
+/// Strongly typed single-tick sample for `FullTermTracker::step`.
+#[derive(Clone, Copy, Debug)]
+pub struct FullTermSample {
+    pub cv_only: bool,
+    pub ui_soc: i64,
+    pub discharging: bool,
+    pub vbat: CellMv,
+    pub ibat_ibus: BusMa,
+    pub now_ms: u64,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FullTermTracker {
     pub primary_hits: i64,
@@ -537,25 +534,14 @@ impl FullTermTracker {
     pub const TAIL_MIN_SOC: i64 = 98;
     pub const TAIL_VBAT_MARGIN_MV: i64 = 15;
 
-    pub fn reset(&mut self) {
-        self.primary_hits = 0;
-        self.tail_since_ms = 0;
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub fn step(
         &mut self,
         cfg: &Config,
         eff: &EffThresholds,
-        cv_only: bool,
-        ui_soc: i64,
-        discharging: bool,
-        vbat: CellMv,
-        ibat_ibus: BusMa,
-        now_ms: u64,
+        s: FullTermSample,
     ) -> FullTermOutcome {
         // 1. Primary termination (Scheme A: unified 11V bus-equivalent current `ibat_ibus <= cfg.term_curr`)
-        if ui_soc >= cfg.term_soc && !discharging && ibat_ibus.0 <= cfg.term_curr {
+        if s.ui_soc >= cfg.term_soc && !s.discharging && s.ibat_ibus.0 <= cfg.term_curr {
             self.primary_hits += 1;
             if self.primary_hits >= cfg.term_count {
                 return FullTermOutcome::Primary;
@@ -565,16 +551,16 @@ impl FullTermTracker {
         }
 
         // 2. Fallback anti-hang tail handover to stock 5V Buck trickle
-        if cv_only
-            && ui_soc >= Self::TAIL_MIN_SOC
-            && !discharging
-            && vbat.0 >= eff.setpoint - Self::TAIL_VBAT_MARGIN_MV
-            && ibat_ibus.0 <= Self::TAIL_MAX_IBUS_MA
+        if s.cv_only
+            && s.ui_soc >= Self::TAIL_MIN_SOC
+            && !s.discharging
+            && s.vbat.0 >= eff.setpoint - Self::TAIL_VBAT_MARGIN_MV
+            && s.ibat_ibus.0 <= Self::TAIL_MAX_IBUS_MA
         {
             if self.tail_since_ms == 0 {
-                self.tail_since_ms = now_ms;
+                self.tail_since_ms = s.now_ms;
             } else {
-                let dur = now_ms.saturating_sub(self.tail_since_ms);
+                let dur = s.now_ms.saturating_sub(self.tail_since_ms);
                 if dur >= Self::TAIL_HOLD_MS {
                     return FullTermOutcome::TailFallback { duration_ms: dur };
                 }

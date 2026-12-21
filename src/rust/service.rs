@@ -10,9 +10,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, UNIX_EPOCH};
 
-use crate::config::{conf_write_default, load_config_and_policy, Config};
+use crate::config::{conf_write_default_for_policy, load_config_and_policy, Config};
 use crate::control::read_effective_temp_bounds;
-use crate::device::{resolve_device, select_ko_for_kernel, KoSelection, PlatformCaps};
+use crate::device::{select_ko_for_kernel, DevicePolicy, KoSelection, PlatformCaps};
 use crate::netlink::wait_for_charger;
 use crate::sys::{
     classify_module_argv, clear_all_forces, clear_control_forces, clear_kernel_hooks, cvchg_loaded,
@@ -508,13 +508,13 @@ pub fn run_service(mut env: SysEnv) -> i32 {
     env.reprobe_candidates();
     refresh_local_tz_offset();
     let caps = PlatformCaps::probe(&env);
-    let dev = resolve_device(&env, 0);
+    let dev = DevicePolicy::resolve(&env, 0);
     append_log(
         &log_path,
         &format!(
-            "service start (Rust / {} {}S soc={} kmi={} profile={}) pid={} MODDIR={}",
+            "service start (Rust / {} {} soc={} kmi={} profile={}) pid={} MODDIR={}",
             dev.model,
-            dev.cell_series,
+            dev.cell_series.as_str(),
             dev.soc_vendor.as_str(),
             dev.kmi_key,
             dev.profile_label,
@@ -537,12 +537,15 @@ pub fn run_service(mut env: SysEnv) -> i32 {
 
     // Auto-generate device-calibrated cvchg.conf on first boot if missing.
     if !env.conf_path.is_file() {
-        let ok = conf_write_default(&env, false);
+        let ok = conf_write_default_for_policy(&env, &dev, false);
         append_log(
             &log_path,
             &format!(
-                "generated initial cvchg.conf (model={} series={}S fv={:?} ok={})",
-                dev.model, dev.cell_series, dev.factory_fv_mv, ok
+                "generated initial cvchg.conf (model={} series={} fv={:?} ok={})",
+                dev.model,
+                dev.cell_series.as_str(),
+                dev.factory_fv.map(|v| v.0),
+                ok
             ),
         );
     }

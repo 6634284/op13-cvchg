@@ -7,12 +7,12 @@
 use crate::config::Config;
 use crate::control::arbiter::VoteSource;
 use crate::control::engine::{
-    ControlEngine, StartupObs, TickAction, TickObs, FAILSAFE_MAX_TRIPS,
+    ControlEngine, ControlOut, StartupObs, TickEvent, TickObs, FAILSAFE_MAX_TRIPS,
 };
 use crate::control::thresholds::{
     KernelSafetyParseResult, KernelSafetyVote, WarmStat,
 };
-use crate::device::{lookup_profile, DevicePolicy, PlatformCaps, ResolvedDevice};
+use crate::device::{lookup_profile, DevicePolicy, PlatformCaps};
 use crate::sys::BatteryLog;
 use crate::units::{BusMa, CellSeries, Temp01C};
 
@@ -47,18 +47,7 @@ fn ocv_curve_mv(soc_pct: f64, ocv_offset_mv: f64) -> f64 {
 /// Build a calibrated `DevicePolicy` + default `Config` + full `PlatformCaps` for any built-in SKU.
 pub(crate) fn policy_and_config_for_model(model: &str) -> (DevicePolicy, Config, PlatformCaps) {
     let p = lookup_profile(model).unwrap_or_else(|| panic!("missing builtin profile {}", model));
-    let resolved = ResolvedDevice {
-        model: p.model.to_string(),
-        soc_vendor: p.soc_vendor,
-        cell_series: p.cell_series,
-        cell_series_source: "profile",
-        kmi_key: "6.6-android15-8-4k".to_string(),
-        profile_label: format!("{} (calibrated)", p.model),
-        profile: Some(p),
-        factory_fv_mv: Some(p.fv_default_mv),
-        pps_no_ladder_clamp_mv: p.pps_no_ladder_clamp_mv,
-    };
-    let policy = DevicePolicy::from_resolved(&resolved);
+    let policy = DevicePolicy::from_profile(p, "6.6-android15-8-4k");
     let cfg = Config::default_for(&policy);
     let caps = PlatformCaps {
         has_ufcs_curr: true,
@@ -468,7 +457,7 @@ fn run_closed_loop_sim(sc: &SimScenario) -> SimReport {
     let mut plant = SimPlant::new(sc, &policy);
 
     let mut now_ms: u64 = 10_000;
-    let init_actions = engine.init_session(&StartupObs {
+    let (init_hw, _) = engine.init_session(&StartupObs {
         now_ms,
         dry_run: false,
         init_temp: Some(sc.start_temp_01c.round() as i64),
@@ -477,11 +466,8 @@ fn run_closed_loop_sim(sc: &SimScenario) -> SimReport {
         plc_status: "0".to_string(),
         warm_stat: sc.warm_stat,
     });
-    for a in &init_actions {
-        if matches!(a, TickAction::Release { .. }) {
-            plant.forces_active = false;
-        }
-    }
+    plant.forces_active = matches!(init_hw.control, ControlOut::Active { .. });
+    plant.chg_disabled = init_hw.chg_disable;
 
     let mut rep = SimReport {
         start_soc: sc.start_soc.round() as i64,
@@ -508,7 +494,6 @@ fn run_closed_loop_sim(sc: &SimScenario) -> SimReport {
 
         let obs = TickObs {
             now_ms,
-            dry_run: false,
             usb_online: Some(usb_on),
             batt: Some(batt),
             adapter_power: adp_mw,
@@ -528,58 +513,52 @@ fn run_closed_loop_sim(sc: &SimScenario) -> SimReport {
         rep.ticks += 1;
         rep.sim_secs = sim_s;
 
-        // Universal invariants checked on EVERY tick
+        // Universal declarative hardware invariants checked on EVERY tick
         let snap = engine.state_snapshot();
         if !snap.engaged {
             assert_eq!(snap.target_ma, 0, "disengaged state must report TARGET_MA=0");
         }
         let eff_cap = pre_eff_cap.max(engine.effective_cap_ma());
 
+        // Apply declarative DesiredHw directly to the physical plant
+        plant.chg_disabled = out.hw.chg_disable;
+        ht_hold_file = out.hw.ht_hold;
+        if out.hw.hooks.ladder {
+            rep.saw_ladder_hook_on = true;
+        }
+        if engine.is_failsafe_latched() {
+            assert!(out.hw.chg_disable, "failsafe_latched must assert CHG_DISABLE");
+            assert!(
+                !out.hw.hooks.any_kernel_hook(),
+                "all kernel hooks must be disabled during failsafe_latched"
+            );
+        }
+        match out.hw.control {
+            ControlOut::Released { .. } => {
+                plant.forces_active = false;
+            }
+            ControlOut::Active { bus_ma, .. } => {
+                assert!(bus_ma >= 0, "Active bus_ma must never be negative: {}", bus_ma);
+                if eff_cap > 0 {
+                    assert!(
+                        bus_ma <= eff_cap,
+                        "Active bus_ma {} exceeds effective_cap {}",
+                        bus_ma,
+                        eff_cap
+                    );
+                }
+                plant.forces_active = true;
+                if (bus_ma as f64 - plant.cmd_bus_ma).abs() > 0.5 {
+                    plant.cmd_changed_ms = now_ms;
+                }
+                plant.cmd_bus_ma = bus_ma as f64;
+            }
+        }
+
         let mut triggered_tr = false;
-        for act in &out.actions {
-            match act {
-                TickAction::ApplyForces => plant.forces_active = true,
-                TickAction::WriteCurrent {
-                    ma,
-                    force,
-                    ufcs_dedup,
-                    ..
-                } => {
-                    assert!(*ma >= 0, "WriteCurrent must never be negative: {}", ma);
-                    if eff_cap > 0 {
-                        assert!(
-                            *ma <= eff_cap,
-                            "WriteCurrent {} exceeds effective_cap {}",
-                            ma,
-                            eff_cap
-                        );
-                    }
-                    if !*ufcs_dedup || *force {
-                        if (*ma as f64 - plant.cmd_bus_ma).abs() > 0.5 {
-                            plant.cmd_changed_ms = now_ms;
-                        }
-                        plant.cmd_bus_ma = *ma as f64;
-                    }
-                }
-                TickAction::ClearProtoCurr(_) => plant.cmd_bus_ma = 0.0,
-                TickAction::Release { .. } => {
-                    plant.forces_active = false;
-                }
-                TickAction::SetChgDisable => plant.chg_disabled = true,
-                TickAction::ClearChgDisable => plant.chg_disabled = false,
-                TickAction::SetHtHold(on) => ht_hold_file = *on,
-                TickAction::SyncKernelHooks(hi) => {
-                    if hi.want_ladder {
-                        rep.saw_ladder_hook_on = true;
-                    }
-                    if engine.failsafe_latched {
-                        assert!(
-                            !hi.want_full && !hi.want_ladder && !hi.want_warm && !hi.want_pdo,
-                            "all kernel hooks must be disabled during failsafe_latched"
-                        );
-                    }
-                }
-                TickAction::CsvRow(row) => match row.note.as_str() {
+        for ev in &out.events {
+            match ev {
+                TickEvent::Csv(row) => match row.note.as_str() {
                     "FAILSAFE" => rep.failsafe_events += 1,
                     "FAILSAFE_BREAKER" => rep.failsafe_breaker = true,
                     "HARD_RED" => rep.hard_red_events += 1,
@@ -595,7 +574,7 @@ fn run_closed_loop_sim(sc: &SimScenario) -> SimReport {
                     "HIGH_R_MODE" => rep.high_r_latched = true,
                     _ => {}
                 },
-                TickAction::Log(msg) => {
+                TickEvent::Log(msg) => {
                     if msg.starts_with("ENGAGE ") {
                         rep.engage_count += 1;
                         if engage_start_s.is_none() {
@@ -613,27 +592,27 @@ fn run_closed_loop_sim(sc: &SimScenario) -> SimReport {
                         rep.saw_cap_invalid_release = true;
                     }
                 }
-                TickAction::TimerReset { .. } => {
+                TickEvent::TimerReset(_) => {
                     triggered_tr = true;
                     rep.timer_reset_events += 1;
                 }
-                _ => {}
+                TickEvent::RearmGauge(_) => {}
             }
         }
 
-        if engine.last_win_voter == Some(VoteSource::KernelSafety) {
-            rep.saw_kernel_safety_win = true;
-        }
-        if engine.pid.high_r_mode {
-            rep.high_r_latched = true;
-        }
-        if engine.pid.soft_cap_locked {
-            rep.soft_cap_locked = true;
-        }
-        if engine.engaged {
+        if let Some(a) = engine.active() {
+            if a.last_win_voter == Some(VoteSource::KernelSafety) {
+                rep.saw_kernel_safety_win = true;
+            }
+            if a.pid.dcir.high_r_mode {
+                rep.high_r_latched = true;
+            }
+            if a.pid.ratchet.locked {
+                rep.soft_cap_locked = true;
+            }
             let ibus = engine.ibat_ibus().0;
             rep.peak_bus_ma = rep.peak_bus_ma.max(ibus);
-            rep.min_engaged_target_ma = rep.min_engaged_target_ma.min(engine.target_current);
+            rep.min_engaged_target_ma = rep.min_engaged_target_ma.min(a.target.0);
             if rep.ramp_to_80pct_cap_s.is_none() && eff_cap > 0 {
                 if let Some(t0) = engage_start_s {
                     if ibus >= eff_cap * 80 / 100 {

@@ -412,66 +412,87 @@ pub struct DevicePolicy {
 }
 
 impl DevicePolicy {
-    /// Reference calibrated policy for OnePlus 13 (`PJZ110`).
-    pub fn op13_baseline() -> Self {
-        let p = &BUILTIN_PROFILES[0];
-        let dev = ResolvedDevice {
+    /// Build a calibrated `DevicePolicy` directly from a static `DeviceProfile` (zero sysfs I/O).
+    pub fn from_profile(p: &'static DeviceProfile, kmi_key: &str) -> Self {
+        let sp = p.setpoint_mv;
+        let warn = (sp - 60).max(4200);
+        let stop = (sp - 30).max(warn + 1);
+        let fs_rec = 4200.min(warn);
+        let label = if p.calibrated {
+            format!("{} (calibrated)", p.model)
+        } else {
+            format!("{} (conservative)", p.model)
+        };
+        Self {
             model: p.model.to_string(),
             soc_vendor: p.soc_vendor,
-            cell_series: p.cell_series,
+            cell_series: CellSeries::from_u8(p.cell_series).unwrap_or(CellSeries::S2),
             cell_series_source: "profile",
-            kmi_key: "6.6-android15-8-4k".to_string(),
-            profile_label: format!("{} (calibrated)", p.model),
+            kmi_key: kmi_key.to_string(),
             profile: Some(p),
-            factory_fv_mv: Some(p.fv_default_mv),
-            pps_no_ladder_clamp_mv: p.pps_no_ladder_clamp_mv,
-        };
-        Self::from_resolved(&dev)
+            profile_label: label,
+            factory_fv: Some(CellMv(p.fv_default_mv)),
+            fv_default: CellMv(p.fv_default_mv),
+            setpoint: CellMv(sp),
+            pps_setpoint: CellMv(p.pps_setpoint_mv),
+            pps_no_ladder_clamp: CellMv(p.pps_no_ladder_clamp_mv),
+            ufcs_no_ladder_clamp: CellMv(p.ufcs_no_ladder_clamp_mv),
+            warn_zone: CellMv(warn),
+            stop_zone: CellMv(stop),
+            volt_max: CellMv(p.volt_max_mv),
+            hard_red: CellMv(p.hard_red_mv),
+            failsafe: CellMv(p.failsafe_mv),
+            failsafe_recover: CellMv(fs_rec),
+            cap_max: BusMa(p.cap_max_ma),
+            pps_cap_max: BusMa(p.pps_cap_max_ma),
+            vooc_max_w: p.vooc_max_w,
+            over_high_temp: Temp01C(p.over_high_temp_01c),
+            warm_target_temp: Temp01C(p.warm_target_temp_01c()),
+        }
     }
 
-    pub fn from_resolved(dev: &ResolvedDevice) -> Self {
-        let cell_series = CellSeries::from_u8(dev.cell_series).unwrap_or(CellSeries::S2);
-        let factory_fv = dev.factory_fv_mv.map(CellMv);
+    /// Reference calibrated policy for OnePlus 13 (`PJZ110`).
+    pub fn op13_baseline() -> Self {
+        Self::from_profile(&BUILTIN_PROFILES[0], "6.6-android15-8-4k")
+    }
 
-        if let Some(p) = dev.profile {
-            let sp = p.setpoint_mv;
-            let warn = (sp - 60).max(4200);
-            let stop = (sp - 30).max(warn + 1);
-            let fs_rec = 4200.min(warn);
-            return Self {
-                model: dev.model.clone(),
-                soc_vendor: dev.soc_vendor,
-                cell_series,
-                cell_series_source: dev.cell_series_source,
-                kmi_key: dev.kmi_key.clone(),
-                profile: Some(p),
-                profile_label: dev.profile_label.clone(),
-                factory_fv,
-                fv_default: CellMv(p.fv_default_mv),
-                setpoint: CellMv(sp),
-                pps_setpoint: CellMv(p.pps_setpoint_mv),
-                pps_no_ladder_clamp: CellMv(p.pps_no_ladder_clamp_mv),
-                ufcs_no_ladder_clamp: CellMv(p.ufcs_no_ladder_clamp_mv),
-                warn_zone: CellMv(warn),
-                stop_zone: CellMv(stop),
-                volt_max: CellMv(p.volt_max_mv),
-                hard_red: CellMv(p.hard_red_mv),
-                failsafe: CellMv(p.failsafe_mv),
-                failsafe_recover: CellMv(fs_rec),
-                cap_max: BusMa(p.cap_max_ma),
-                pps_cap_max: BusMa(p.pps_cap_max_ma),
-                vooc_max_w: p.vooc_max_w,
-                over_high_temp: Temp01C(p.over_high_temp_01c),
-                warm_target_temp: Temp01C(p.warm_target_temp_01c()),
+    /// Resolve active device policy from profile registry, DT `oplus,batt_num`, factory FV & sysfs,
+    /// respecting optional `cell_series_override` (1 or 2; 0 = auto).
+    pub fn resolve(env: &SysEnv, cell_series_override: u8) -> Self {
+        let model = get_device_model(env);
+        let profile = lookup_profile(&model);
+        let soc_vendor = detect_soc_vendor(env, profile);
+        let osrel = read_trimmed(&env.osrelease_file).unwrap_or_default();
+        let kmi_key = parse_kmi_key(&osrel).unwrap_or_else(|| "unknown".to_string());
+        let factory_fv_mv = probe_factory_fv_mv(env);
+
+        let (series_u8, series_source) =
+            if cell_series_override == 1 || cell_series_override == 2 {
+                (cell_series_override, "conf")
+            } else if let Some(p) = profile {
+                (p.cell_series, "profile")
+            } else if let Some(s) = cached_dt_cell_series(env) {
+                (s, "dt")
+            } else if let Some((s, _)) = probe_cell_series_from_ps(&env.ps_batt_dir) {
+                (s, "sysfs")
+            } else {
+                (2, "default")
             };
+        let cell_series = CellSeries::from_u8(series_u8).unwrap_or(CellSeries::S2);
+
+        if let Some(p) = profile {
+            let mut pol = Self::from_profile(p, &kmi_key);
+            pol.model = model;
+            pol.soc_vendor = soc_vendor;
+            pol.cell_series = cell_series;
+            pol.cell_series_source = series_source;
+            pol.factory_fv = factory_fv_mv.map(CellMv);
+            return pol;
         }
 
         // Unknown device: conservative fallback (factory FV clamped to 4350..4560, or 4450 mV if absent;
         // UFCS default cap conservative 9100 mA unless runtime UFCS_CURR:MAX_VOTER specifies a tighter ceiling).
-        let fv = dev
-            .factory_fv_mv
-            .map(|v| v.clamp(4350, 4560))
-            .unwrap_or(4450);
+        let fv = factory_fv_mv.map(|v| v.clamp(4350, 4560)).unwrap_or(4450);
         let sp = fv;
         let pps_sp = (sp - 10).max(4300);
         let pps_clamp = (fv - 20).clamp(4300, 4480).min(pps_sp);
@@ -481,16 +502,23 @@ impl DevicePolicy {
         let hred = (sp + 10).min(4595);
         let fs = (sp + 15).min(4600);
         let fs_rec = 4200.min(warn);
+        let hw_ufcs = read_ufcs_hw_max_ma(env);
+        let cap_max = if (1500..=11_500).contains(&hw_ufcs) {
+            hw_ufcs
+        } else {
+            9100
+        };
+        let vooc_max_w = read_device_power_w(env).max(0);
 
         Self {
-            model: dev.model.clone(),
-            soc_vendor: dev.soc_vendor,
+            model,
+            soc_vendor,
             cell_series,
-            cell_series_source: dev.cell_series_source,
-            kmi_key: dev.kmi_key.clone(),
+            cell_series_source: series_source,
+            kmi_key,
             profile: None,
-            profile_label: dev.profile_label.clone(),
-            factory_fv,
+            profile_label: "auto".to_string(),
+            factory_fv: factory_fv_mv.map(CellMv),
             fv_default: CellMv(fv),
             setpoint: CellMv(sp),
             pps_setpoint: CellMv(pps_sp),
@@ -502,28 +530,12 @@ impl DevicePolicy {
             hard_red: CellMv(hred),
             failsafe: CellMv(fs),
             failsafe_recover: CellMv(fs_rec),
-            cap_max: BusMa(9100),
+            cap_max: BusMa(cap_max),
             pps_cap_max: BusMa(5000),
-            vooc_max_w: 0,
+            vooc_max_w,
             over_high_temp: Temp01C(510),
             warm_target_temp: Temp01C(500),
         }
-    }
-
-    pub fn resolve(env: &SysEnv, cell_series_override: u8) -> Self {
-        let dev = resolve_device(env, cell_series_override);
-        let mut pol = Self::from_resolved(&dev);
-        if pol.profile.is_none() {
-            let hw_ufcs = read_ufcs_hw_max_ma(env);
-            if (1500..=11_500).contains(&hw_ufcs) {
-                pol.cap_max = BusMa(hw_ufcs);
-            }
-            let dev_w = read_device_power_w(env);
-            if dev_w > 0 {
-                pol.vooc_max_w = dev_w;
-            }
-        }
-        pol
     }
 
     /// Approximate stock UFCS rated power (W) from 11V-bus `cap_max`.
@@ -574,19 +586,6 @@ impl DevicePolicy {
             && self.pps_setpoint.0 <= self.setpoint.0
             && self.ufcs_no_ladder_clamp.0 <= self.setpoint.0
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ResolvedDevice {
-    pub model: String,
-    pub soc_vendor: SocVendor,
-    pub cell_series: u8,
-    pub cell_series_source: &'static str,
-    pub kmi_key: String,
-    pub profile_label: String,
-    pub profile: Option<&'static DeviceProfile>,
-    pub factory_fv_mv: Option<i64>,
-    pub pps_no_ladder_clamp_mv: i64,
 }
 
 /// Normalize a voltage sysfs reading that may be in uV (>20000) or mV (<=20000) into mV.
@@ -901,57 +900,6 @@ pub fn select_ko_for_kernel(mod_dir: &Path, osrelease: &str) -> KoSelection {
     KoSelection::NoneAvailable { kmi }
 }
 
-/// Resolve active device characteristics, respecting optional `cell_series_override` (1 or 2; 0 = auto).
-pub fn resolve_device(env: &SysEnv, cell_series_override: u8) -> ResolvedDevice {
-    let model = get_device_model(env);
-    let profile = lookup_profile(&model);
-    let soc_vendor = detect_soc_vendor(env, profile);
-    let osrel = read_trimmed(&env.osrelease_file).unwrap_or_default();
-    let kmi_key = parse_kmi_key(&osrel).unwrap_or_else(|| "unknown".to_string());
-    let factory_fv_mv = probe_factory_fv_mv(env);
-
-    let (cell_series, cell_series_source) = if cell_series_override == 1 || cell_series_override == 2
-    {
-        (cell_series_override, "conf")
-    } else if let Some(p) = profile {
-        (p.cell_series, "profile")
-    } else if let Some(s) = cached_dt_cell_series(env) {
-        (s, "dt")
-    } else if let Some((s, _)) = probe_cell_series_from_ps(&env.ps_batt_dir) {
-        (s, "sysfs")
-    } else {
-        (2, "default")
-    };
-
-    let profile_label = match profile {
-        Some(p) if p.calibrated => format!("{} (calibrated)", p.model),
-        Some(p) => format!("{} (conservative)", p.model),
-        None => "auto".to_string(),
-    };
-
-    let pps_no_ladder_clamp_mv = if let Some(p) = profile {
-        p.pps_no_ladder_clamp_mv
-    } else if let Some(fv) = factory_fv_mv {
-        let fv_clamped = fv.clamp(4350, 4560);
-        let pps_sp = (fv_clamped - 10).max(4300);
-        (fv_clamped - 20).clamp(4300, 4480).min(pps_sp)
-    } else {
-        4430
-    };
-
-    ResolvedDevice {
-        model,
-        soc_vendor,
-        cell_series,
-        cell_series_source,
-        kmi_key,
-        profile_label,
-        profile,
-        factory_fv_mv,
-        pps_no_ladder_clamp_mv,
-    }
-}
-
 /// Fail-closed platform check: verify core Oplus votables exist before daemon takes over.
 pub fn check_platform_support(env: &SysEnv) -> Result<(), String> {
     PlatformCaps::probe(env).check_support(&env.vot_dir)
@@ -1192,7 +1140,7 @@ fn inspect_oplus_chg_v2(dirs: &[&Path]) -> Option<OplusChgV2Inspect> {
 
 /// Run read-only hardware & kernel reconnaissance (`cvchg recon`), returning a sanitized report.
 pub fn run_recon(env: &SysEnv) -> String {
-    let dev = resolve_device(env, 0);
+    let dev = DevicePolicy::resolve(env, 0);
     let osrel = read_trimmed(&env.osrelease_file).unwrap_or_else(|| "unknown".into());
     let brand = read_prop("ro.product.brand");
     let device_code = read_prop("ro.product.device");
@@ -1227,7 +1175,8 @@ pub fn run_recon(env: &SysEnv) -> String {
     out.push_str("[TOPOLOGY_AND_FV]\n");
     out.push_str(&format!(
         "cell_series={} (source={})\n",
-        dev.cell_series, dev.cell_series_source
+        dev.cell_series.as_u8(),
+        dev.cell_series_source
     ));
     match probe_cell_series_from_dt(env) {
         Some((n, p)) => out.push_str(&format!("dt_oplus_batt_num={} ({})\n", n, p.display())),
@@ -1254,13 +1203,13 @@ pub fn run_recon(env: &SysEnv) -> String {
     }
     out.push_str(&format!(
         "detected_factory_fv_mv={}\n",
-        dev.factory_fv_mv
-            .map(|v| v.to_string())
+        dev.factory_fv
+            .map(|v| v.0.to_string())
             .unwrap_or_else(|| "NA".into())
     ));
     out.push_str(&format!(
         "pps_no_ladder_clamp_mv={}\n\n",
-        dev.pps_no_ladder_clamp_mv
+        dev.pps_no_ladder_clamp.0
     ));
 
     out.push_str("[PATHS]\n");

@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::control::engine::{ControlEngine, StartupObs, TickAction, TickObs};
+use crate::control::engine::{ControlEngine, ControlOut, StartupObs, TickEvent, TickObs};
 use crate::control::sim::policy_and_config_for_model;
 use crate::sys::BatteryLog;
 
@@ -275,7 +275,6 @@ fn replay_csv_records(
         };
         let obs = TickObs {
             now_ms,
-            dry_run: false,
             usb_online: Some(true),
             batt: Some(batt),
             adapter_power: power_mw,
@@ -289,7 +288,7 @@ fn replay_csv_records(
             } else {
                 "0".to_string()
             },
-            ht_hold_exists: engine.high_temp_hold,
+            ht_hold_exists: engine.is_high_temp_hold(),
             kernel_safety: Default::default(),
             health: None,
         };
@@ -297,22 +296,22 @@ fn replay_csv_records(
         let pre_eff_cap = engine.effective_cap_ma();
         let out = engine.step_tick(&obs);
         let eff_cap = pre_eff_cap.max(engine.effective_cap_ma());
+        if let ControlOut::Active { bus_ma, .. } = out.hw.control {
+            assert!(bus_ma >= 0, "negative target in replay: {}", bus_ma);
+            if eff_cap > 0 {
+                assert!(
+                    bus_ma <= eff_cap,
+                    "replay target {} exceeded effective_cap {}",
+                    bus_ma,
+                    eff_cap
+                );
+            }
+        }
         let mut need_finish_tr = false;
 
-        for act in &out.actions {
-            match act {
-                TickAction::WriteCurrent { ma, .. } => {
-                    assert!(*ma >= 0, "negative target in replay: {}", ma);
-                    if eff_cap > 0 {
-                        assert!(
-                            *ma <= eff_cap,
-                            "replay target {} exceeded effective_cap {}",
-                            ma,
-                            eff_cap
-                        );
-                    }
-                }
-                TickAction::CsvRow(r) => match r.note.as_str() {
+        for ev in &out.events {
+            match ev {
+                TickEvent::Csv(r) => match r.note.as_str() {
                     "FAILSAFE" => sum.failsafe_events += 1,
                     "FAILSAFE_BREAKER" => sum.failsafe_breaker = true,
                     "HARD_RED" => sum.hard_red_events += 1,
@@ -323,18 +322,18 @@ fn replay_csv_records(
                     "HIGH_R_MODE" => sum.high_r_latched = true,
                     _ => {}
                 },
-                TickAction::Log(msg) => {
+                TickEvent::Log(msg) => {
                     if msg.starts_with("FAILSAFE latch ") {
                         sum.failsafe_latches += 1;
                     } else if msg.starts_with("TERMINATE") {
                         sum.terminated = true;
                     }
                 }
-                TickAction::TimerReset { .. } => {
+                TickEvent::TimerReset(_) => {
                     sum.timer_resets += 1;
                     need_finish_tr = true;
                 }
-                _ => {}
+                TickEvent::RearmGauge(_) => {}
             }
         }
 
@@ -355,19 +354,19 @@ fn replay_csv_records(
             let _ = engine.finish_timer_reset(Some(post_b), now_ms + 3000, true, 2000, 3, true);
         }
 
-        if engine.engaged {
+        if let Some(a) = engine.active() {
             sum.engaged_rows += 1;
-            sum.max_target_ma = sum.max_target_ma.max(engine.target_current);
+            sum.max_target_ma = sum.max_target_ma.max(a.target.0);
             if row.recorded_target_ma > 0 && row.note.starts_with("adj=") {
-                diff_sum += (engine.target_current - row.recorded_target_ma).abs();
+                diff_sum += (a.target.0 - row.recorded_target_ma).abs();
                 diff_cnt += 1;
             }
-        }
-        if engine.pid.high_r_mode {
-            sum.high_r_latched = true;
-        }
-        if engine.pid.soft_cap_locked {
-            sum.soft_cap_locked = true;
+            if a.pid.dcir.high_r_mode {
+                sum.high_r_latched = true;
+            }
+            if a.pid.ratchet.locked {
+                sum.soft_cap_locked = true;
+            }
         }
     }
 
