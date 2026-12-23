@@ -112,7 +112,7 @@ pub(crate) enum TimerResetPoll {
     CompetingProto,
 }
 
-/// Pure symmetric evaluator for Timer Reset post-pulse polling (UFCS <-> SVOOC crosstalk & recovery).
+/// Pure evaluator for UFCS Timer Reset post-pulse polling (renegotiation & competing SVOOC crosstalk).
 pub(crate) fn eval_timer_reset_poll(
     tr_proto: ActiveProto,
     ct: i64,
@@ -125,15 +125,10 @@ pub(crate) fn eval_timer_reset_poll(
     {
         return TimerResetPoll::CompetingProto;
     }
-    let target_ok = match tr_proto {
-        ActiveProto::Svooc => {
-            ct == ActiveProto::Svooc.chgtype() && vbus > ActiveProto::Svooc.high_v_mv()
-        }
-        ActiveProto::Ufcs => ActiveProto::from_chgtype(ct).is_some_and(|p| {
+    let target_ok = tr_proto == ActiveProto::Ufcs
+        && ActiveProto::from_chgtype(ct).is_some_and(|p| {
             p != ActiveProto::Svooc && caps.supports_proto(ct) && vbus > p.high_v_mv()
-        }),
-        ActiveProto::Pps => false,
-    };
+        });
     if target_ok {
         TimerResetPoll::Renegotiated
     } else {

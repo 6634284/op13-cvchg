@@ -663,7 +663,7 @@ pub const fn timer_reset_peak_drop_req(adapter_peak_ibus: BusMa) -> i64 {
     }
 }
 
-/// Evaluate single-tick adapter throttle condition for on-demand UFCS/SVOOC Timer Reset.
+/// Evaluate single-tick adapter throttle condition for on-demand UFCS Timer Reset.
 /// Removes the legacy `peak >= target - 800` deadlock (which broke 120W GT7 Pro cap=10909 / peak~9100).
 pub const fn eval_timer_reset_throttle(
     cap: BusMa,

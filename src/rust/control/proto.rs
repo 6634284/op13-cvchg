@@ -88,17 +88,17 @@ impl FastProto {
         }
     }
 
-    /// Protocols supporting on-demand MMI pulse Timer Reset (UFCS & AP SVOOC; never PPS).
+    /// Protocols supporting on-demand MMI pulse Timer Reset (UFCS only; never PPS or SVOOC,
+    /// because `mmi_chg=0` deadlocks AP VOOCPHY at 5V while leaving `charge_type=14` latched).
     pub const fn supports_timer_reset(self) -> bool {
-        matches!(self, Self::Ufcs | Self::Svooc)
+        matches!(self, Self::Ufcs)
     }
 
     /// Competing fast-charge protocol to isolate during MMI Timer Reset pulse and detect as crosstalk.
     pub const fn tr_competing_proto(self) -> Option<Self> {
         match self {
             Self::Ufcs => Some(Self::Svooc),
-            Self::Svooc => Some(Self::Ufcs),
-            Self::Pps => None,
+            Self::Svooc | Self::Pps => None,
         }
     }
 

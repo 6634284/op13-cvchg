@@ -27,7 +27,7 @@
 3. **过压红线、CP 压差保护、`TIMER_RESET`、`BUS_DROP` 与满充复充**
    - **11V 电荷泵 VBUS 余量保护与硬断收敛**：在 11V 轨（`< 10.2V`）主动保持 `CP_HEADROOM` 压差余量（`9780 / 9850 mV`，避免高阻/老化电芯触发 SC8547 等电荷泵 10.0V OVP 反复断路），并辅以 11V 开路尖峰跌落检测（`HwTripDetector`）即时 85% 降流收敛。
    - **过压锁存与高电量静置恢复**：`FAILSAFE=4575 mV` 累计 `FAILSAFE_HOLD_TICKS=3` 拍（极端过压 `>= min(FAILSAFE+25, 4610) mV` 瞬锁）锁存 `CHG_DISABLE=1`；除低温压降 `< FAILSAFE_RECOVER_MV` 或拔线外，支持静置无流 `calm_ocv`（`<= warn_zone - 60 mV` 满 5s 降额复充）及高电量 30s 静置交还原厂兜底，杜绝高 SOC 死锁；单次会话连续 2 次触发自动进入原厂熔断交还。
-   - **`CV_ONLY`、高 SOC 粗调超前限幅、`TIMER_RESET`（20s 稳态峰值 + 相对门槛）与 `BUS_DROP`**：高 SOC 粗调受实时实测电流超前余量约束防冲顶；UFCS 与 AP SVOOC 均支持 `TIMER_RESET` 按需伪插拔（采用 20s 滑动窗稳态最小值防瞬时尖峰误触发，触发期自动隔离对向协议并增强瞬时 `wired_online=0` 抗抖）。
+   - **`CV_ONLY`、高 SOC 粗调超前限幅、`TIMER_RESET`（20s 稳态峰值 + 相对门槛）与 `BUS_DROP`**：高 SOC 粗调受实时实测电流超前余量约束防冲顶；UFCS `TIMER_RESET` 采用 20s 滑动窗稳态最小值防瞬时尖峰误触发，触发期自动隔离 `VOOC_DISABLE=1` 并增强瞬时 `wired_online=0` 抗抖。
 
 4. **内核辅助 `cvchg.ko`（`ko_abi=7`）**
    - **`vote` kprobe（`full_hook` + SVOOC 满充票协同）**：严格按 `votable->name` 白名单过滤，`full_hook=1` 仅拦截 `PPS_DISABLE` / `PPS_NOT_ALLOW` / `UFCS_DISABLE` / `UFCS_NOT_ALLOW` 下的 `CHG_FULL_VOTER`（`en=0`）、`CHG_FULL_COOL_VOTER` 与 `CHG_FULL_WARM_VOTER`（`en=0, val=0`）；`svooc_full_hook=1` 独立扩展至 `VOOC_DISABLE` / `VOOC_NOT_ALLOW`，防止提前满充锁死退回 5V。
@@ -100,7 +100,7 @@ cvchg/
 | 内核钩子 | `FULL_HOOK_MAX_TEMP` | `495` | `300..495`（`0.1°C`，钩子温度安全阀） |
 | 内核钩子 | `LADDER_HOOK_ENABLE` | `1` | `0` / `1`（接管期改写阶梯末档电压） |
 | 内核钩子 | `LADDER_MV_MARGIN` | `15` | `0..40`（mV，末档 = `min(eff_setpoint + margin, FAILSAFE-5)`，钳在 `4400..4590`） |
-| Timer Reset | `TIMER_RESET_ENABLE` | `1` | `0` / `1`（UFCS / AP-SVOOC 有效，不对 PPS 触发） |
+| Timer Reset | `TIMER_RESET_ENABLE` | `1` | `0` / `1`（仅 UFCS 有效，不对 PPS / SVOOC 触发） |
 | Timer Reset | `TIMER_RESET_INTERVAL` | `180` | `30..3600`（秒） |
 | Timer Reset | `TIMER_RESET_SOC` | `80` | `1..100`（`%`，低于此电量才触发） |
 | Timer Reset | `TIMER_RESET_MAX` | `8` | `0..20`（单次会话最大次数） |
@@ -131,7 +131,7 @@ cvchg/
 
 ## 近期版本演进
 
-- **`v2.4.0`（`versionCode=150`）**：① **SVOOC 充电加速全面融入默认体系**：无需额外 WebUI 开关，随 `VOOC_ENABLE=1` 默认生效——47 款 AP VOOCPHY 机型支持 100 mA 去阶梯恒压、高电量首帧解锁（`svooc_init_cap_ma`）、满充判定拦截、VOOC/VPHY 双层 `49.5°C` WARM 抬升、副 CP 故障限流与对称按需 `TIMER_RESET`；高通 ADSP 机型自动进入 `VOOC_CURR` 闭环温控 + `49.5°C` WARM + 壳温协同（锁定原厂最高档位并保留电芯阶梯）；② **全协议安全护栏升级**：新增 102/102 跨代验证的保护板电量计 `T_FG` 只读防断（72.0–77.5°C 平滑降流，保留 80.0°C 原厂红线，覆盖 UFCS/PPS/SVOOC）、11V 电荷泵 VBUS 余量保护（`9780/9850 mV`）与开路尖峰跌落收敛、高 SOC 粗调超前限幅、`calm_ocv` 与高电量 30s 静置交还原厂恢复、OEM OCP 选票（`IBUS_OVER_VOTER`/`IBAT_OVER_VOTER`/`SVOOC_CURR_OCP_VOTER`）尊重、以及 `ko_abi=7` 软重启自动热替换与 C16.0.10.600 5-load 指令扫描修复；③ **配置与 WebUI 整合**：`CAP_MAX` 更名为 `UFCS_CAP_MAX`（零破坏自动迁移旧配置），`PPS_CAP_MAX`（放开至 `500..6000 mA`）与 `SVOOC_CAP_MAX` 三协议彻底解耦；壳温注入升级为默认开启 + 滞回温度门控（UFCS/PPS ≥37°C / SVOOC ≥33°C），WebUI 实时准确展示门控状态；诊断页进程与内核钩子卡片全面按功能聚合展示。
+- **`v2.4.0`（`versionCode=150`）**：① **SVOOC 充电加速全面融入默认体系**：无需额外 WebUI 开关，随 `VOOC_ENABLE=1` 默认生效——47 款 AP VOOCPHY 机型支持 100 mA 去阶梯恒压、高电量首帧解锁（`svooc_init_cap_ma`）、满充判定拦截、VOOC/VPHY 双层 `49.5°C` WARM 抬升与副 CP 故障限流；高通 ADSP 机型自动进入 `VOOC_CURR` 闭环温控 + `49.5°C` WARM + 壳温协同（锁定原厂最高档位并保留电芯阶梯）；② **全协议安全护栏升级**：新增 102/102 跨代验证的保护板电量计 `T_FG` 只读防断（72.0–77.5°C 平滑降流，保留 80.0°C 原厂红线，覆盖 UFCS/PPS/SVOOC）、11V 电荷泵 VBUS 余量保护（`9780/9850 mV`）与开路尖峰跌落收敛、高 SOC 粗调超前限幅、`calm_ocv` 与高电量 30s 静置交还原厂恢复、OEM OCP 选票（`IBUS_OVER_VOTER`/`IBAT_OVER_VOTER`/`SVOOC_CURR_OCP_VOTER`）尊重、以及 `ko_abi=7` 软重启自动热替换与 C16.0.10.600 5-load 指令扫描修复；③ **配置与 WebUI 整合**：`CAP_MAX` 更名为 `UFCS_CAP_MAX`（零破坏自动迁移旧配置），`PPS_CAP_MAX`（放开至 `500..6000 mA`）与 `SVOOC_CAP_MAX` 三协议彻底解耦；壳温注入升级为默认开启 + 滞回温度门控（UFCS/PPS ≥37°C / SVOOC ≥33°C），WebUI 实时准确展示门控状态；诊断页进程与内核钩子卡片全面按功能聚合展示。
 - **`v2.3.0`（`versionCode=130`）**：完成多机型四阶段架构重构——引入强类型物理量纲（`CellMv`/`CellMa`/`BusMa`/`Temp01C`）、`PlatformCaps` + `DevicePolicy` 配置单一真源、`ChargePhase` ADT 纯函数控制引擎、两级 Min-Vote 仲裁器（将原厂硬件安全选票由影子观测转正为 Stage B 实控约束）与 59 款 DTBO `UFCS` 封顶标定；内置零依赖纯 Rust `.zip` 脱敏诊断包导出、COUI 液态玻璃统一视觉、以及 2RC 电热闭环物理仿真与实机 CSV 反事实回放测试套件。
 - **`v2.2.0`（`versionCode=120`）**：① 完成 22 款欧加真联发科天玑 9300–9600 机型（52 组 `boot.img` + `dtbo.img` + `vendor_dlkm.img` 跨 ColorOS 14–17 / Linux 6.1–6.18）全量离线 DTBO 标定与 `oplus_chg_v2.ko` 验核：实证 52/52 均直接复用现有 5 世代云端 GKI `.ko`（`this_module` 与 11/11 符号 CRC 100% 逐比特一致），新增/转正全部 22 款天玑精标 Profile（含 `PHZ110` Find X7 2S `4470 mV` 护栏、`PLC110` Ace 5 至尊版 2S `3000 mA` PPS、`PMB110` Ace 6 至尊版 2S 120W、`RMX6688` GT7 转正、`PMX110` Find X10 Pro Max `6.18` 等，总计 59 款 Profile）；② 修复天玑 9500 家族（Find X9 / X9 Pro / X9s Pro / Ace 6 至尊版）原厂 `OVER_HIGH = 500`（50.0°C）触发 `warm_hook` 强校验 `v_hi <= 500` 拒写的运行期 Bug（自适应限幅写 `495 = 49.5°C`，严格保留原厂 `50.0°C` 过温保护，510/530 机型仍维持 `500` 零变更）；③ `WARM_SCAN_MAX_INSNS` 提至 `6144` 并补齐 `init_normal_high_temp_range + reset_temp_range` 第三级回退，达成 **99/99 组高通+天玑固件三钩子（高通四钩子）100% 命中**。
 - **`v2.1.1`（`versionCode=111`）**：① 修复 ColorOS `17.0.2.30x` 新版 `oplus_chg_v2.ko` 将温区状态机重构至 `oplus_{ufcs,pps}_set_current_temp_normal_range` 并在 `nh-4` 插入 `-EINVAL (-22)` 可选子温区导致一加 13T 等 `.300`/`.301` 机型 `warm_hook` 探针未注册的问题（15/15 `.30x` + 32/32 旧版全部 4/4 命中）；② 修复 `6.18-android17-5-4k.ko`（`PYB110`）因 GitHub 镜像停更在 `6.18.0-rc6` 导致 `this_module=0x540` 与实机 `0x680` 不符被拒载的问题（改用 Google 官方精确提交 `5489049a8442` 并锁死 `0x680 / init@0x178 / exit@0x600` 门禁）；③ CI Runner 固定为 `ubuntu-24.04` 消除微软源 403 偶发抖动。

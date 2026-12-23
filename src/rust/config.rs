@@ -1023,8 +1023,8 @@ pub fn render_default_conf_for_policy(policy: &DevicePolicy) -> String {
          LADDER_HOOK_ENABLE={ladder_hook_enable}\n\
          # LADDER_MV_MARGIN={ladder_mv_margin}    # 阶梯末档 = min(eff_setpoint + margin, FAILSAFE-5)（钳在 4400..4590）\n\
          \n\
-         # ---- Timer Reset 按需伪插拔（UFCS / AP-SVOOC 有效，禁止对 PPS 触发）----\n\
-         # 触发前先撤当前协议控流并临时隔离另一协议（UFCS 禁 VOOC，SVOOC 禁 UFCS），结束后恢复。\n\
+         # ---- Timer Reset 按需伪插拔（仅 UFCS 有效，禁止对 PPS / SVOOC 触发）----\n\
+         # 触发前先撤 UFCS_CURR 并临时置 VOOC_DISABLE=1（结束后恢复），防双协议头切 SVOOC。\n\
          # TIMER_RESET_ENABLE={timer_reset_enable}\n\
          # TIMER_RESET_INTERVAL={timer_reset_interval}\n\
          # TIMER_RESET_SOC={timer_reset_soc}\n\

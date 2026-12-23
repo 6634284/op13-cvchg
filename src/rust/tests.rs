@@ -6991,18 +6991,18 @@ fn test_shell_inject_state_matrix_and_failsafe_high_soc_30s_handover() {
 }
 
 #[test]
-fn test_svooc_timer_reset_trigger_isolation_and_renegotiate_grace() {
+fn test_timer_reset_ufcs_only_isolation_and_hw_fault_guard() {
     use crate::control::thresholds::{KernelSafetyParseResult, KernelSafetyVote, SvoocStat};
     use crate::control::{eval_timer_reset_poll, TickEvent, TimerResetPoll};
     use crate::device::PlatformCaps;
     use crate::sys::read_trimmed;
 
-    // 0. FastProto Timer Reset strategy invariants & symmetric eval_timer_reset_poll matrix
+    // 0. FastProto Timer Reset strategy invariants: UFCS-only (never SVOOC or PPS)
     assert!(FastProto::Ufcs.supports_timer_reset());
-    assert!(FastProto::Svooc.supports_timer_reset());
+    assert!(!FastProto::Svooc.supports_timer_reset());
     assert!(!FastProto::Pps.supports_timer_reset());
     assert_eq!(FastProto::Ufcs.tr_competing_proto(), Some(FastProto::Svooc));
-    assert_eq!(FastProto::Svooc.tr_competing_proto(), Some(FastProto::Ufcs));
+    assert_eq!(FastProto::Svooc.tr_competing_proto(), None);
     assert_eq!(FastProto::Pps.tr_competing_proto(), None);
     assert_eq!(FastProto::Ufcs.disable_node(), "UFCS_DISABLE");
     assert_eq!(FastProto::Svooc.disable_node(), "VOOC_DISABLE");
@@ -7013,34 +7013,21 @@ fn test_svooc_timer_reset_trigger_isolation_and_renegotiate_grace() {
         has_ap_voocphy: true,
         ..Default::default()
     };
-    assert_eq!(eval_timer_reset_poll(FastProto::Svooc, 14, 9200, &caps_all), TimerResetPoll::Renegotiated);
-    assert_eq!(eval_timer_reset_poll(FastProto::Svooc, 14, 5100, &caps_all), TimerResetPoll::Continue);
-    assert_eq!(eval_timer_reset_poll(FastProto::Svooc, 15, 9200, &caps_all), TimerResetPoll::CompetingProto);
     assert_eq!(eval_timer_reset_poll(FastProto::Ufcs, 15, 9200, &caps_all), TimerResetPoll::Renegotiated);
     assert_eq!(eval_timer_reset_poll(FastProto::Ufcs, 15, 5100, &caps_all), TimerResetPoll::Continue);
     assert_eq!(eval_timer_reset_poll(FastProto::Ufcs, 14, 9200, &caps_all), TimerResetPoll::CompetingProto);
 
-    let (base, mut env) = make_temp_env("svooc_timer_reset");
+    let (base, mut env) = make_temp_env("ufcs_only_timer_reset");
     let vooc_dt = env.dt_root.join("soc/oplus,vooc");
     fs::create_dir_all(&vooc_dt).unwrap();
     fs::write(vooc_dt.join("oplus,voocphy_support"), 2u32.to_be_bytes()).unwrap();
     fs::write(env.device_model_cache_file(), "PKJ110\n").unwrap();
     fs::write(&env.proc_modules, "cvchg 145808 0 - Live 0x0\n").unwrap();
-    fs::write(env.cvchg_param_dir.join("svooc_ibus_ma"), "0\n").unwrap();
-    fs::write(env.cvchg_param_dir.join("svooc_init_cap_ma"), "9100\n").unwrap();
     fs::write(&env.conf_path, "UFCS_ENABLE=1\nVOOC_ENABLE=1\nPPS_ENABLE=1\nTIMER_RESET_ENABLE=1\n").unwrap();
 
-    // 1. REAL (dry_run=false) disk write verification of competing-protocol isolation & restore
+    // 1. REAL (dry_run=false) disk write verification of UFCS -> VOOC_DISABLE isolation & restore
     let mut ctl_io = Controller::new(env.clone());
     ctl_io.disarm_cleanup_for_test();
-    ctl_io.isolate_competing_proto_for_tr(FastProto::Svooc);
-    assert_eq!(read_trimmed(&env.vot_dir.join("UFCS_DISABLE/force_active")).as_deref(), Some("1"));
-    assert_eq!(read_trimmed(&env.vot_dir.join("UFCS_DISABLE/force_val")).as_deref(), Some("1"));
-    assert_eq!(read_trimmed(&env.vot_dir.join("VOOC_DISABLE/force_active")).as_deref(), Some("0"));
-    ctl_io.restore_temp_proto_disable();
-    assert_eq!(read_trimmed(&env.vot_dir.join("UFCS_DISABLE/force_active")).as_deref(), Some("0"));
-    assert_eq!(read_trimmed(&env.vot_dir.join("UFCS_DISABLE/force_val")).as_deref(), Some("0"));
-
     ctl_io.isolate_competing_proto_for_tr(FastProto::Ufcs);
     assert_eq!(read_trimmed(&env.vot_dir.join("VOOC_DISABLE/force_active")).as_deref(), Some("1"));
     assert_eq!(read_trimmed(&env.vot_dir.join("VOOC_DISABLE/force_val")).as_deref(), Some("1"));
@@ -7048,7 +7035,7 @@ fn test_svooc_timer_reset_trigger_isolation_and_renegotiate_grace() {
     ctl_io.restore_temp_proto_disable();
     assert_eq!(read_trimmed(&env.vot_dir.join("VOOC_DISABLE/force_active")).as_deref(), Some("0"));
 
-    // 2. Engine trigger, cp_fault / hardware safety voter fail-closed guard, & grace-window symmetry
+    // 2. SVOOC must NEVER trigger mmi_chg=0 Timer Reset even on sustained 9A -> 7.2A drop
     env.dry_run = true;
     let sv_ok = SvoocStat {
         curr_ok: true,
@@ -7063,16 +7050,44 @@ fn test_svooc_timer_reset_trigger_isolation_and_renegotiate_grace() {
         txbuff_ok: true,
         ..Default::default()
     };
-    let mut ctl = Controller::new(env.clone());
-    ctl.disarm_cleanup_for_test();
-
-    let mk = |now_ms: u64, vbat: i64, ibat: i64, vbus: i64, sv: SvoocStat, ks: Option<(&str, i64)>| TickObs {
+    let mut ctl_sv = Controller::new(env.clone());
+    ctl_sv.disarm_cleanup_for_test();
+    let mk_sv = |now_ms: u64, ibat: i64| TickObs {
         now_ms,
         usb_online: Some(true),
         adapter_power: 100_000,
         cpa_power: 100_000,
         cvchg_loaded: true,
-        svooc_stat: Some(sv),
+        svooc_stat: Some(sv_ok),
+        batt: Some(BatteryLog {
+            charge_type: 14,
+            wired_online: 1,
+            wired_vbus_mv: 9200,
+            ui_soc: 45,
+            vbat_mv: 4420,
+            ibat_ma: ibat,
+            batt_temp: 420,
+            ..Default::default()
+        }),
+        ..TickObs::default()
+    };
+    for sec in [1u64, 15, 30, 160, 175, 180, 181, 182, 185, 190] {
+        let out = ctl_sv.engine.step_tick(&mk_sv(sec * 1000, if sec < 180 { 8900 } else { 7200 }));
+        assert!(
+            !out.events.iter().any(|e| matches!(e, TickEvent::TimerReset(_))),
+            "SVOOC must not trigger UFCS mmi_chg=0 TimerReset"
+        );
+    }
+
+    // 3. UFCS TR: non-cable OEM safety voter blocks TR while healthy CABLE_MAX_VOTER allows it
+    let mut ctl = Controller::new(env.clone());
+    ctl.disarm_cleanup_for_test();
+    let mk_ufcs = |now_ms: u64, ibat: i64, ks: Option<(&str, i64)>| TickObs {
+        now_ms,
+        usb_online: Some(true),
+        adapter_power: 100_000,
+        cpa_power: 100_000,
+        cvchg_loaded: true,
         kernel_safety: KernelSafetyParseResult {
             vote: ks.map(|(voter, ma)| KernelSafetyVote {
                 voter: voter.to_string(),
@@ -7083,66 +7098,34 @@ fn test_svooc_timer_reset_trigger_isolation_and_renegotiate_grace() {
             node_missing: false,
         },
         batt: Some(BatteryLog {
-            charge_type: 14,
+            charge_type: 15,
             wired_online: 1,
-            wired_vbus_mv: vbus,
+            wired_vbus_mv: 9200,
             ui_soc: 45,
-            vbat_mv: vbat,
+            vbat_mv: 4450,
             ibat_ma: ibat,
             batt_temp: 420,
             ..Default::default()
         }),
         ..TickObs::default()
     };
-
-    // Sustain 8900mA peak for >20s and past 153s (85% of 180s interval)
     for sec in [1u64, 15, 30, 160, 175] {
-        let out = ctl.engine.step_tick(&mk(sec * 1000, 4420, 8900, 9200, sv_ok, None));
+        let out = ctl.engine.step_tick(&mk_ufcs(sec * 1000, 8900, None));
         ctl.apply_tick_output(out);
     }
-    assert!(ctl.engine.active().unwrap().peak_tracker.peak_ibus.0 >= 8800);
-
-    // 2a. Fail-closed: slave CP fault (cp_fault=35) must block Timer Reset even when cur_ibus lags target by >1A
-    let mut sv_fault = sv_ok;
-    sv_fault.cp_fault = 35;
     for sec in 176u64..=179 {
-        let out = ctl.engine.step_tick(&mk(sec * 1000, 4450, 2400, 9100, sv_fault, None));
+        let out = ctl.engine.step_tick(&mk_ufcs(sec * 1000, 2400, Some(("BAD_SUBBOARD_VOTER", 3500))));
         assert!(
             !out.events.iter().any(|e| matches!(e, TickEvent::TimerReset(_))),
-            "cp_fault > 0 must block Timer Reset"
+            "BAD_SUBBOARD_VOTER must block UFCS Timer Reset"
         );
     }
-    // Fail-closed: non-cable OEM safety voter (BAD_SUBBOARD_VOTER) must also block Timer Reset
-    for sec in 180u64..=183 {
-        let out = ctl.engine.step_tick(&mk(
-            sec * 1000,
-            4450,
-            2400,
-            9100,
-            sv_ok,
-            Some(("BAD_SUBBOARD_VOTER", 3500)),
-        ));
-        assert!(
-            !out.events.iter().any(|e| matches!(e, TickEvent::TimerReset(_))),
-            "BAD_SUBBOARD_VOTER must block Timer Reset"
-        );
-    }
-    // Restore target to 9100 before testing clean adapter throttle (with healthy CABLE_MAX_VOTER=10000 present)
     if let Some(a) = ctl.engine.active_mut() {
         a.target = BusMa(9100);
     }
-
-    // 2b. Clean 100W SVOOC brick throttle 8900 -> 7200mA triggers Timer Reset even with CABLE_MAX_VOTER active
     let mut fired = false;
     for sec in 185u64..=192 {
-        let out = ctl.engine.step_tick(&mk(
-            sec * 1000,
-            4485,
-            7200,
-            9130,
-            sv_ok,
-            Some(("CABLE_MAX_VOTER", 10_000)),
-        ));
+        let out = ctl.engine.step_tick(&mk_ufcs(sec * 1000, 7200, Some(("CABLE_MAX_VOTER", 10_000))));
         if out.events.iter().any(|e| matches!(e, TickEvent::TimerReset("adapter_throttle"))) {
             fired = true;
             ctl.apply_tick_output(out);
@@ -7150,38 +7133,12 @@ fn test_svooc_timer_reset_trigger_isolation_and_renegotiate_grace() {
         }
         ctl.apply_tick_output(out);
     }
-    assert!(fired, "AP SVOOC 3-minute 8900->7200mA throttle must trigger TimerReset");
-    assert_eq!(ctl.engine.session.timer_reset_count, 1);
-    assert_eq!(read_trimmed(&env.cvchg_param_dir.join("svooc_init_cap_ma")).as_deref(), Some("9100"));
+    assert!(fired, "UFCS throttle with healthy CABLE_MAX_VOTER must trigger Timer Reset");
 
-    // 3a. SVOOC TR finishing with renego_ok=false on ct=14 5V arms 8s grace window
+    // 4. UFCS TR finishing on competing SVOOC (ct=14) must not arm 8s grace window
     let _ = ctl.engine.finish_timer_reset(
         Some(BatteryLog {
             charge_type: 14,
-            wired_online: 1,
-            wired_vbus_mv: 5100,
-            ui_soc: 45,
-            vbat_mv: 4200,
-            ibat_ma: 0,
-            batt_temp: 420,
-            ..Default::default()
-        }),
-        200_000,
-        false,
-        2000,
-        12,
-        true,
-    );
-    assert_eq!(
-        ctl.engine.active().unwrap().renegotiate_until_ms,
-        208_000,
-        "SVOOC TR must arm 8s renegotiate grace window when still on ct==14 5V"
-    );
-
-    // 3b. Symmetric crosstalk guard: SVOOC TR finishing on competing UFCS (ct=15) MUST NOT arm 8s grace window
-    let _ = ctl.engine.finish_timer_reset(
-        Some(BatteryLog {
-            charge_type: 15,
             wired_online: 1,
             wired_vbus_mv: 9200,
             ui_soc: 45,
@@ -7196,11 +7153,7 @@ fn test_svooc_timer_reset_trigger_isolation_and_renegotiate_grace() {
         2,
         true,
     );
-    assert_eq!(
-        ctl.engine.active().unwrap().renegotiate_until_ms,
-        0,
-        "SVOOC TR landing on competing UFCS (ct=15) must not arm 8s grace window"
-    );
+    assert_eq!(ctl.engine.active().unwrap().renegotiate_until_ms, 0);
 
     let _ = fs::remove_dir_all(&base);
 }
