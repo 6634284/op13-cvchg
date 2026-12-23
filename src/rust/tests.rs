@@ -6582,3 +6582,367 @@ fn test_high_soc_coarse_lead_guards_and_calm_ocv_failsafe_recover() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn test_ufcs_cap_max_migration_and_legacy_alias() {
+    use crate::config::conf_update_keys;
+
+    let (base, env) = make_temp_env("ufcs_cap_max_migration");
+
+    // 1. Legacy CAP_MAX reads cleanly into ufcs_cap_max
+    fs::write(&env.conf_path, "# user comment\nCAP_MAX=7300\nTHERMAL_TARGET=440\n").unwrap();
+    let cfg_legacy = Config::parse_file(&env.conf_path);
+    assert_eq!(cfg_legacy.ufcs_cap_max, 7300);
+
+    // 2. UFCS_CAP_MAX takes precedence over legacy CAP_MAX regardless of key ordering
+    fs::write(&env.conf_path, "UFCS_CAP_MAX=8500\nCAP_MAX=5000\n").unwrap();
+    assert_eq!(Config::parse_file(&env.conf_path).ufcs_cap_max, 8500);
+    fs::write(&env.conf_path, "CAP_MAX=5000\nUFCS_CAP_MAX=8500\n").unwrap();
+    assert_eq!(Config::parse_file(&env.conf_path).ufcs_cap_max, 8500);
+
+    // 3. conf_update_keys migrates CAP_MAX= in-place to UFCS_CAP_MAX= without leaving duplicates
+    fs::write(&env.conf_path, "# keep comment\nCAP_MAX=7300\nPPS_CAP_MAX=5000\n").unwrap();
+    assert!(conf_update_keys(&env, &["UFCS_CAP_MAX=8000".into()], false));
+    let migrated = fs::read_to_string(&env.conf_path).unwrap();
+    assert!(migrated.contains("# keep comment\n"));
+    assert!(migrated.contains("UFCS_CAP_MAX=8000\n"));
+    assert!(!migrated.contains("\nCAP_MAX="));
+
+    // 4. WebUI set_conf / status use UFCS_CAP_MAX and POLICY_UFCS_CAP_MAX
+    let (rc, out) = dispatch_webui(&env, &["set_conf".into(), "UFCS_CAP_MAX=8800".into()]);
+    assert_eq!(rc, 0, "{}", out);
+    let (rc_s, st) = dispatch_webui(&env, &["status".into()]);
+    assert_eq!(rc_s, 0);
+    assert!(st.contains("CFG_UFCS_CAP_MAX=8800\n"), "{}", st);
+    assert!(st.contains("POLICY_UFCS_CAP_MAX=9100\n"), "{}", st);
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_svooc_default_on_vooc_toggle_and_reset_conf_init_cap_sync() {
+    use crate::sys::read_trimmed;
+
+    let (base, env) = make_temp_env("svooc_default_reset_sync");
+    let vooc_dt = env.dt_root.join("soc/oplus,vooc");
+    fs::create_dir_all(&vooc_dt).unwrap();
+    fs::write(vooc_dt.join("oplus,voocphy_support"), 3u32.to_be_bytes()).unwrap();
+    fs::write(env.device_model_cache_file(), "PKG110\n").unwrap();
+    let init_param = env.cvchg_param_dir.join("svooc_init_cap_ma");
+    fs::write(&init_param, "0\n").unwrap();
+
+    // 1. Default config enables SVOOC_CV_ENABLE=1
+    let (cfg0, pol0) = load_config_and_policy(&env);
+    assert_eq!(cfg0.svooc_cv_enable, 1);
+    assert_eq!(pol0.svooc_cap_max(), BusMa(7300));
+
+    // 2. Disabling VOOC_ENABLE=0 succeeds cleanly (no svooc_cv_needs_vooc rejection) & zeroes svooc_init_cap_ma
+    let (rc0, out0) = dispatch_webui(&env, &["set_conf".into(), "VOOC_ENABLE=0".into()]);
+    assert_eq!(rc0, 0, "VOOC_ENABLE=0 must succeed with default SVOOC_CV_ENABLE=1: {}", out0);
+    assert_eq!(read_trimmed(&init_param).as_deref(), Some("0"));
+
+    // 3. Re-enabling VOOC_ENABLE=1 restores pre-armed 7300mA
+    let (rc1, out1) = dispatch_webui(&env, &["set_conf".into(), "VOOC_ENABLE=1".into()]);
+    assert_eq!(rc1, 0, "{}", out1);
+    assert_eq!(read_trimmed(&init_param).as_deref(), Some("7300"));
+
+    // 4. reset_conf with ctl_pid==0 and !ht_hold must re-sync svooc_init_cap_ma back to policy 7300mA
+    fs::write(&init_param, "5000\n").unwrap();
+    let (rc_r, out_r) = dispatch_webui(&env, &["reset_conf".into()]);
+    assert_eq!(rc_r, 0, "{}", out_r);
+    assert_eq!(
+        read_trimmed(&init_param).as_deref(),
+        Some("7300"),
+        "reset_conf must re-arm svooc_init_cap_ma to default policy when not in HT hold"
+    );
+
+    // 5. reset_conf during high-temp hold must leave svooc_init_cap_ma cleared at 0
+    fs::write(
+        &env.content_file,
+        ",498,480,4350,4348,-4000,55,55,1,14,0,4000,9200,55,1,4500,6000,3000,1,98,3800,5900\n",
+    )
+    .unwrap();
+    let (rc_ht, out_ht) = dispatch_webui(&env, &["reset_conf".into()]);
+    assert_eq!(rc_ht, 0, "{}", out_ht);
+    assert!(out_ht.contains("DEFERRED_HIGH_TEMP=1\n"), "{}", out_ht);
+    assert_eq!(read_trimmed(&init_param).as_deref(), Some("0"));
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_hook_gates_zero_leak_on_5v_dcp_pd_and_post_full_trickle() {
+    use crate::control::thresholds::SvoocStat;
+
+    let (base, env) = make_temp_env("hook_gates_zero_leak");
+    let vooc_dt = env.dt_root.join("soc/oplus,vooc");
+    fs::create_dir_all(&vooc_dt).unwrap();
+    fs::write(vooc_dt.join("oplus,voocphy_support"), 3u32.to_be_bytes()).unwrap();
+    fs::write(env.device_model_cache_file(), "PKG110\n").unwrap();
+    fs::write(&env.conf_path, "VOOC_ENABLE=1\nSHELL_TEMP_INJECT=1\n").unwrap();
+
+    let sv_ok = Some(SvoocStat {
+        curr_ok: true,
+        full_ok: true,
+        warm_ok: true,
+        ap_seen: 12,
+        warm_cap: true,
+        warm_act: true,
+        warm_orig: Temp01C(440),
+        warm_tgt: Temp01C(495),
+        warm_hi: Temp01C(500),
+        txbuff_ok: true,
+        ..Default::default()
+    });
+    let mut ctl = Controller::new(env.clone());
+    ctl.disarm_cleanup_for_test();
+
+    let mk = |now_ms: u64, ct: i64, vbus: i64, temp: i64, soc: i64| TickObs {
+        now_ms,
+        usb_online: Some(true),
+        adapter_power: 80_000,
+        cpa_power: 80_000,
+        cvchg_loaded: true,
+        svooc_stat: sv_ok,
+        batt: Some(BatteryLog {
+            charge_type: ct,
+            wired_online: 1,
+            wired_vbus_mv: vbus,
+            ui_soc: soc,
+            vbat_mv: 4200,
+            ibat_ma: 1500,
+            batt_temp: temp,
+            ..Default::default()
+        }),
+        ..TickObs::default()
+    };
+
+    // 1. Steady 5V DCP (<41°C) must NOT arm warm / svooc_warm / shell_inject
+    let o_dcp = ctl.engine.step_tick(&mk(1000, 4, 5150, 385, 50));
+    assert!(!o_dcp.hw.hooks.warm && !o_dcp.hw.hooks.svooc_warm);
+    assert_eq!(o_dcp.hw.hooks.shell_inject_val, None);
+
+    // 2. 18W PD (type=6) even at 43.0°C must NOT leak warm / svooc_warm / shell_inject
+    let o_pd = ctl.engine.step_tick(&mk(2000, 6, 9000, 430, 50));
+    assert!(!o_pd.hw.hooks.warm && !o_pd.hw.hooks.svooc_warm);
+    assert_eq!(o_pd.hw.hooks.shell_inject_val, None);
+
+    // 3. Post-100% 5V trickle (DCP 5.15V & SVOOC 5.15V) must NOT arm warm / svooc_warm / shell_inject
+    let o_full_dcp = ctl.engine.step_tick(&mk(3000, 4, 5150, 440, 100));
+    assert!(!o_full_dcp.hw.hooks.warm && !o_full_dcp.hw.hooks.svooc_warm);
+    assert_eq!(o_full_dcp.hw.hooks.shell_inject_val, None);
+
+    let o_full_sv = ctl.engine.step_tick(&mk(4000, 14, 5150, 440, 100));
+    assert!(!o_full_sv.hw.hooks.warm && !o_full_sv.hw.hooks.svooc_warm);
+    assert_eq!(o_full_sv.hw.hooks.shell_inject_val, None);
+
+    // 4. Hot cold-plug SVOOC pre-neg (DCP 5V at 45.5°C, soc=50) DOES pre-arm svooc_warm & shell_inject
+    let o_hot = ctl.engine.step_tick(&mk(5000, 4, 5150, 455, 50));
+    assert!(o_hot.hw.hooks.svooc_warm);
+    assert_eq!(o_hot.hw.hooks.shell_inject_val, Some(360));
+
+    // 5. desired_hw(&self) purity: repeated calls return identical snapshots without mutating state
+    let hw_a = ctl.engine.desired_hw(None, sv_ok.as_ref(), true, false);
+    let hw_b = ctl.engine.desired_hw(None, sv_ok.as_ref(), true, false);
+    assert_eq!(hw_a, hw_b);
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_adsp_vooc_assist_tfg_guard_ocp_and_vooc_curr_nodes() {
+    use crate::control::thresholds::{KernelSafetyParseResult, KernelSafetyVote, TfgStat};
+    use crate::control::{ControlOut, TickEvent};
+
+    let (base, env) = make_temp_env("adsp_tfg_ocp_nodes");
+    fs::create_dir_all(env.dt_root.join("soc/oplus,vooc")).unwrap();
+    fs::write(env.dt_root.join("soc/oplus,vooc/oplus,voocphy_support"), 1u32.to_be_bytes()).unwrap();
+    fs::create_dir_all(env.vot_dir.join("VOOC_CURR")).unwrap();
+    fs::write(env.vot_dir.join("VOOC_CURR/force_val"), "0\n").unwrap();
+    fs::write(env.vot_dir.join("VOOC_CURR/force_active"), "0\n").unwrap();
+    fs::write(
+        env.vot_dir.join("VOOC_CURR/status"),
+        "VOOC_CURR: SVOOC_CURR_OCP_VOTER:\t\ten=1 v=3000\nVOOC_CURR: effective=SVOOC_CURR_OCP_VOTER type=Min v=3000\n",
+    )
+    .unwrap();
+    fs::write(&env.conf_path, "THERMAL_TARGET=480\nVOOC_ENABLE=1\n").unwrap();
+
+    // 1. webui nodes exposes VOOC_CURR when present
+    let (rc_n, nodes_out) = dispatch_webui(&env, &["nodes".into()]);
+    assert_eq!(rc_n, 0);
+    assert!(nodes_out.contains("FAV=VOOC_CURR|0|0\n"), "{}", nodes_out);
+    assert!(nodes_out.contains("EFF=VOOC_CURR|"), "{}", nodes_out);
+
+    // 2. AdspVoocAssist enforces TfgGuardState & SVOOC_CURR_OCP_VOTER
+    let mut ctl = Controller::new(env.clone());
+    ctl.disarm_cleanup_for_test();
+    let mk = |now_ms: u64, tfg_t: i64, seq: u32, ks_ma: Option<i64>| TickObs {
+        now_ms,
+        usb_online: Some(true),
+        adapter_power: 100_000,
+        cpa_power: 100_000,
+        cvchg_loaded: true,
+        tfg_stat: Some(TfgStat {
+            ok: true,
+            temp_01c: Temp01C(tfg_t),
+            seq,
+        }),
+        kernel_safety: KernelSafetyParseResult {
+            vote: ks_ma.map(|ma| KernelSafetyVote {
+                voter: "SVOOC_CURR_OCP_VOTER".to_string(),
+                limit: BusMa(ma),
+                hard_stop: ma == 0,
+            }),
+            malformed_lines: 0,
+            node_missing: false,
+        },
+        batt: Some(BatteryLog {
+            charge_type: 14,
+            wired_online: 1,
+            wired_vbus_mv: 9200,
+            ui_soc: 35,
+            vbat_mv: 4180,
+            ibat_ma: 8500,
+            batt_temp: 370,
+            ..Default::default()
+        }),
+        ..TickObs::default()
+    };
+
+    let o1 = ctl.engine.step_tick(&mk(1000, 680, 1, None));
+    assert_eq!(o1.hw.control, ControlOut::AdspAssist { vooc_curr_ma: 9100 });
+
+    // Hot T_FG ramp (74.0°C -> 77.5°C) must engage TFG_PROTECT and pull VOOC_CURR well below 9100mA
+    let mut saw_tfg_log = false;
+    let mut last_ma = 9100i64;
+    for step in 1..=8u64 {
+        let out = ctl.engine.step_tick(&mk(1000 + step * 1000, 735 + (step as i64) * 5, 1 + step as u32, None));
+        if out.events.iter().any(|e| matches!(e, TickEvent::Log(m) if m.contains("TFG_PROTECT on"))) {
+            saw_tfg_log = true;
+        }
+        if let ControlOut::AdspAssist { vooc_curr_ma } = out.hw.control {
+            last_ma = vooc_curr_ma;
+        }
+    }
+    assert!(saw_tfg_log, "AdspVoocAssist must engage TfgGuardState when T_FG rises");
+    assert!(last_ma < 7500, "T_FG guard must derate ADSP VOOC_CURR below 7500mA, got {}", last_ma);
+
+    // SVOOC_CURR_OCP_VOTER=3000mA must hard-cap ADSP VOOC_CURR <= 3000mA
+    let o_ocp = ctl.engine.step_tick(&mk(12_000, 680, 20, Some(3000)));
+    assert_eq!(o_ocp.hw.control, ControlOut::AdspAssist { vooc_curr_ma: 3000 });
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_shell_inject_state_matrix_and_failsafe_high_soc_30s_handover() {
+    use crate::control::{ControlOut, TickEvent};
+
+    // 1. WebUI SHELL_INJECT_STATE & SHELL_INJECT_GATE_TEMP semantic matrix
+    let (base, env) = make_temp_env("shell_state_and_30s_rest");
+    // Unplugged (wired_online=0, charge_type=0)
+    fs::write(
+        &env.content_file,
+        ",320,310,4100,4098,100,60,60,0,0,0,0,0,60,0,4500,6000,3000,1,98,3800,5900\n",
+    )
+    .unwrap();
+    let (_, s_unplug) = dispatch_webui(&env, &["status".into()]);
+    assert!(s_unplug.contains("SHELL_INJECT_STATE=unplugged\n"), "{}", s_unplug);
+
+    // UFCS below 37.0°C -> standby with gate 370
+    fs::write(
+        &env.content_file,
+        ",340,330,4200,4198,-5000,60,60,1,15,0,4000,9500,60,1,4500,6000,3000,1,98,3800,5900\n",
+    )
+    .unwrap();
+    let (_, s_ufcs) = dispatch_webui(&env, &["status".into()]);
+    assert!(s_ufcs.contains("SHELL_INJECT_STATE=standby\n"), "{}", s_ufcs);
+    assert!(s_ufcs.contains("SHELL_INJECT_GATE_TEMP=370\n"), "{}", s_ufcs);
+
+    // SVOOC without AP/ADSP SVOOC capability -> idle_proto; with ADSP VOOC_CURR -> standby with gate 330
+    fs::write(
+        &env.content_file,
+        ",310,300,4200,4198,-5000,60,60,1,14,0,4000,9200,60,1,4500,6000,3000,1,98,3800,5900\n",
+    )
+    .unwrap();
+    let (_, s_sv_nocap) = dispatch_webui(&env, &["status".into()]);
+    assert!(s_sv_nocap.contains("SHELL_INJECT_STATE=idle_proto\n"), "{}", s_sv_nocap);
+
+    fs::create_dir_all(env.vot_dir.join("VOOC_CURR")).unwrap();
+    fs::create_dir_all(env.dt_root.join("soc/oplus,vooc")).unwrap();
+    fs::write(
+        env.dt_root.join("soc/oplus,vooc/oplus,voocphy_support"),
+        1u32.to_be_bytes(),
+    )
+    .unwrap();
+    let _ = fs::remove_file(env.voocphy_support_cache_file());
+    let (_, s_sv) = dispatch_webui(&env, &["status".into()]);
+    assert!(s_sv.contains("SHELL_INJECT_STATE=standby\n"), "{}", s_sv);
+    assert!(s_sv.contains("SHELL_INJECT_GATE_TEMP=330\n"), "{}", s_sv);
+
+    // Non-fastchg 5V DCP (type=4) -> idle_proto
+    fs::write(
+        &env.content_file,
+        ",340,330,4200,4198,-1500,60,60,1,4,0,1500,5100,60,1,4500,6000,3000,1,98,3800,5900\n",
+    )
+    .unwrap();
+    let (_, s_dcp) = dispatch_webui(&env, &["status".into()]);
+    assert!(s_dcp.contains("SHELL_INJECT_STATE=idle_proto\n"), "{}", s_dcp);
+
+    // Active injection -> active (marker + thermal_zone42/temp match 36000mC)
+    let tz42 = env.thermal_root.join("thermal_zone42");
+    fs::write(env.shell_inject_file(), "360\n").unwrap();
+    fs::write(tz42.join("temp"), "36000\n").unwrap();
+    let (_, s_act) = dispatch_webui(&env, &["status".into()]);
+    assert!(s_act.contains("SHELL_INJECT_STATE=active\n"), "{}", s_act);
+    let _ = fs::remove_file(env.shell_inject_file());
+    fs::write(tz42.join("temp"), "33000\n").unwrap();
+
+    // Explicit SHELL_TEMP_INJECT=0 -> off
+    fs::write(&env.conf_path, "SHELL_TEMP_INJECT=0\n").unwrap();
+    let (_, s_off) = dispatch_webui(&env, &["status".into()]);
+    assert!(s_off.contains("SHELL_INJECT_STATE=off\n"), "{}", s_off);
+
+    // 2. High-SOC 30s resting FAILSAFE_HOLD handover (prevents late-CV deadlock when OCV > warn-60mV)
+    fs::write(env.device_model_cache_file(), "PKX110\n").unwrap();
+    let _ = fs::remove_file(&env.conf_path);
+    let mut ctl = Controller::new(env.clone());
+    ctl.disarm_cleanup_for_test();
+    let mk_obs = |now_ms: u64, vbat_mv: i64, ibat_ma: i64, vbus_mv: i64| TickObs {
+        now_ms,
+        usb_online: Some(true),
+        adapter_power: 80_000,
+        cpa_power: 80_000,
+        cvchg_loaded: true,
+        batt: Some(BatteryLog {
+            charge_type: 15,
+            wired_online: 1,
+            wired_vbus_mv: vbus_mv,
+            ui_soc: 94,
+            vbat_mv,
+            ibat_ma,
+            batt_temp: 360,
+            ..Default::default()
+        }),
+        ..TickObs::default()
+    };
+    let _ = ctl.engine.step_tick(&mk_obs(1000, 4460, 2200, 9200));
+    let _ = ctl.engine.step_tick(&mk_obs(2000, 4595, 2200, 9200)); // instant failsafe latch
+    assert!(ctl.engine.is_failsafe_latched());
+
+    // PKX110: warn=4490 -> calm_vbat_max=4430, stop=4520 -> rest_vbat_max=4490.
+    // Resting OCV=4470mV at 94% SOC stays latched for 29s, then cleanly hands over to stock at 30s!
+    let _ = ctl.engine.step_tick(&mk_obs(10_000, 4470, 0, 5000));
+    let _ = ctl.engine.step_tick(&mk_obs(39_000, 4470, 0, 5000));
+    assert!(ctl.engine.is_failsafe_latched(), "must wait full 30s before high_soc_rest handover");
+    let out_ho = ctl.engine.step_tick(&mk_obs(40_000, 4470, 0, 5000));
+    assert!(!ctl.engine.is_failsafe_latched(), "30s quiescent rest must unlock CHG_DISABLE");
+    assert!(!out_ho.hw.chg_disable);
+    assert!(matches!(out_ho.hw.control, ControlOut::Released { .. }));
+    assert!(
+        out_ho.events.iter().any(|e| matches!(e, TickEvent::Log(m) if m.contains("high_soc_rest"))),
+        "handover log must report high_soc_rest"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}

@@ -1079,8 +1079,17 @@ fn run_closed_loop_sim(sc: &SimScenario) -> SimReport {
                     rep.saw_svooc_safety_release = true;
                 }
             }
-            ControlOut::AdspAssist { .. } => {
-                plant.forces_active = false;
+            ControlOut::AdspAssist { vooc_curr_ma } => {
+                assert!(
+                    !out.hw.hooks.full
+                        && !out.hw.hooks.ladder
+                        && !out.hw.hooks.pdo
+                        && !out.hw.hooks.svooc_full,
+                    "AdspAssist must never arm UFCS/PPS or SVOOC full hooks: {:?}",
+                    out.hw.hooks
+                );
+                plant.forces_active = true;
+                plant.enqueue_cmd(now_ms, vooc_curr_ma as f64, sc);
             }
             ControlOut::Active { proto, bus_ma, .. } => {
                 assert!(bus_ma >= 0, "Active bus_ma must never be negative: {}", bus_ma);
@@ -2227,4 +2236,46 @@ fn sim_26_pkx110_1s_high_soc_ufcs_no_coarse_overshoot_and_calm_ocv_recover() {
     );
     assert!(!rep_b.failsafe_breaker);
     assert_ne!(rep_b.final_phase, "failsafe");
+}
+
+#[test]
+fn sim_27_adsp_svooc_tfg_readonly_soft_derate_and_ocp_clamp() {
+    // OnePlus 13 (PJZ110, Qualcomm ADSP) running default-ON SVOOC acceleration (100W SVOOC)
+    // with high thermal_target so only read-only T_FG guard protects the protection board.
+    // Must engage AdspVoocAssist (never AP Active), derate smoothly before 80.0°C TFG_VOTER,
+    // and respect SVOOC_CURR_OCP_VOTER when injected.
+    let (_pol, mut cfg, _caps) = policy_and_config_for_model("PJZ110");
+    assert_eq!(cfg.svooc_cv_enable, 1, "SVOOC must default to enabled");
+    cfg.thermal_target = 480;
+    cfg.svooc_cap_max = 12_000;
+    let mut sc = SimScenario::base_op13(14, 120_000);
+    sc.start_soc = 30.0;
+    sc.start_temp_01c = 365.0;
+    sc.duration_s = 180.0;
+    sc.tfg_model = true;
+    sc.cfg_override = Some(cfg);
+    sc.disturbances.push(SimDisturbance {
+        start_s: 120.0,
+        end_s: 135.0,
+        kind: DisturbanceKind::KernelSafety {
+            voter: "SVOOC_CURR_OCP_VOTER",
+            limit_ma: 3000,
+        },
+    });
+
+    let rep = run_closed_loop_sim(&sc);
+    assert_eq!(rep.engage_count, 0, "ADSP PJZ110 must never enter AP Active(Svooc)");
+    assert_eq!(rep.final_phase, "adsp_assist");
+    assert!(
+        rep.tfg_protect_events >= 1,
+        "AdspVoocAssist must engage read-only T_FG soft-derate guard, rep={:?}",
+        rep
+    );
+    assert!(
+        rep.max_tfg_01c < 800,
+        "AdspVoocAssist T_FG guard must keep die temp strictly below 80.0°C cutoff, max_tfg={}",
+        rep.max_tfg_01c
+    );
+    assert_eq!(rep.tfg_over_80c_ticks, 0);
+    assert_eq!(rep.failsafe_events, 0);
 }
