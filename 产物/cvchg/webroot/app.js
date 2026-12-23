@@ -725,13 +725,13 @@
     var overC = (pol.overHigh / 10).toFixed(1);
 
     if ($("inPpsCapMax")) $("inPpsCapMax").max = String(pol.ppsCapMax);
-    setText("ufcsCapMaxSub", "500 – 13700 mA · 仅控制 UFCS（机型标定 " + pol.capMax + " mA，与 PPS / SVOOC 独立）");
-    setText("ppsCapMaxSub", "500 – " + pol.ppsCapMax + " mA · 仅控制 PPS");
-    setText("svoocCapMaxSub", "500 – 12700 mA · 机型标定 " + pol.svoocCapMax + " mA（100mA 步进）");
+    setText("ufcsCapMaxSub", "500 – 13700 mA");
+    setText("ppsCapMaxSub", "500 – " + pol.ppsCapMax + " mA");
+    setText("svoocCapMaxSub", "500 – 12700 mA（100mA 步进）");
     setText("warmDesc", "覆盖 UFCS / PPS / SVOOC，接管期自动抬升至 " + warmC + "°C，保留原厂 " + overC + "°C 高温保护");
     setText(
       "hvBaselineDesc",
-      "默认按机型基线锁定（标定 FV " + pol.fvDefault + " mV · 无阶梯 PPS 钳位 " + pol.ppsClamp + " mV），解锁后可修改"
+      "默认按机型基线锁定，解锁后可修改"
     );
   }
 
@@ -1364,7 +1364,7 @@
       } else if (svIbus >= 300) {
         uMain = "SVOOC 接管 " + svIbus + "mA";
       } else if (d.LADDER_HOOK === "1") {
-        uMain = "UFCS/PPS 阶梯生效";
+        uMain = "生效中 (UFCS/PPS)";
       } else if (d.CTL_PHASE === "adsp_assist") {
         uMain = "ADSP 温控协同中";
       } else if (ctx.isHt) {
@@ -2867,7 +2867,7 @@
     }
   }
 
-  /* OPCamera Pro 同款悬浮底栏：点击整条 dock 回弹 + 按住拖移切换 + 原地淡入淡出 */
+  /* ColorOS 同款悬浮底栏：点击整条 dock 回弹 + 按住拖移切换 + 原地淡入淡出 */
   function initDockScrub() {
     var dock = $("couiDock");
     if (!dock) return;
