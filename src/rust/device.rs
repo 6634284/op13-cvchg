@@ -1132,6 +1132,9 @@ pub const OPLUS_CHG_V2_SYMS: &[&str] = &[
     "oplus_voocphy_set_txbuff",
     "oplus_voocphy_check_fastchg_real_allow",
     "oplus_vooc_check_temp_range",
+    "oplus_vooc_query_temp_range",
+    "oplus_vooc_get_temp_range",
+    "oplus_vooc_is_allow_fast_chg",
     "oplus_mms_gauge_real_temp",
 ];
 
@@ -1346,7 +1349,7 @@ pub fn run_recon(env: &SysEnv) -> String {
     out.push_str("[VOTABLES]\n");
     for &v in VOT_NODES
         .iter()
-        .chain(["PLC_FORCE_BUCK", "WIRED_CHARGING_DISABLE"].iter())
+        .chain(["VOOC_CURR", "PLC_FORCE_BUCK", "WIRED_CHARGING_DISABLE"].iter())
     {
         let dir = env.vot_dir.join(v);
         if dir.is_dir() {

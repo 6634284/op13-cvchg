@@ -1047,7 +1047,7 @@ fn run_closed_loop_sim(sc: &SimScenario) -> SimReport {
 
         // Universal declarative hardware invariants checked on EVERY tick
         let snap = engine.state_snapshot();
-        if !snap.engaged {
+        if !snap.engaged && snap.phase != "adsp_assist" {
             assert_eq!(snap.target_ma, 0, "disengaged state must report TARGET_MA=0");
         }
         let eff_cap = pre_eff_cap.max(engine.effective_cap_ma());

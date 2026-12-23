@@ -224,12 +224,19 @@ fn sync_bool_hook(env: &SysEnv, name: &str, want: bool, cached: &mut bool, tag: 
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ReconcilerMode {
+    #[default]
+    Released,
+    Active(ActiveProto),
+    AdspAssist,
+}
+
 /// Idempotent hardware reconciler translating declarative `DesiredHw` into minimal sysfs writes.
 #[derive(Default)]
 struct HwReconciler {
     initialized: bool,
-    active_proto: Option<ActiveProto>,
-    adsp_assist_active: bool,
+    mode: ReconcilerMode,
     forces_applied: bool,
     chg_disabled: bool,
     last_hw_ma: i64,
@@ -432,8 +439,7 @@ impl HwReconciler {
             ControlOut::Released { clear_proto_disables } => {
                 let need_release = !self.initialized
                     || self.forces_applied
-                    || self.active_proto.is_some()
-                    || self.adsp_assist_active
+                    || self.mode != ReconcilerMode::Released
                     || (clear_proto_disables && self.last_proto_switches.is_some());
                 if need_release {
                     self.clear_hooks(env, hw.hooks.svooc_init_cap_ma > 0);
@@ -450,8 +456,7 @@ impl HwReconciler {
                         clear_control_forces(env, self.chg_disabled);
                     }
                     let _ = fs::remove_file(env.thermal_file());
-                    self.active_proto = None;
-                    self.adsp_assist_active = false;
+                    self.mode = ReconcilerMode::Released;
                     self.forces_applied = false;
                     self.last_hw_ma = -1;
                     self.last_force_check_ms = 0;
@@ -464,33 +469,33 @@ impl HwReconciler {
             }
             ControlOut::AdspAssist { vooc_curr_ma } => {
                 // Transitioning from Active UFCS/PPS/AP-SVOOC: clear FV_MAX/GAUGE_UPDATE & active curr first
-                if self.active_proto.is_some() || self.forces_applied {
+                if matches!(self.mode, ReconcilerMode::Active(_)) || self.forces_applied {
                     self.clear_hooks(env, false);
                     clear_control_forces(env, self.chg_disabled);
-                    self.active_proto = None;
+                    self.mode = ReconcilerMode::Released;
                     self.forces_applied = false;
                     self.last_hw_ma = -1;
                     self.last_force_check_ms = 0;
                 }
                 if !env.dry_run
-                    && self.adsp_assist_active
+                    && self.mode == ReconcilerMode::AdspAssist
                     && now_t.saturating_sub(self.last_force_check_ms) >= 5000
                 {
                     self.last_force_check_ms = now_t;
                     if !vot_force_active_is_on(env, "COOL_DOWN")
                         || !vot_force_active_is_on(env, "VOOC_CURR")
                     {
-                        self.adsp_assist_active = false;
+                        self.mode = ReconcilerMode::Released;
                         self.last_hw_ma = -1;
                     }
                 }
-                let entering = !self.adsp_assist_active;
+                let entering = self.mode != ReconcilerMode::AdspAssist;
                 if entering {
                     if !set_vot_pair(env, "COOL_DOWN", "0", "1") {
                         engine.mark_write_fail();
                         return;
                     }
-                    self.adsp_assist_active = true;
+                    self.mode = ReconcilerMode::AdspAssist;
                     self.last_force_check_ms = now_t;
                 }
                 self.sync_proto_switches(env, want_switches, entering);
@@ -500,15 +505,15 @@ impl HwReconciler {
                 }
             }
             ControlOut::Active { proto, bus_ma, mut force_write } => {
-                if self.adsp_assist_active {
+                if self.mode == ReconcilerMode::AdspAssist {
                     let _ = clear_vot_pair(env, "VOOC_CURR");
-                    self.adsp_assist_active = false;
+                    self.mode = ReconcilerMode::Released;
                     self.last_hw_ma = -1;
                     force_write = true;
                 }
                 let act = proto.current_actuator();
                 // Direct protocol switch: clear previous protocol's current actuator first
-                if let Some(prev) = self.active_proto {
+                if let ReconcilerMode::Active(prev) = self.mode {
                     if prev != proto {
                         match prev.current_actuator() {
                             CurrentActuator::KernelParam(param) => {
@@ -622,7 +627,7 @@ impl HwReconciler {
                         }
                     }
                 }
-                self.active_proto = Some(proto);
+                self.mode = ReconcilerMode::Active(proto);
             }
         }
 

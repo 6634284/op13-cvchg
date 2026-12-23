@@ -5,7 +5,7 @@
 
 use crate::config::Config;
 use crate::control::arbiter::{
-    CandidateKind, StageACandidate, StageBVotes, TwoStageArbiter, VoteSource, MAX_STEP_EMERG_PCT,
+    CandidateKind, StageACandidate, StageBVotes, TwoStageArbiter, VoteSource,
 };
 use crate::control::pid::{
     cp_vbus_headroom_bounds, is_cp_vbus_in_11v_band, GaugeTracker, HwTripObs, PidState, RegInput,
@@ -220,6 +220,16 @@ impl DesiredHooks {
     }
 }
 
+/// Named hook eligibility gates derived once per tick from current phase, protocol & battery state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct HookGates {
+    warm: bool,
+    svooc_warm: bool,
+    adsp_shell: bool,
+    shell_eligible: bool,
+    is_svooc: bool,
+}
+
 /// Shared per-tick immutable context for `step_active` sub-checks.
 #[derive(Clone, Copy)]
 struct ActiveTickCtx {
@@ -233,15 +243,24 @@ struct ActiveTickCtx {
     kernel_safety: Option<BusMa>,
 }
 
-/// Shared parameters for unified protection step-down (`HW_TRIP_DERATE` / `CP_HEADROOM`).
-struct ProtectionCut {
-    raw_cut_ma: i64,
+/// Unified emergency / protection cut variants handled by `commit_cut_decision()`.
+#[derive(Clone, Copy)]
+enum CutKind {
+    Emerg { exceed_mv: i64, step_pct: i64 },
+    HardRed,
+    HwTrip,
+    CpHeadroom,
+}
+
+/// Unified parameters for all emergency/overvolt/CP/HW-trip current cuts.
+struct CutRequest {
+    kind: CutKind,
+    cand: StageACandidate,
     eff_cap: i64,
     ceiling: BusMa,
     tfg_protect: Option<BusMa>,
     kernel_safety: Option<BusMa>,
     cv_only: bool,
-    is_hw_trip: bool,
     csv_tag: &'static str,
     log_prefix: String,
 }
@@ -455,6 +474,7 @@ pub struct ControlEngine {
     fetch_fail: i64,
     pub(crate) last_chgtype: i64,
     ladder_health_ms: u64,
+    init_temp: Option<i64>,
     pub(crate) write_fail: bool,
     pub(crate) preserve_chg_disable: bool,
     pub(crate) clean_unplug_exit: bool,
@@ -503,6 +523,7 @@ impl ControlEngine {
             fetch_fail: 0,
             last_chgtype: 0,
             ladder_health_ms: 0,
+            init_temp: None,
             write_fail: false,
             preserve_chg_disable: false,
             clean_unplug_exit: false,
@@ -587,8 +608,12 @@ impl ControlEngine {
             ChargePhase::AdspVoocAssist(adsp) => (
                 false,
                 false,
-                0,
                 adsp.vooc_curr_ma.0,
+                if adsp.ceiling.0 > 0 {
+                    adsp.ceiling.0
+                } else {
+                    adsp.vooc_curr_ma.0
+                },
                 if self.session.thermal.init { self.session.thermal.pred } else { self.batt.batt_temp },
             ),
             _ => (false, false, 0, 0, 0),
@@ -627,10 +652,13 @@ impl ControlEngine {
     }
 
     pub fn on_clear_chg_disable_failed(&mut self) {
-        self.phase = ChargePhase::Hold(HoldState::FailsafeLatch {
-            calm_since_ms: 0,
-            rest_since_ms: 0,
-        });
+        self.enter_phase(
+            ChargePhase::Hold(HoldState::FailsafeLatch {
+                calm_since_ms: 0,
+                rest_since_ms: 0,
+            }),
+            false,
+        );
         self.write_fail = true;
     }
 
@@ -664,9 +692,10 @@ impl ControlEngine {
     }
 
     /// Authoritative protocol eligibility gate: UFCS/PPS require votable support;
-    /// SVOOC(14) additionally requires `VOOC_ENABLE=1`, explicit `SVOOC_CV_ENABLE=1`,
-    /// AP VOOCPHY hardware (DT 2/3, or runtime `ap_seen > 0` when DT is absent — never when DT=1 ADSP),
-    /// loaded `cvchg.ko`, and verified kernel `svooc_stat` hooks.
+    /// SVOOC(14) additionally requires `VOOC_ENABLE=1`, `SVOOC_CV_ENABLE=1` (enabled by default;
+    /// `0` acts as a manual conf-only bypass escape hatch), AP VOOCPHY hardware (DT 2/3, or runtime
+    /// `ap_seen > 0` when DT is absent — never when DT=1 ADSP), loaded `cvchg.ko`, and verified
+    /// kernel `svooc_stat` hooks.
     pub fn proto_eligible(
         &self,
         proto: FastProto,
@@ -729,7 +758,7 @@ impl ControlEngine {
         cvchg_loaded: bool,
         svooc_stat: Option<&SvoocStat>,
         svooc_hard_stopped: bool,
-    ) -> (bool, bool, bool, bool, bool, bool) {
+    ) -> HookGates {
         let cur_proto = FastProto::from_chgtype(self.batt.charge_type);
         let is_svooc = cur_proto == Some(FastProto::Svooc);
         let is_ufcs_or_pps = matches!(cur_proto, Some(FastProto::Ufcs | FastProto::Pps));
@@ -753,30 +782,29 @@ impl ControlEngine {
             && self.batt.batt_temp < tb.engage_max.0
             && self.batt.batt_temp < tb.full_hook_max.0;
 
-        let warm_allow =
+        let warm =
             online_not_held && (is_ufcs_or_pps || is_preneg || is_hot_dcp_preneg) && temp_ok_warm;
-        let svooc_warm_allow = online_not_held
+        let svooc_warm = online_not_held
             && !svooc_hard_stopped
             && (is_svooc || is_preneg || is_hot_dcp_preneg)
             && (self.proto_eligible(FastProto::Svooc, cvchg_loaded, svooc_stat)
                 || (adsp_svooc_ready && cvchg_loaded))
             && temp_ok_warm;
-        let adsp_shell_allow = adsp_svooc_ready
+        let adsp_shell = adsp_svooc_ready
             && (is_svooc || is_hot_dcp_preneg)
             && online_not_held
             && self.batt.batt_temp >= LOW_TEMP_HOLD_01C
             && self.batt.batt_temp < tb.engage_max.0;
         let shell_eligible = self.cfg.shell_temp_inject == 1
             && self.caps.has_shell_back_tz
-            && (warm_allow || svooc_warm_allow || adsp_shell_allow);
-        (
-            warm_allow,
-            svooc_warm_allow,
-            adsp_shell_allow,
+            && (warm || svooc_warm || adsp_shell);
+        HookGates {
+            warm,
+            svooc_warm,
+            adsp_shell,
             shell_eligible,
             is_svooc,
-            svooc_hard_stopped,
-        )
+        }
     }
 
     fn update_shell_gate(&mut self, obs: &TickObs) {
@@ -784,13 +812,17 @@ impl ControlEngine {
         let svooc_hard_stopped = self.active().is_some_and(|a| {
             a.proto == FastProto::Svooc && a.target.0 < a.proto.min_active_bus_ma()
         });
-        let (_, _, _, shell_eligible, is_svooc, _) =
-            self.hook_gates(tb, obs.cvchg_loaded, obs.svooc_stat.as_ref(), svooc_hard_stopped);
-        if !shell_eligible {
+        let gates = self.hook_gates(
+            tb,
+            obs.cvchg_loaded,
+            obs.svooc_stat.as_ref(),
+            svooc_hard_stopped,
+        );
+        if !gates.shell_eligible {
             self.session.shell_gate_active = false;
             return;
         }
-        let (on_t, off_t) = if is_svooc {
+        let (on_t, off_t) = if gates.is_svooc {
             (SHELL_GATE_SVOOC_ON_01C, SHELL_GATE_SVOOC_OFF_01C)
         } else {
             (SHELL_GATE_ON_01C, SHELL_GATE_OFF_01C)
@@ -877,8 +909,7 @@ impl ControlEngine {
             && temp_ok_for_hooks
             && self.proto_eligible(FastProto::Svooc, cvchg_loaded, svooc_stat);
 
-        let (warm_allow, svooc_warm_allow, _, shell_eligible, _, _) =
-            self.hook_gates(tb, cvchg_loaded, svooc_stat, svooc_hard_stopped);
+        let gates = self.hook_gates(tb, cvchg_loaded, svooc_stat, svooc_hard_stopped);
         let ladder_dead = self.active().is_some_and(|a| a.ladder_dead);
         let want_ladder = allow_ufcs_pps
             && cvchg_loaded
@@ -886,23 +917,22 @@ impl ControlEngine {
             && !ladder_dead
             && need_ladder_hook(self.eff.setpoint_mv(), &self.policy, self.batt.charge_type);
 
-        let shell_inject_val = (shell_eligible && self.session.shell_gate_active)
+        let shell_inject_val = (gates.shell_eligible && self.session.shell_gate_active)
             .then_some(self.cfg.shell_temp_inject_val);
 
-        let svooc_init_temp_ok = if self.batt.wired_online == 1 {
-            self.batt.batt_temp >= LOW_TEMP_HOLD_01C
-                && self.batt.batt_temp < tb.engage_max.0
-                && self.batt.batt_temp < tb.full_hook_max.0
+        let temp_for_init = if self.batt.vbat_mv == 0 {
+            self.init_temp
         } else {
-            // Startup pre-sample (`init_session`) or brief `PROTO_LOST` (`usb_online=1`,
-            // `wired_online=0`) waiting for SVOOC re-handshake: stay armed unless exiting
-            // or last known battery temp was outside safe bounds.
-            !self.clean_unplug_exit
-                && (self.batt.batt_temp == 0
-                    || (self.batt.batt_temp >= LOW_TEMP_HOLD_01C
-                        && self.batt.batt_temp < tb.engage_max.0
-                        && self.batt.batt_temp < tb.full_hook_max.0))
+            Some(self.batt.batt_temp)
         };
+        let exiting = self.clean_unplug_exit || self.write_fail || self.fetch_fail >= 3;
+        let svooc_init_temp_ok = !exiting
+            && match temp_for_init {
+                None => true,
+                Some(t) => {
+                    t >= LOW_TEMP_HOLD_01C && t < tb.engage_max.0 && t < tb.full_hook_max.0
+                }
+            };
         let svooc_init_cap_ma = if cvchg_loaded
             && !matches!(self.phase, ChargePhase::Hold(_))
             && !svooc_hard_stopped
@@ -930,10 +960,10 @@ impl ControlEngine {
                 full: allow_ufcs_pps && self.cfg.full_hook_enable == 1,
                 ladder: want_ladder,
                 ladder_mv: self.eff.ladder_mv,
-                warm: warm_allow,
+                warm: gates.warm,
                 pdo: allow_ufcs_pps && self.batt.charge_type == 15,
                 svooc_full: allow_svooc && self.cfg.full_hook_enable == 1,
-                svooc_warm: svooc_warm_allow,
+                svooc_warm: gates.svooc_warm,
                 svooc_init_cap_ma,
                 shell_inject_val,
             },
@@ -1401,14 +1431,12 @@ impl ControlEngine {
                 },
             );
         }
+        self.init_temp = obs.init_temp;
         self.ladder_health_ms = obs.now_ms;
         self.session.last_drop_ms = obs.now_ms;
         self.session.shell_gate_active = false;
-        let mut hw =
+        let hw =
             self.desired_hw(obs.warm_stat.as_ref(), obs.svooc_stat.as_ref(), obs.cvchg_loaded, false);
-        if obs.init_temp.is_some_and(|t| t < LOW_TEMP_HOLD_01C || t >= tb.full_hook_max.0) {
-            hw.hooks.svooc_init_cap_ma = 0;
-        }
         (hw, ev)
     }
 
@@ -1606,9 +1634,8 @@ impl ControlEngine {
             Self::log(ev, format!("{} -> release all & exit", reason));
             self.enter_phase(ChargePhase::Idle, false);
         }
-        let mut hw =
+        let hw =
             self.desired_hw(obs.warm_stat.as_ref(), obs.svooc_stat.as_ref(), obs.cvchg_loaded, false);
-        hw.hooks.svooc_init_cap_ma = 0;
         TickOutput {
             hw,
             events: std::mem::take(ev),
@@ -2527,17 +2554,23 @@ impl ControlEngine {
                 .max(500)
                 .min(ctx.eff_cap.max(300));
             let raw_cut = (base * HW_TRIP_DERATE_PCT / 100).max(min_keep);
-            return Some(self.apply_protection_cut(
+            return Some(self.commit_cut_decision(
                 obs,
                 std::mem::take(ev),
-                ProtectionCut {
-                    raw_cut_ma: raw_cut,
+                CutRequest {
+                    kind: CutKind::HwTrip,
+                    cand: StageACandidate {
+                        kind: CandidateKind::OverVoltCut,
+                        target: BusMa(raw_cut.max(300)),
+                        adjust: -1,
+                        wants_write: true,
+                        force_write: true,
+                    },
                     eff_cap: ctx.eff_cap,
                     ceiling: ctx.ceiling,
                     tfg_protect: ctx.tfg_protect,
                     kernel_safety: ctx.kernel_safety,
                     cv_only: ctx.cv_only,
-                    is_hw_trip: true,
                     csv_tag: "HW_TRIP",
                     log_prefix: format!(
                         "HW_TRIP_DERATE pre_ibus={}mA pre_vbus={}mV spike_vbus={}mV",
@@ -2576,17 +2609,23 @@ impl ControlEngine {
                 let raw_cut = (base * (100 - CP_VBUS_CUT_PCT) / 100)
                     .min(base - min_step)
                     .max(min_keep);
-                return Some(self.apply_protection_cut(
+                return Some(self.commit_cut_decision(
                     obs,
                     std::mem::take(ev),
-                    ProtectionCut {
-                        raw_cut_ma: raw_cut,
+                    CutRequest {
+                        kind: CutKind::CpHeadroom,
+                        cand: StageACandidate {
+                            kind: CandidateKind::OverVoltCut,
+                            target: BusMa(raw_cut.max(300)),
+                            adjust: -1,
+                            wants_write: true,
+                            force_write: true,
+                        },
                         eff_cap: ctx.eff_cap,
                         ceiling: ctx.ceiling,
                         tfg_protect: ctx.tfg_protect,
                         kernel_safety: ctx.kernel_safety,
                         cv_only: ctx.cv_only,
-                        is_hw_trip: false,
                         csv_tag: "CP_HEADROOM",
                         log_prefix: format!(
                             "CP_HEADROOM vbus={} >= {} vbat={} ibat={}",
@@ -2602,59 +2641,64 @@ impl ControlEngine {
         None
     }
 
-    fn apply_protection_cut(
+    /// Unified Stage-B arbitration, `SoftRatchet` latch & logging pipeline for all emergency/protection cuts
+    /// (`EMERG`, `HARD_RED`, `HW_TRIP_DERATE`, `CP_HEADROOM`).
+    fn commit_cut_decision(
         &mut self,
         obs: &TickObs,
         mut ev: Vec<TickEvent>,
-        cut: ProtectionCut,
+        req: CutRequest,
     ) -> TickOutput {
         let now = obs.now_ms;
         let last_wr = self.active().expect("active").last_written;
-        let cand = StageACandidate {
-            kind: CandidateKind::OverVoltCut,
-            target: BusMa(cut.raw_cut_ma.max(300)),
-            adjust: -1,
-            wants_write: true,
-            force_write: true,
-        };
         let dec = TwoStageArbiter::arbitrate(
-            cand,
+            req.cand,
             StageBVotes {
-                cap: Some(BusMa(cut.eff_cap.max(300))),
-                tfg_protect: cut.tfg_protect,
-                thermal: Some(BusMa(cut.ceiling.0.max(300))),
+                cap: Some(BusMa(req.eff_cap.max(300))),
+                tfg_protect: req.tfg_protect,
+                thermal: Some(BusMa(req.ceiling.0.max(300))),
                 pps_env: None,
-                kernel_safety: cut.kernel_safety,
+                kernel_safety: req.kernel_safety,
             },
             last_wr,
         );
         let new_tgt = if dec.win_voter == VoteSource::KernelSafety {
             BusMa(dec.target.0.max(0))
+        } else if matches!(req.kind, CutKind::Emerg { .. }) {
+            BusMa(dec.target.0.max(300))
         } else {
-            BusMa(dec.target.0.max(300).min(cut.eff_cap.max(300)))
+            BusMa(dec.target.0.max(300).min(req.eff_cap.max(300)))
         };
-        let perm_cv = cut.cv_only && self.batt.ui_soc >= self.cfg.soc_cv_only;
-        let mut locked_now = false;
-        let mut episodes = 0u8;
-        let mut locked = false;
-        let mut soft_cap = new_tgt.0;
-
-        if let Some(a) = self.active_mut() {
+        let perm_cv = req.cv_only && self.batt.ui_soc >= self.cfg.soc_cv_only;
+        let (locked_now, episodes, locked, soft_cap) = {
+            let a = self.active_mut().expect("active");
             a.target = new_tgt;
-            if cut.is_hw_trip {
-                a.pid.ir_drop_hold = true;
-                a.pid.seen_warn_vbat = true;
-                locked_now = a.pid.latch_hard_red_soft_cap(new_tgt, perm_cv, now);
-                episodes = a.pid.ratchet.episodes;
-                locked = a.pid.ratchet.locked;
-                soft_cap = a.pid.ratchet.cap.map_or(new_tgt.0, |c| c.0);
-            } else {
-                a.pid.last_vbus_cut_ms = now;
-                a.pid.integral = 0;
-                a.pid.ratchet.latch_emerg(new_tgt, perm_cv);
-            }
-        }
-        if locked_now {
+            let l = match req.kind {
+                CutKind::Emerg { .. } => {
+                    a.pid.latch_overvolt_soft_cap(new_tgt, perm_cv);
+                    false
+                }
+                CutKind::HardRed => a.pid.latch_hard_red_soft_cap(new_tgt, perm_cv, now),
+                CutKind::HwTrip => {
+                    a.pid.ir_drop_hold = true;
+                    a.pid.seen_warn_vbat = true;
+                    a.pid.latch_hard_red_soft_cap(new_tgt, perm_cv, now)
+                }
+                CutKind::CpHeadroom => {
+                    a.pid.last_vbus_cut_ms = now;
+                    a.pid.integral = 0;
+                    a.pid.ratchet.latch_emerg(new_tgt, perm_cv);
+                    false
+                }
+            };
+            (
+                l,
+                a.pid.ratchet.episodes,
+                a.pid.ratchet.locked,
+                a.pid.ratchet.cap.map_or(new_tgt.0, |c| c.0),
+            )
+        };
+        if locked_now && matches!(req.kind, CutKind::HwTrip) {
             let cap_lock = BusMa(soft_cap);
             self.session.ovp_cap_ma = Some(
                 self.session
@@ -2664,36 +2708,37 @@ impl ControlEngine {
             self.session.conservative_cell = true;
         }
         self.note_win_voter(&mut ev, dec.win_voter, new_tgt, true);
-        if cut.is_hw_trip {
-            Self::log(
-                &mut ev,
-                format!(
-                    "{} -> target={}mA win={} ep={} lock={}",
-                    cut.log_prefix,
-                    new_tgt.0,
-                    dec.win_voter.as_str(),
-                    episodes,
-                    u8::from(locked)
-                ),
-            );
-        } else {
-            Self::log(
-                &mut ev,
-                format!(
-                    "{} -> target={}mA win={}",
-                    cut.log_prefix,
-                    new_tgt.0,
-                    dec.win_voter.as_str()
-                ),
-            );
-        }
-        self.csv(&mut ev, cut.csv_tag);
+        let log_line = match req.kind {
+            CutKind::Emerg { exceed_mv, step_pct } => format!(
+                "{} exceed={} mV step={} percent -> {} win={}",
+                req.log_prefix, exceed_mv, step_pct, new_tgt.0, dec.win_voter.as_str()
+            ),
+            CutKind::HardRed => format!(
+                "{} -> target={} win={} ep={} lock={} (raise frozen)",
+                req.log_prefix, new_tgt.0, dec.win_voter.as_str(), episodes, u8::from(locked)
+            ),
+            CutKind::HwTrip => format!(
+                "{} -> target={}mA win={} ep={} lock={}",
+                req.log_prefix, new_tgt.0, dec.win_voter.as_str(), episodes, u8::from(locked)
+            ),
+            CutKind::CpHeadroom => format!(
+                "{} -> target={}mA win={}",
+                req.log_prefix, new_tgt.0, dec.win_voter.as_str()
+            ),
+        };
+        Self::log(&mut ev, log_line);
+        self.csv(&mut ev, req.csv_tag);
         if locked_now {
+            let via = if matches!(req.kind, CutKind::HwTrip) {
+                format!(" (via {})", req.csv_tag)
+            } else {
+                String::new()
+            };
             Self::log(
                 &mut ev,
                 format!(
-                    "SOFT_CAP_LOCKED cap={}mA episodes={} (via {}) -> hold platform until unplug/proto_switch",
-                    soft_cap, episodes, cut.csv_tag
+                    "SOFT_CAP_LOCKED cap={}mA episodes={}{} -> hold platform until unplug/proto_switch",
+                    soft_cap, episodes, via
                 ),
             );
             self.csv(&mut ev, "SOFT_CAP_LOCK");
@@ -2815,7 +2860,7 @@ impl ControlEngine {
     fn step_overvolt(
         &mut self,
         obs: &TickObs,
-        mut ev: Vec<TickEvent>,
+        ev: Vec<TickEvent>,
         ibat_ibus: BusMa,
         kernel_safety: Option<BusMa>,
         tfg_protect: Option<BusMa>,
@@ -2827,66 +2872,55 @@ impl ControlEngine {
             (a.proto, a.ceiling, a.target, a.last_written, a.cv_stage.is_cv_only())
         };
         let exceed = self.batt.vbat_mv - self.eff.volt_max;
-        let (step_pct, cand) = if is_hard_red {
-            (MAX_STEP_EMERG_PCT, TwoStageArbiter::build_hard_red_cut(proto, self.batt.discharging, ibat_ibus, target, last_wr))
+        let (kind, cand, csv_tag, log_prefix) = if is_hard_red {
+            (
+                CutKind::HardRed,
+                TwoStageArbiter::build_hard_red_cut(
+                    proto,
+                    self.batt.discharging,
+                    ibat_ibus,
+                    target,
+                    last_wr,
+                ),
+                "HARD_RED",
+                format!(
+                    "HARD_RED vbat={} red={} ibat={}",
+                    self.batt.vbat_mv, self.eff.hard_red, self.batt.ibat_ma
+                ),
+            )
         } else {
-            TwoStageArbiter::build_emerg_cut(proto, self.batt.discharging, exceed, ibat_ibus, target, last_wr)
+            let (step_pct, cand) = TwoStageArbiter::build_emerg_cut(
+                proto,
+                self.batt.discharging,
+                exceed,
+                ibat_ibus,
+                target,
+                last_wr,
+            );
+            (
+                CutKind::Emerg {
+                    exceed_mv: exceed,
+                    step_pct,
+                },
+                cand,
+                "EMERG",
+                format!("EMERG vbat={} vmax={}", self.batt.vbat_mv, self.eff.volt_max),
+            )
         };
-        let dec = TwoStageArbiter::arbitrate(
-            cand,
-            StageBVotes {
-                cap: Some(BusMa(eff_cap.max(300))),
+        self.commit_cut_decision(
+            obs,
+            ev,
+            CutRequest {
+                kind,
+                cand,
+                eff_cap,
+                ceiling,
                 tfg_protect,
-                thermal: Some(BusMa(ceiling.0.max(300))),
-                pps_env: None,
                 kernel_safety,
+                cv_only,
+                csv_tag,
+                log_prefix,
             },
-            last_wr,
-        );
-        let new_tgt = if dec.win_voter == VoteSource::KernelSafety {
-            BusMa(dec.target.0.max(0))
-        } else if is_hard_red {
-            BusMa(dec.target.0.max(300).min(eff_cap.max(300)))
-        } else {
-            BusMa(dec.target.0.max(300))
-        };
-        let perm_cv = cv_only && self.batt.ui_soc >= self.cfg.soc_cv_only;
-        let (locked_now, episodes, locked, soft_cap) = {
-            let a = self.active_mut().expect("active");
-            a.target = new_tgt;
-            let l = if is_hard_red {
-                a.pid.latch_hard_red_soft_cap(new_tgt, perm_cv, obs.now_ms)
-            } else {
-                a.pid.latch_overvolt_soft_cap(new_tgt, perm_cv);
-                false
-            };
-            (l, a.pid.ratchet.episodes, a.pid.ratchet.locked, a.pid.ratchet.cap.map_or(new_tgt.0, |c| c.0))
-        };
-
-        self.note_win_voter(&mut ev, dec.win_voter, new_tgt, true);
-        if is_hard_red {
-            Self::log(
-                &mut ev,
-                format!(
-                    "HARD_RED vbat={} red={} ibat={} -> target={} win={} ep={} lock={} (raise frozen)",
-                    self.batt.vbat_mv, self.eff.hard_red, self.batt.ibat_ma, new_tgt.0, dec.win_voter.as_str(), episodes, u8::from(locked)
-                ),
-            );
-            self.csv(&mut ev, "HARD_RED");
-            if locked_now {
-                Self::log(&mut ev, format!("SOFT_CAP_LOCKED cap={}mA episodes={} -> hold platform until unplug/proto_switch", soft_cap, episodes));
-                self.csv(&mut ev, "SOFT_CAP_LOCK");
-            }
-        } else {
-            Self::log(
-                &mut ev,
-                format!(
-                    "EMERG vbat={} vmax={} exceed={} mV step={} percent -> {} win={}",
-                    self.batt.vbat_mv, self.eff.volt_max, exceed, step_pct, new_tgt.0, dec.win_voter.as_str()
-                ),
-            );
-            self.csv(&mut ev, "EMERG");
-        }
-        self.finish_tick(obs, ev, 500, true)
+        )
     }
 }

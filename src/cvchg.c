@@ -3784,7 +3784,7 @@ static void __init svooc_init_hooks(void)
  * 在 oplus_mms_gauge_real_temp 调用 oplus_gauge_get_batt_temperature 后紧随的
  * `str wRt, [xRn]` 处挂单点 kprobe，捕获保护板电量计 IC 原始温度（0.1°C）导出至
  * 只读参数 tfg_stat（ok temp01 seq），供用户态在 72–76°C 提前平滑回撤电流，
- * 避免 150W 冲破原厂 80.0°C TFG_VOTER 硬断 5V。
+ * 避免高功率快充（UFCS/PPS/SVOOC）冲破原厂 80.0°C TFG_VOTER 硬断 5V。
  * ============================================================================ */
 
 static bool     tfg_kp_ok;

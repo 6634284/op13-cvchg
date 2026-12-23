@@ -537,6 +537,12 @@ pub fn cmd_status(env: &SysEnv) -> String {
     } else {
         crate::control::SHELL_GATE_ON_01C
     };
+    let is_hot_dcp_preneg = online == 1
+        && chgtype == 4
+        && batt_temp >= 410
+        && vbus_mv < 6000
+        && ui_soc < 100
+        && (cfg.ufcs_enable == 1 || cfg.pps_enable == 1 || cfg.vooc_enable == 1);
     let sh_inj_state = if sh_inj_ok == 0 {
         "unavailable"
     } else if cfg.shell_temp_inject == 0 {
@@ -549,7 +555,7 @@ pub fn cmd_status(env: &SysEnv) -> String {
         "bypass_restored"
     } else if online != 1 {
         "unplugged"
-    } else if proto_managed {
+    } else if proto_managed || is_hot_dcp_preneg {
         "standby"
     } else {
         "idle_proto"

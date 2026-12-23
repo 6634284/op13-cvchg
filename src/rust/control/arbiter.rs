@@ -57,7 +57,7 @@ pub struct StageACandidate {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StageBVotes {
     pub cap: Option<BusMa>,
-    /// Read-only `T_FG` protection-board soft-derate ceiling (keeps 150W safely below 80.0°C `TFG_VOTER`).
+    /// Read-only `T_FG` protection-board soft-derate ceiling (keeps high-power UFCS/PPS/SVOOC below 80.0°C `TFG_VOTER`).
     pub tfg_protect: Option<BusMa>,
     pub thermal: Option<BusMa>,
     pub pps_env: Option<BusMa>,

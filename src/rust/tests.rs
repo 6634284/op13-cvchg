@@ -461,8 +461,8 @@ fn test_op13_power_cap_100w_150w_ufcs_and_55w_pps() {
     // 55W PPS capped by PPS_CAP_MAX=5000
     let pps = cap_for_proto_with_imax(8, 65_000, 55_000, 13700, 5000, 0).unwrap();
     assert_eq!(pps.cap_ma, 5000);
-    // Low-UFCS / high-PPS devices (e.g. PKG110 CAP_MAX=3000, Find X8 CAP_MAX=4000):
-    // PPS_CAP_MAX must NOT be clamped down by UFCS CAP_MAX
+    // Low-UFCS / high-PPS devices (e.g. PKG110 UFCS_CAP_MAX=3000, Find X8 UFCS_CAP_MAX=4000):
+    // PPS_CAP_MAX must NOT be clamped down by UFCS_CAP_MAX
     let pps_pkg = cap_for_proto_with_imax(8, 55_000, 55_000, 3000, 5000, 0).unwrap();
     assert_eq!(pps_pkg.cap_ma, 5000);
     let pps_fx8 = cap_for_proto_with_imax(8, 55_000, 55_000, 4000, 5000, 0).unwrap();
@@ -5417,6 +5417,21 @@ fn test_svooc_init_cap_lifecycle_startup_protolost_hold_and_status() {
         "startup reconcile must silently adopt matching pre-armed svooc_init_cap_ma without redundant write"
     );
 
+    // 1b. Transient FETCH_FAIL x1 before the first valid BatteryLog must keep svooc_init_cap_ma armed
+    let out_ff1 = ctl.engine.step_tick(&TickObs {
+        now_ms: 1500,
+        usb_online: Some(true),
+        cvchg_loaded: true,
+        batt: None,
+        ..Default::default()
+    });
+    assert_eq!(
+        out_ff1.hw.hooks.svooc_init_cap_ma, 7300,
+        "transient startup FETCH_FAIL x1 must not zero pre-armed svooc_init_cap_ma"
+    );
+    ctl.apply_tick_output(out_ff1);
+    assert_eq!(fs::read_to_string(&init_param).unwrap(), "7300 \n");
+
     // 2. WebUI status exposes SVOOC_INIT_CAP_MA for diagnostics
     let (rc, st_out) = dispatch_webui(&env, &["status".into()]);
     assert_eq!(rc, 0);
@@ -6811,6 +6826,17 @@ fn test_adsp_vooc_assist_tfg_guard_ocp_and_vooc_curr_nodes() {
 
     let o1 = ctl.engine.step_tick(&mk(1000, 680, 1, None));
     assert_eq!(o1.hw.control, ControlOut::AdspAssist { vooc_curr_ma: 9100 });
+    let snap_adsp = ctl.engine.state_snapshot();
+    assert_eq!(snap_adsp.phase, "adsp_assist");
+    assert_eq!(snap_adsp.target_ma, 9100, "AdspVoocAssist state_snapshot target_ma must match vooc_curr_ma");
+    assert_eq!(snap_adsp.ceiling_ma, 9100);
+
+    // recon includes VOOC_CURR and legacy C14/C15 SVOOC fallback symbols
+    let recon_txt = crate::device::run_recon(&env);
+    assert!(recon_txt.contains("VOOC_CURR=ok"), "recon must report VOOC_CURR:\n{}", recon_txt);
+    assert!(crate::device::OPLUS_CHG_V2_SYMS.contains(&"oplus_vooc_query_temp_range"));
+    assert!(crate::device::OPLUS_CHG_V2_SYMS.contains(&"oplus_vooc_get_temp_range"));
+    assert!(crate::device::OPLUS_CHG_V2_SYMS.contains(&"oplus_vooc_is_allow_fast_chg"));
 
     // Hot T_FG ramp (74.0°C -> 77.5°C) must engage TFG_PROTECT and pull VOOC_CURR well below 9100mA
     let mut saw_tfg_log = false;
@@ -6880,7 +6906,7 @@ fn test_shell_inject_state_matrix_and_failsafe_high_soc_30s_handover() {
     assert!(s_sv.contains("SHELL_INJECT_STATE=standby\n"), "{}", s_sv);
     assert!(s_sv.contains("SHELL_INJECT_GATE_TEMP=330\n"), "{}", s_sv);
 
-    // Non-fastchg 5V DCP (type=4) -> idle_proto
+    // Non-fastchg 5V DCP (type=4, normal temp <41°C) -> idle_proto; hot cold-plug DCP (>=41°C) -> standby
     fs::write(
         &env.content_file,
         ",340,330,4200,4198,-1500,60,60,1,4,0,1500,5100,60,1,4500,6000,3000,1,98,3800,5900\n",
@@ -6888,6 +6914,14 @@ fn test_shell_inject_state_matrix_and_failsafe_high_soc_30s_handover() {
     .unwrap();
     let (_, s_dcp) = dispatch_webui(&env, &["status".into()]);
     assert!(s_dcp.contains("SHELL_INJECT_STATE=idle_proto\n"), "{}", s_dcp);
+
+    fs::write(
+        &env.content_file,
+        ",425,410,4200,4198,-1500,60,60,1,4,0,1500,5100,60,1,4500,6000,3000,1,98,3800,5900\n",
+    )
+    .unwrap();
+    let (_, s_hot_dcp) = dispatch_webui(&env, &["status".into()]);
+    assert!(s_hot_dcp.contains("SHELL_INJECT_STATE=standby\n"), "{}", s_hot_dcp);
 
     // Active injection -> active (marker + thermal_zone42/temp match 36000mC)
     let tz42 = env.thermal_root.join("thermal_zone42");

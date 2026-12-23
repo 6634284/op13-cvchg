@@ -473,7 +473,8 @@ impl Drop for ServiceLock {
 }
 
 /// Pre-arm kernel `svooc_init_cap_ma` before USB plug-in so AP VOOCPHY unlocks the
-/// first `ASK_CURRENT_LEVEL` handshake ceiling (auto-cleared to 0 on ADSP, disabled, or HT hold).
+/// first `ASK_CURRENT_LEVEL` handshake ceiling (auto-cleared to 0 on ADSP or when SVOOC/VOOC
+/// is disabled; callers such as `service_sync_lifecycle`/`run_service`/`webui` guard `!ht_hold`).
 pub(crate) fn sync_svooc_init_cap_for(env: &SysEnv, cfg: &Config, policy: &DevicePolicy) -> bool {
     if env.dry_run {
         return true;

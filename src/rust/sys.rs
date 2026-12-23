@@ -39,7 +39,8 @@ pub const CONTROL_VOT_NODES: &[&str] = &[
 /// to eliminate `1 -> 0 -> 1` callback glitches.
 pub const PROTO_DISABLE_NODES: &[&str] = &["UFCS_DISABLE", "VOOC_DISABLE", "PPS_DISABLE"];
 
-/// Full module votable list (9 nodes, original diagnostic order for `webui nodes` and `recon`).
+/// Core module votable list (9 nodes partitioned into `CONTROL_VOT_NODES` + `PROTO_DISABLE_NODES`;
+/// `VOOC_CURR` is additionally probed in `webui nodes` and `recon` without altering release cleanup).
 pub const VOT_NODES: &[&str] = &[
     "UFCS_CURR",
     "PPS_CURR",
