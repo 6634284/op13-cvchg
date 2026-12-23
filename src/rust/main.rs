@@ -79,7 +79,7 @@ fn main() -> ExitCode {
                     policy.model,
                     policy.cell_series.as_str(),
                     policy.profile_label,
-                    policy.cap_max.0,
+                    policy.ufcs_cap_max.0,
                     policy.pps_cap_max.0
                 );
                 0

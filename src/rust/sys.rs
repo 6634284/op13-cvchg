@@ -15,7 +15,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::device::{PlatformCaps, ProtoDisableMode};
 
 pub const MODULE_VERSION: &str = "v2.3.0";
-pub const UFCS_CAP_MAX: i64 = 13700;
+/// Monotonic kernel module ABI version; must match `CVCHG_KO_ABI` in `src/cvchg.c`.
+/// Bumped whenever hooks/params change so soft-reboot/in-place upgrades hot-replace stale `cvchg.ko`.
+pub const EXPECTED_KO_ABI: i64 = 7;
+/// Hard 11V-bus current upper bound for UFCS(15) (`13700 mA`).
+pub const UFCS_CAP_MAX_LIMIT: i64 = 13700;
+/// 7-bit AP VOOCPHY SVOOC wire protocol ceiling (`127 * 100 mA = 12700 mA` IBUS).
+pub const SVOOC_CAP_MAX_LIMIT: i64 = 12700;
 
 /// Control-plane votables cleared during routine releases (`PROTO_LOST`, `BUS_DROP`,
 /// `PLC_BYPASS`, `DONE_FULL`, pre-start/pre-wait cleanup). Never touches `PROTO_DISABLE_NODES`.
@@ -402,6 +408,10 @@ impl SysEnv {
 
     pub fn batt_num_cache_file(&self) -> PathBuf {
         self.mod_dir.join("logs/.batt_num")
+    }
+
+    pub fn voocphy_support_cache_file(&self) -> PathBuf {
+        self.mod_dir.join("logs/.voocphy_support")
     }
 
     pub fn ko_guard_file(&self) -> PathBuf {
@@ -1200,6 +1210,10 @@ pub fn cvchg_loaded(env: &SysEnv) -> bool {
         .unwrap_or(false)
 }
 
+pub fn loaded_ko_abi(env: &SysEnv) -> Option<i64> {
+    read_trimmed(&env.cvchg_param_dir.join("ko_abi")).and_then(|s| parse_i64_strict(&s))
+}
+
 pub fn cv_set(env: &SysEnv, param: &str, want: &str) -> bool {
     if env.dry_run {
         return true;
@@ -1222,16 +1236,32 @@ pub fn cv_set(env: &SysEnv, param: &str, want: &str) -> bool {
     true
 }
 
-pub fn clear_kernel_hooks(env: &SysEnv) {
+pub fn clear_kernel_hooks_opts(env: &SysEnv, keep_svooc_init: bool) {
     if env.dry_run {
         return;
     }
-    for param in &["full_hook", "ladder_hook", "warm_hook", "pdo_hook"] {
+    for param in &[
+        "full_hook",
+        "ladder_hook",
+        "warm_hook",
+        "pdo_hook",
+        "svooc_ibus_ma",
+        "svooc_init_cap_ma",
+        "svooc_full_hook",
+        "svooc_warm_hook",
+    ] {
+        if keep_svooc_init && *param == "svooc_init_cap_ma" {
+            continue;
+        }
         let p = env.cvchg_param_dir.join(param);
         if p.exists() {
             let _ = write_raw_line(&p, "0");
         }
     }
+}
+
+pub fn clear_kernel_hooks(env: &SysEnv) {
+    clear_kernel_hooks_opts(env, false);
 }
 
 /// Find `shell_back` thermal zone using cached path first (verified via `type` & `emul_temp`),

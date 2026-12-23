@@ -15,7 +15,10 @@ use crate::control::arbiter::VoteSource;
 use crate::control::engine::{
     ControlEngine, ControlOut, StartupObs, TickEvent, TickObs, FAILSAFE_MAX_TRIPS,
 };
-use crate::control::thresholds::{KernelSafetyParseResult, KernelSafetyVote, WarmStat};
+use crate::control::proto::FastProto;
+use crate::control::thresholds::{
+    KernelSafetyParseResult, KernelSafetyVote, SvoocStat, TfgStat, WarmStat,
+};
 use crate::device::{lookup_profile, DevicePolicy, PlatformCaps};
 use crate::sys::BatteryLog;
 use crate::units::{BusMa, CellSeries, Temp01C};
@@ -134,9 +137,16 @@ pub(crate) fn policy_and_config_for_model(model: &str) -> (DevicePolicy, Config,
     let p = lookup_profile(model).unwrap_or_else(|| panic!("missing builtin profile {}", model));
     let policy = DevicePolicy::from_profile(p, "6.6-android15-8-4k");
     let cfg = Config::default_for(&policy);
+    let is_adsp = matches!(
+        model,
+        "PJZ110" | "PJD110" | "PHY110" | "PLK110" | "RMX3888" | "RMX5010"
+    );
     let caps = PlatformCaps {
         has_ufcs_curr: true,
         has_pps_curr: true,
+        has_vooc_curr: true,
+        has_ap_voocphy: !is_adsp,
+        ap_voocphy_known_adsp: is_adsp,
         has_ufcs_disable: true,
         has_vooc_disable: true,
         has_pps_disable: true,
@@ -153,6 +163,9 @@ pub(crate) fn policy_and_config_for_model(model: &str) -> (DevicePolicy, Config,
 /// Adapter electro-mechanical dynamics & cable profile.
 #[derive(Clone, Copy, Debug)]
 struct AdapterProfile {
+    /// Periodic kernel sample-and-hold dispatch period (ms; 0 = immediate votable callback,
+    /// 500 = accelerated AP VOOCPHY `ap_event`, 2000 = stock unaccelerated `ap_event` ZOH).
+    zoh_period_ms: u64,
     /// Command-to-adapter transport dead-time (ms).
     transport_lag_ms: u64,
     /// Upward bus-current slew rate (mA/s) when ramping.
@@ -175,6 +188,7 @@ impl AdapterProfile {
     fn standard(proto: i64) -> Self {
         if proto == 8 {
             Self {
+                zoh_period_ms: 0,
                 transport_lag_ms: 100,
                 rise_slew_ma_s: 700.0,
                 fall_slew_ma_s: 1400.0,
@@ -184,8 +198,22 @@ impl AdapterProfile {
                 cable_r_mohm: 120.0,
                 natural_uvlo_drop: false,
             }
+        } else if proto == 14 {
+            // AP VOOCPHY accelerated 500ms `ap_event` ZOH + 150ms adapter TX communication lag
+            Self {
+                zoh_period_ms: 500,
+                transport_lag_ms: 150,
+                rise_slew_ma_s: 1600.0,
+                fall_slew_ma_s: 2400.0,
+                overshoot_frac: 0.0,
+                vbus_step_mv: 20.0,
+                vbus_max_mv: 11_000.0,
+                cable_r_mohm: 100.0,
+                natural_uvlo_drop: false,
+            }
         } else {
             Self {
+                zoh_period_ms: 0,
                 transport_lag_ms: 50,
                 rise_slew_ma_s: 1800.0,
                 fall_slew_ma_s: 2700.0,
@@ -198,9 +226,19 @@ impl AdapterProfile {
         }
     }
 
+    /// Degraded AP VOOCPHY without 500ms timer acceleration (stock 2000ms `ap_event` ZOH + 200ms TX lag).
+    fn svooc_degraded_zoh_2s() -> Self {
+        Self {
+            zoh_period_ms: 2000,
+            transport_lag_ms: 200,
+            ..Self::standard(14)
+        }
+    }
+
     /// Laggy third-party PPS adapter (450ms loop dead-time, sluggish pullback, 8% upward overshoot).
     fn laggy_third_party_pps() -> Self {
         Self {
+            zoh_period_ms: 0,
             transport_lag_ms: 450,
             rise_slew_ma_s: 650.0,
             fall_slew_ma_s: 480.0,
@@ -215,6 +253,7 @@ impl AdapterProfile {
     /// Poor high-resistance cable + 9.6V-capped adapter causing natural CP UVLO drop under high load.
     fn poor_cable_pps() -> Self {
         Self {
+            zoh_period_ms: 0,
             transport_lag_ms: 150,
             rise_slew_ma_s: 700.0,
             fall_slew_ma_s: 1400.0,
@@ -288,6 +327,9 @@ enum DisturbanceKind {
     SwitchProto { proto: i64, power_mw: i64 },
     /// Hardware runaway OVP fault (adds voltage surge whenever charging current > 400mA).
     OvpSurge { extra_mv: f64 },
+    /// Simulated CP/adapter open-circuit 11V rail spike (first 1.0s) + brief collapse without 5V drop
+    /// (models GT7Pro 2S UFCS row 959..965 where VBUS jumps to 10.945V then drops to ~7V & ~0A).
+    CpSpikeTransient { spike_vbus_mv: f64, collapse_vbus_mv: f64 },
     /// Physical USB unplug.
     Unplug,
 }
@@ -301,6 +343,11 @@ struct SimScenario {
     start_temp_01c: f64,
     ambient_temp_01c: f64,
     base_r_mohm: f64,
+    /// External bus-referred path resistance between VBUS/CP and fuel-gauge VBAT (mΩ; e.g. 140mΩ on aging 1S).
+    cp_ext_r_mohm: f64,
+    /// Optional CP hardware VBUS_OVP trip threshold (mV; 0 = disabled). When reached, models 1s 10.98V
+    /// open-circuit rail spike followed by 2s 0V/5V adapter reset and re-handshake.
+    cp_vbus_ovp_mv: f64,
     /// Slow solid-phase diffusion resistance fraction of `r_eff` (default `0.20`).
     r2_frac: f64,
     /// Slow solid-phase diffusion time constant (s, default `35.0`).
@@ -310,6 +357,9 @@ struct SimScenario {
     duration_s: f64,
     cvchg_loaded: bool,
     warm_stat: Option<WarmStat>,
+    svooc_stat: Option<SvoocStat>,
+    /// When true, simulates battery protection-board `T_FG` I²R self-heating & read-only `tfg_stat`.
+    tfg_model: bool,
     cfg_override: Option<Config>,
     adapter: AdapterProfile,
     thermal_cfg: ThermalPlantConfig,
@@ -327,6 +377,8 @@ impl SimScenario {
             start_temp_01c: 320.0,
             ambient_temp_01c: 260.0,
             base_r_mohm: 44.0,
+            cp_ext_r_mohm: 0.0,
+            cp_vbus_ovp_mv: 0.0,
             r2_frac: 0.20,
             tau2_s: 35.0,
             cell_capacity_mah: 3000.0, // 2S 6000mAh pack -> 3000mAh per cell
@@ -334,6 +386,8 @@ impl SimScenario {
             duration_s: 600.0,
             cvchg_loaded: true,
             warm_stat: None,
+            svooc_stat: None,
+            tfg_model: false,
             cfg_override: None,
             adapter: AdapterProfile::standard(proto),
             thermal_cfg: ThermalPlantConfig::default(),
@@ -353,6 +407,9 @@ struct SimReport {
     min_vbat_mv: i64,
     max_temp_01c: i64,
     max_core_temp_01c: i64,
+    max_tfg_01c: i64,
+    tfg_protect_events: usize,
+    tfg_over_80c_ticks: usize,
     peak_bus_ma: i64,
     min_engaged_target_ma: i64,
     ramp_to_80pct_cap_s: Option<f64>,
@@ -363,6 +420,9 @@ struct SimReport {
     failsafe_breaker: bool,
     hard_red_events: usize,
     emerg_events: usize,
+    cp_headroom_events: usize,
+    hw_trip_events: usize,
+    cp_ovp_trips: usize,
     bus_drop_events: usize,
     timer_reset_events: usize,
     high_temp_releases: usize,
@@ -377,6 +437,7 @@ struct SimReport {
     soft_cap_locked: bool,
     saw_ladder_hook_on: bool,
     saw_kernel_safety_win: bool,
+    saw_svooc_safety_release: bool,
     saw_cap_invalid_release: bool,
     natural_uvlo_trips: usize,
     final_phase: &'static str,
@@ -391,6 +452,8 @@ struct SimPlant {
     soc_pct: f64,
     core_temp_01c: f64,
     ntc_temp_01c: f64,
+    tfg_temp_01c: f64,
+    tfg_seq: u32,
     ambient_01c: f64,
     base_r_mohm: f64,
     rc2: Rc2State,
@@ -398,6 +461,8 @@ struct SimPlant {
     proto: i64,
     power_mw: i64,
     cmd_bus_ma: f64,
+    zoh_latched_bus_ma: f64,
+    next_zoh_sample_ms: u64,
     effective_cmd_bus_ma: f64,
     cmd_queue: VecDeque<(u64, f64)>,
     cmd_overshoot_ma: f64,
@@ -406,6 +471,9 @@ struct SimPlant {
     actual_vbus_mv: f64,
     uvlo_until_ms: u64,
     uvlo_trips: usize,
+    cp_ovp_spike_until_ms: u64,
+    cp_ovp_drop_until_ms: u64,
+    cp_ovp_trips: usize,
     chg_disabled: bool,
     forces_active: bool,
     throttle_cleared_at_s: f64,
@@ -448,12 +516,16 @@ impl SimPlant {
             soc_pct: sc.start_soc,
             core_temp_01c: sc.start_temp_01c,
             ntc_temp_01c: sc.start_temp_01c,
+            tfg_temp_01c: sc.start_temp_01c + 60.0,
+            tfg_seq: 0,
             ambient_01c: sc.ambient_temp_01c,
             base_r_mohm: sc.base_r_mohm,
             rc2,
             proto: sc.proto,
             power_mw: sc.power_mw,
             cmd_bus_ma: init_bus,
+            zoh_latched_bus_ma: init_bus,
+            next_zoh_sample_ms: 10_000u64.saturating_add(sc.adapter.zoh_period_ms),
             effective_cmd_bus_ma: init_bus,
             cmd_queue: VecDeque::new(),
             cmd_overshoot_ma: 0.0,
@@ -462,6 +534,9 @@ impl SimPlant {
             actual_vbus_mv: vbus0,
             uvlo_until_ms: 0,
             uvlo_trips: 0,
+            cp_ovp_spike_until_ms: 0,
+            cp_ovp_drop_until_ms: 0,
+            cp_ovp_trips: 0,
             chg_disabled: false,
             forces_active: false,
             throttle_cleared_at_s: -1.0,
@@ -479,6 +554,10 @@ impl SimPlant {
         if (bus_ma - self.cmd_bus_ma).abs() > 0.5 {
             self.cmd_changed_ms = now_ms;
             self.cmd_bus_ma = bus_ma;
+            if sc.adapter.zoh_period_ms > 0 {
+                // Zero-order hold: command sits in kernel param until next `ap_event` tick.
+                return;
+            }
             if sc.adapter.transport_lag_ms == 0 {
                 let delta = bus_ma - self.effective_cmd_bus_ma;
                 if delta > 0.0 && sc.adapter.overshoot_frac > 0.0 {
@@ -495,6 +574,17 @@ impl SimPlant {
     }
 
     fn flush_cmd_queue(&mut self, sub_now_ms: u64, sc: &SimScenario) {
+        if sc.adapter.zoh_period_ms > 0 && sub_now_ms >= self.next_zoh_sample_ms {
+            while self.next_zoh_sample_ms <= sub_now_ms {
+                self.next_zoh_sample_ms =
+                    self.next_zoh_sample_ms.saturating_add(sc.adapter.zoh_period_ms);
+            }
+            if self.forces_active && (self.cmd_bus_ma - self.zoh_latched_bus_ma).abs() > 0.5 {
+                self.zoh_latched_bus_ma = self.cmd_bus_ma;
+                let apply_at = sub_now_ms.saturating_add(sc.adapter.transport_lag_ms);
+                self.cmd_queue.push_back((apply_at, self.cmd_bus_ma));
+            }
+        }
         while let Some(&(apply_at, bus_ma)) = self.cmd_queue.front() {
             if apply_at > sub_now_ms {
                 break;
@@ -559,6 +649,7 @@ impl SimPlant {
             let mut throttle_cap: Option<f64> = None;
             let mut ext_heat_rate = 0.0;
             let mut ovp_surge_mv = 0.0;
+            let mut cp_spike_override: Option<(f64, bool)> = None;
             let mut unplugged = false;
             let mut ks = KernelSafetyParseResult::default();
 
@@ -595,6 +686,16 @@ impl SimPlant {
                             self.power_mw = power_mw;
                         }
                         DisturbanceKind::OvpSurge { extra_mv } => ovp_surge_mv += extra_mv,
+                        DisturbanceKind::CpSpikeTransient {
+                            spike_vbus_mv,
+                            collapse_vbus_mv,
+                        } => {
+                            if sub_s < d.start_s + 1.0 {
+                                cp_spike_override = Some((spike_vbus_mv, true));
+                            } else {
+                                cp_spike_override = Some((collapse_vbus_mv, false));
+                            }
+                        }
                         DisturbanceKind::Unplug => unplugged = true,
                     }
                 }
@@ -640,9 +741,27 @@ impl SimPlant {
                 target.max(0.0)
             };
 
-            // Charger current & VBUS dynamics with cable IR drop & optional natural UVLO
-            let mut high_v = !force_vbus_5v && !uvlo_active && !self.chg_disabled && !plc_on;
-            if !high_v {
+            // Charger current & VBUS dynamics with cable IR drop, external CP path resistance & OVP/UVLO
+            let cp_ovp_spike = cur_ms < self.cp_ovp_spike_until_ms;
+            let cp_ovp_drop = !cp_ovp_spike && cur_ms < self.cp_ovp_drop_until_ms;
+            let mut high_v = !force_vbus_5v
+                && !uvlo_active
+                && !cp_ovp_spike
+                && !cp_ovp_drop
+                && !self.chg_disabled
+                && !plc_on;
+            if let Some((ov_vbus, is_spike)) = cp_spike_override {
+                self.actual_vbus_mv = ov_vbus;
+                self.actual_bus_ma = if is_spike { 0.0 } else { 50.0 };
+                high_v = ov_vbus >= 6500.0;
+            } else if cp_ovp_spike {
+                self.actual_vbus_mv = 10_980.0;
+                self.actual_bus_ma = 0.0;
+            } else if cp_ovp_drop {
+                let rem_drop = self.cp_ovp_drop_until_ms.saturating_sub(cur_ms);
+                self.actual_vbus_mv = if rem_drop > 1000 { 60.0 } else { 5150.0 };
+                self.actual_bus_ma = 0.0;
+            } else if !high_v {
                 self.actual_vbus_mv = 5000.0;
                 let cap_5v = if self.chg_disabled || plc_on { 0.0 } else { 1500.0 };
                 let alpha_5v = 1.0 - (-dt_s / 0.35).exp();
@@ -660,9 +779,11 @@ impl SimPlant {
                 let i_cell_est =
                     self.actual_bus_ma * (if self.series == CellSeries::S1 { 2.0 } else { 1.0 });
                 let vbat_est = ocv_now + i_cell_est * r_eff / 1000.0;
+                let cp_ext_drop = self.actual_bus_ma * sc.cp_ext_r_mohm / 1000.0;
                 let cable_drop = self.actual_bus_ma * sc.adapter.cable_r_mohm / 1000.0;
-                let v_src_target = (2.0 * vbat_est + 0.35 * self.actual_bus_ma + cable_drop)
-                    .clamp(8000.0, sc.adapter.vbus_max_mv);
+                let v_src_target =
+                    (2.0 * vbat_est + 0.03 * self.actual_bus_ma + cp_ext_drop + cable_drop)
+                        .clamp(8000.0, sc.adapter.vbus_max_mv);
                 let target_vbus = (v_src_target - cable_drop).max(5000.0);
                 let max_dv = 80.0 * dt_s; // 40mV / 500ms
                 let diff = target_vbus - self.actual_vbus_mv;
@@ -679,9 +800,16 @@ impl SimPlant {
                     self.uvlo_trips += 1;
                     self.actual_vbus_mv = 5000.0;
                     high_v = false;
+                } else if sc.cp_vbus_ovp_mv > 0.0 && self.actual_vbus_mv >= sc.cp_vbus_ovp_mv {
+                    self.cp_ovp_spike_until_ms = cur_ms.saturating_add(1000);
+                    self.cp_ovp_drop_until_ms = cur_ms.saturating_add(3000);
+                    self.cp_ovp_trips += 1;
+                    self.actual_vbus_mv = 10_980.0;
+                    self.actual_bus_ma = 0.0;
+                    high_v = false;
                 }
             } else {
-                // UFCS plant: fast ADSP tracking
+                // UFCS / AP-SVOOC plant
                 let diff = desired_bus - self.actual_bus_ma;
                 let max_step = if diff < 0.0 {
                     sc.adapter.fall_slew_ma_s * dt_s
@@ -692,12 +820,22 @@ impl SimPlant {
                 let i_cell_est =
                     self.actual_bus_ma * (if self.series == CellSeries::S1 { 2.0 } else { 1.0 });
                 let vbat_est = ocv_now + i_cell_est * r_eff / 1000.0;
+                let cp_ext_drop = self.actual_bus_ma * sc.cp_ext_r_mohm / 1000.0;
                 let cable_drop = self.actual_bus_ma * sc.adapter.cable_r_mohm / 1000.0;
-                let v_src = (2.0 * vbat_est + 120.0 + cable_drop).clamp(7800.0, sc.adapter.vbus_max_mv);
+                let v_src = (2.0 * vbat_est + 120.0 + cp_ext_drop + cable_drop)
+                    .clamp(7800.0, sc.adapter.vbus_max_mv);
                 self.actual_vbus_mv = (v_src - cable_drop).clamp(5000.0, sc.adapter.vbus_max_mv);
                 if sc.adapter.vbus_step_mv > 0.0 {
                     self.actual_vbus_mv =
                         (self.actual_vbus_mv / sc.adapter.vbus_step_mv).round() * sc.adapter.vbus_step_mv;
+                }
+                if sc.cp_vbus_ovp_mv > 0.0 && self.actual_vbus_mv >= sc.cp_vbus_ovp_mv {
+                    self.cp_ovp_spike_until_ms = cur_ms.saturating_add(1000);
+                    self.cp_ovp_drop_until_ms = cur_ms.saturating_add(3000);
+                    self.cp_ovp_trips += 1;
+                    self.actual_vbus_mv = 10_980.0;
+                    self.actual_bus_ma = 0.0;
+                    high_v = false;
                 }
             }
 
@@ -744,6 +882,16 @@ impl SimPlant {
                 * dt_s;
             self.core_temp_01c = (self.core_temp_01c + d_core).clamp(0.0, 620.0);
             self.ntc_temp_01c = (self.ntc_temp_01c + d_ntc).clamp(0.0, 600.0);
+
+            if sc.tfg_model {
+                // Protection-board MOSFET/sense-resistor I²R heating (0.1°C/s):
+                // ~13.6A (150W) would climb past 80°C in ~25-30s; ~9.5A stabilizes near 74°C.
+                let ibus_a = self.actual_bus_ma.max(0.0) / 1000.0;
+                let d_tfg = (ibus_a * ibus_a * 0.155
+                    - (self.tfg_temp_01c - self.ntc_temp_01c) / 22.0)
+                    * dt_s;
+                self.tfg_temp_01c = (self.tfg_temp_01c + d_tfg).clamp(0.0, 1200.0);
+            }
 
             // Fuel-gauge sample-and-hold cadence with optional deterministic noise & async register skew
             let vbat_due = self.last_vbat_gauge_ms == 0
@@ -823,11 +971,13 @@ fn run_closed_loop_sim(sc: &SimScenario) -> SimReport {
     let (init_hw, _) = engine.init_session(&StartupObs {
         now_ms,
         dry_run: false,
+        cvchg_loaded: sc.cvchg_loaded,
         init_temp: Some(sc.start_temp_01c.round() as i64),
         ht_hold_exists: false,
         plc_on: false,
         plc_status: "0".to_string(),
         warm_stat: sc.warm_stat,
+        svooc_stat: sc.svooc_stat,
     });
     plant.forces_active = matches!(init_hw.control, ControlOut::Active { .. });
     plant.chg_disabled = init_hw.chg_disable;
@@ -856,6 +1006,22 @@ fn run_closed_loop_sim(sc: &SimScenario) -> SimReport {
         rep.max_core_temp_01c = rep.max_core_temp_01c.max(plant.core_temp_01c.round() as i64);
         rep.end_soc = batt.ui_soc;
 
+        let tfg_stat = if sc.tfg_model {
+            plant.tfg_seq = plant.tfg_seq.saturating_add(1);
+            let t = plant.tfg_temp_01c.round() as i64;
+            rep.max_tfg_01c = rep.max_tfg_01c.max(t);
+            if t >= 800 {
+                rep.tfg_over_80c_ticks += 1;
+            }
+            Some(TfgStat {
+                ok: true,
+                temp_01c: Temp01C(t),
+                seq: plant.tfg_seq,
+            })
+        } else {
+            None
+        };
+
         let obs = TickObs {
             now_ms,
             usb_online: Some(usb_on),
@@ -864,6 +1030,8 @@ fn run_closed_loop_sim(sc: &SimScenario) -> SimReport {
             cpa_power: cpa_mw,
             adapter_imax: 0,
             warm_stat: sc.warm_stat,
+            svooc_stat: sc.svooc_stat,
+            tfg_stat,
             cvchg_loaded: sc.cvchg_loaded,
             plc_on,
             plc_status: plc_st,
@@ -900,9 +1068,45 @@ fn run_closed_loop_sim(sc: &SimScenario) -> SimReport {
         match out.hw.control {
             ControlOut::Released { .. } => {
                 plant.forces_active = false;
+                if engine.active().is_some_and(|a| a.proto == FastProto::Svooc)
+                    && obs.kernel_safety.vote.as_ref().is_some_and(|v| v.hard_stop)
+                {
+                    assert!(
+                        !out.hw.hooks.svooc_full && !out.hw.hooks.svooc_warm,
+                        "SVOOC KernelSafety hard-stop release must disable svooc hooks: {:?}",
+                        out.hw.hooks
+                    );
+                    rep.saw_svooc_safety_release = true;
+                }
             }
-            ControlOut::Active { bus_ma, .. } => {
+            ControlOut::AdspAssist { .. } => {
+                plant.forces_active = false;
+            }
+            ControlOut::Active { proto, bus_ma, .. } => {
                 assert!(bus_ma >= 0, "Active bus_ma must never be negative: {}", bus_ma);
+                if proto == FastProto::Svooc {
+                    assert!(
+                        bus_ma >= 300,
+                        "SVOOC Active bus_ma {} must never drop below 300mA hardware minimum",
+                        bus_ma
+                    );
+                    assert_eq!(
+                        bus_ma % 100,
+                        0,
+                        "SVOOC bus_ma {} must be quantized to 100mA wire steps",
+                        bus_ma
+                    );
+                    assert!(
+                        !out.hw.hooks.full && !out.hw.hooks.ladder && !out.hw.hooks.pdo && !out.hw.hooks.warm,
+                        "SVOOC active must keep UFCS/PPS hooks off: {:?}",
+                        out.hw.hooks
+                    );
+                    assert!(
+                        out.hw.hooks.svooc_full && out.hw.hooks.svooc_warm,
+                        "SVOOC active must enable svooc_full & svooc_warm hooks: {:?}",
+                        out.hw.hooks
+                    );
+                }
                 if eff_cap > 0 {
                     assert!(
                         bus_ma <= eff_cap,
@@ -924,6 +1128,8 @@ fn run_closed_loop_sim(sc: &SimScenario) -> SimReport {
                     "FAILSAFE_BREAKER" => rep.failsafe_breaker = true,
                     "HARD_RED" => rep.hard_red_events += 1,
                     "EMERG" => rep.emerg_events += 1,
+                    "CP_HEADROOM" => rep.cp_headroom_events += 1,
+                    "HW_TRIP" => rep.hw_trip_events += 1,
                     "BUS_DROP" => rep.bus_drop_events += 1,
                     "REENGAGE" => rep.reengage_count += 1,
                     "HIGH_TEMP_RELEASE" => rep.high_temp_releases += 1,
@@ -933,6 +1139,7 @@ fn run_closed_loop_sim(sc: &SimScenario) -> SimReport {
                     "PLC_RESUME" => rep.plc_resumes += 1,
                     "SOFT_CAP_LOCK" => rep.soft_cap_locked = true,
                     "HIGH_R_MODE" => rep.high_r_latched = true,
+                    "TFG_PROTECT" => rep.tfg_protect_events += 1,
                     _ => {}
                 },
                 TickEvent::Log(msg) => {
@@ -1020,6 +1227,7 @@ fn run_closed_loop_sim(sc: &SimScenario) -> SimReport {
     }
 
     rep.natural_uvlo_trips = plant.uvlo_trips;
+    rep.cp_ovp_trips = plant.cp_ovp_trips;
     rep.final_phase = engine.phase_name();
     rep
 }
@@ -1540,4 +1748,483 @@ fn sim_18_cable_ir_drop_natural_uvlo_bus_drop_and_recovery() {
         rep
     );
     assert_eq!(rep.failsafe_events, 0);
+}
+
+#[test]
+fn sim_19_pkb110_1s_80w_svooc_ap_unstep_100ma_and_cv_stability() {
+    // OPPO Find X8 (PKB110): 1S 2:1 CP, stock UFCS only 44W (4000mA) vs 80W SVOOC (7300mA).
+    // With SVOOC_CV_ENABLE=1 + AP VOOCPHY hooks ready, SVOOC(14) must unlock 7300mA IBUS
+    // (14.6A IBAT), quantize strictly in 100mA steps, keep UFCS/PPS hooks off, and glide into CV cleanly.
+    let (_pol, mut cfg, _caps) = policy_and_config_for_model("PKB110");
+    cfg.svooc_cv_enable = 1;
+    let mut sc = SimScenario::base_op13(14, 80_000);
+    sc.model = "PKB110";
+    sc.cell_capacity_mah = 5520.0;
+    sc.base_r_mohm = 20.0;
+    sc.start_soc = 55.0;
+    sc.start_temp_01c = 320.0;
+    sc.duration_s = 360.0;
+    sc.cfg_override = Some(cfg);
+    sc.svooc_stat = Some(SvoocStat {
+        curr_ok: true,
+        full_ok: true,
+        warm_ok: true,
+        ap_seen: 12,
+        req_lvl: 0,
+        cp_fault: 0,
+        curr_patched: 0,
+        full_blocked: 0,
+        warm_cap: true,
+        warm_act: true,
+        warm_orig: Temp01C(440),
+        warm_tgt: Temp01C(495),
+        warm_hi: Temp01C(500),
+        pcc_bypass: false,
+        vphy_warm_act: true,
+        ..Default::default()
+    });
+
+    let rep = run_closed_loop_sim(&sc);
+    assert_eq!(rep.engage_count, 1, "PKB110 AP VOOCPHY must engage SVOOC(14), rep={:?}", rep);
+    assert!(
+        rep.peak_bus_ma >= 6800 && rep.peak_bus_ma <= 7300,
+        "PKB110 80W SVOOC must exceed 44W UFCS (4000mA) and reach ~7300mA IBUS, peak={}",
+        rep.peak_bus_ma
+    );
+    assert_eq!(rep.failsafe_events, 0, "100mA SVOOC CV must not trigger FAILSAFE, rep={:?}", rep);
+    assert_eq!(rep.bus_drop_events, 0);
+    assert!(rep.end_soc > rep.start_soc + 10);
+}
+
+#[test]
+fn sim_20_phz110_2s_100w_svooc_cp_fault_clamp_and_495_ht_handover() {
+    // OPPO Find X7 (PHZ110): 2S 1:1, 33W UFCS (3000mA) vs 100W SVOOC (9100mA).
+    // Part A: Verify 100W SVOOC ramps past 8000mA and hands over cleanly at 49.5°C (vooc_high_temp=500 -> 495).
+    let (_pol, mut cfg, _caps) = policy_and_config_for_model("PHZ110");
+    cfg.svooc_cv_enable = 1;
+    let mut sc = SimScenario::base_op13(14, 100_000);
+    sc.model = "PHZ110";
+    sc.cell_capacity_mah = 2500.0;
+    sc.base_r_mohm = 36.0;
+    sc.start_soc = 30.0;
+    sc.start_temp_01c = 380.0;
+    sc.duration_s = 140.0;
+    sc.cfg_override = Some(cfg.clone());
+    sc.svooc_stat = Some(SvoocStat {
+        curr_ok: true,
+        full_ok: true,
+        warm_ok: true,
+        ap_seen: 25,
+        req_lvl: 0,
+        cp_fault: 0,
+        curr_patched: 0,
+        full_blocked: 0,
+        warm_cap: true,
+        warm_act: true,
+        warm_orig: Temp01C(440),
+        warm_tgt: Temp01C(495),
+        warm_hi: Temp01C(500),
+        pcc_bypass: false,
+        vphy_warm_act: true,
+        ..Default::default()
+    });
+    sc.disturbances.push(SimDisturbance {
+        start_s: 40.0,
+        end_s: 110.0,
+        kind: DisturbanceKind::ExternalHeatRate { d_temp_01c_per_s: 2.4 },
+    });
+
+    let rep = run_closed_loop_sim(&sc);
+    assert_eq!(rep.engage_count, 1);
+    assert!(
+        rep.peak_bus_ma >= 8000 && rep.peak_bus_ma <= 9100,
+        "PHZ110 100W SVOOC must exceed 33W UFCS (3000mA) and reach >=8000mA IBUS, peak={}",
+        rep.peak_bus_ma
+    );
+    assert!(
+        rep.high_temp_releases >= 1,
+        "SVOOC must cleanly release at 49.5°C before 50.0°C vooc_high_temp, rep={:?}",
+        rep
+    );
+    assert_eq!(rep.failsafe_events, 0);
+
+    // Part B: Slave CP fault (cp_fault=30 -> 3000mA) must cap SVOOC output <= 3000mA immediately.
+    let mut sc_fault = SimScenario::base_op13(14, 100_000);
+    sc_fault.model = "PHZ110";
+    sc_fault.cell_capacity_mah = 2500.0;
+    sc_fault.start_soc = 35.0;
+    sc_fault.duration_s = 60.0;
+    sc_fault.cfg_override = Some(cfg);
+    sc_fault.svooc_stat = Some(SvoocStat {
+        curr_ok: true,
+        full_ok: true,
+        warm_ok: true,
+        ap_seen: 25,
+        req_lvl: 30,
+        cp_fault: 30,
+        curr_patched: 5,
+        full_blocked: 0,
+        warm_cap: true,
+        warm_act: true,
+        warm_orig: Temp01C(440),
+        warm_tgt: Temp01C(495),
+        warm_hi: Temp01C(500),
+        pcc_bypass: false,
+        vphy_warm_act: true,
+        ..Default::default()
+    });
+    let rep_f = run_closed_loop_sim(&sc_fault);
+    assert_eq!(rep_f.engage_count, 1);
+    assert!(
+        rep_f.peak_bus_ma <= 3000,
+        "slave CP fault (cp_fault=30) must hard-clamp SVOOC IBUS <= 3000mA, got {}",
+        rep_f.peak_bus_ma
+    );
+}
+
+#[test]
+fn sim_21_op13_adsp_svooc_fail_closed_ap_and_adsp_assist() {
+    // OnePlus 13 (PJZ110) uses Qualcomm ADSP VOOCPHY (`has_ap_voocphy == false`, `ap_voocphy_known_adsp == true`).
+    // Part A: With SVOOC_CV_ENABLE=0 (explicit escape hatch), must remain stock bypass (`idle`).
+    let (_pol, mut cfg_off, _caps) = policy_and_config_for_model("PJZ110");
+    cfg_off.svooc_cv_enable = 0;
+    let mut sc_off = SimScenario::base_op13(14, 100_000);
+    sc_off.duration_s = 30.0;
+    sc_off.cfg_override = Some(cfg_off.clone());
+    let rep_off = run_closed_loop_sim(&sc_off);
+    assert_eq!(rep_off.engage_count, 0);
+    assert_eq!(rep_off.final_phase, "idle");
+
+    // Part B: With SVOOC_CV_ENABLE=1 and svooc_stat ap_seen > 0, ADSP PJZ110 must STILL NEVER engage AP
+    // `Active(Svooc)` (0 engage_count, 0 svooc_ibus_ma/FV_MAX override), and instead route cleanly into
+    // `AdspVoocAssist` (`adsp_assist`) thermal/warm assist!
+    let mut cfg = cfg_off;
+    cfg.svooc_cv_enable = 1;
+    let mut sc = SimScenario::base_op13(14, 100_000);
+    sc.duration_s = 60.0;
+    sc.cfg_override = Some(cfg);
+    sc.svooc_stat = Some(SvoocStat {
+        curr_ok: true,
+        full_ok: true,
+        warm_ok: true,
+        ap_seen: 5,
+        req_lvl: 0,
+        cp_fault: 0,
+        curr_patched: 0,
+        full_blocked: 0,
+        warm_cap: false,
+        warm_act: false,
+        warm_orig: Temp01C(0),
+        warm_tgt: Temp01C(0),
+        warm_hi: Temp01C(0),
+        pcc_bypass: false,
+        vphy_warm_act: false,
+        ..Default::default()
+    });
+    let rep = run_closed_loop_sim(&sc);
+    assert_eq!(rep.engage_count, 0, "ADSP PJZ110 must never enter AP Active(Svooc), rep={:?}", rep);
+    assert_eq!(rep.final_phase, "adsp_assist");
+}
+
+#[test]
+fn sim_22_svooc_zoh_500ms_2000ms_and_kernel_safety_hard_stop() {
+    // Part A: Accelerated 500ms ZOH + 150ms adapter TX lag on PCC flagship (PLG110, 1S 80W SVOOC)
+    // must maintain smooth CV without FAILSAFE, and release cleanly on KernelSafety hard-stop (0mA).
+    let (_pol, mut cfg, _caps) = policy_and_config_for_model("PLG110");
+    cfg.svooc_cv_enable = 1;
+    let mut sc = SimScenario::base_op13(14, 80_000);
+    sc.model = "PLG110";
+    sc.cell_capacity_mah = 6500.0;
+    sc.base_r_mohm = 20.0;
+    sc.start_soc = 78.0;
+    sc.start_temp_01c = 340.0;
+    sc.duration_s = 220.0;
+    sc.cfg_override = Some(cfg.clone());
+    sc.svooc_stat = Some(SvoocStat {
+        curr_ok: true,
+        full_ok: true,
+        warm_ok: true,
+        ap_seen: 20,
+        req_lvl: 73,
+        cp_fault: 0,
+        curr_patched: 4,
+        full_blocked: 0,
+        warm_cap: true,
+        warm_act: true,
+        warm_orig: Temp01C(440),
+        warm_tgt: Temp01C(495),
+        warm_hi: Temp01C(500),
+        pcc_bypass: true,
+        vphy_warm_act: true,
+        ..Default::default()
+    });
+    sc.disturbances.push(SimDisturbance {
+        start_s: 80.0,
+        end_s: 95.0,
+        kind: DisturbanceKind::KernelSafety {
+            voter: "BTB_TEMP_OVER_VOTER",
+            limit_ma: 0,
+        },
+    });
+
+    let rep = run_closed_loop_sim(&sc);
+    assert_eq!(rep.engage_count, 1, "PLG110 PCC AP-VOOCPHY must engage SVOOC, rep={:?}", rep);
+    assert!(
+        rep.saw_kernel_safety_win,
+        "BTB_TEMP_OVER_VOTER=0 must win Stage B arbitration, rep={:?}",
+        rep
+    );
+    assert!(
+        rep.saw_svooc_safety_release,
+        "SVOOC hard-stop (0mA) must emit ControlOut::Released with hooks off, rep={:?}",
+        rep
+    );
+    assert_eq!(rep.failsafe_events, 0, "500ms ZOH SVOOC CV must not trip FAILSAFE, rep={:?}", rep);
+    assert_eq!(rep.failsafe_latches, 0);
+
+    // Part B: Degraded 2000ms ZOH adapter cadence must still stay
+    // bounded without failsafe latch or breaker trip.
+    let mut sc_deg = SimScenario::base_op13(14, 80_000);
+    sc_deg.model = "PLG110";
+    sc_deg.cell_capacity_mah = 6500.0;
+    sc_deg.base_r_mohm = 20.0;
+    sc_deg.start_soc = 75.0;
+    sc_deg.start_temp_01c = 340.0;
+    sc_deg.duration_s = 180.0;
+    sc_deg.adapter = AdapterProfile::svooc_degraded_zoh_2s();
+    sc_deg.cfg_override = Some(cfg);
+    sc_deg.svooc_stat = Some(SvoocStat {
+        curr_ok: true,
+        full_ok: true,
+        warm_ok: true,
+        ap_seen: 20,
+        req_lvl: 73,
+        cp_fault: 0,
+        curr_patched: 4,
+        full_blocked: 0,
+        warm_cap: true,
+        warm_act: true,
+        warm_orig: Temp01C(440),
+        warm_tgt: Temp01C(495),
+        warm_hi: Temp01C(500),
+        pcc_bypass: true,
+        vphy_warm_act: true,
+        ..Default::default()
+    });
+    let rep_deg = run_closed_loop_sim(&sc_deg);
+    assert_eq!(rep_deg.engage_count, 1);
+    assert_eq!(
+        rep_deg.failsafe_latches, 0,
+        "even degraded 2000ms ZOH SVOOC must not latch FAILSAFE, rep={:?}",
+        rep_deg
+    );
+    assert!(!rep_deg.failsafe_breaker);
+}
+
+#[test]
+fn sim_23_150w_ufcs_tfg_readonly_soft_derate_prevents_80c_cutoff() {
+    // OnePlus 13 (PJZ110) + 150W UFCS (13636mA): simulates the real protection-board T_FG I²R spike
+    // while batt_temp stays ~38-43°C. Read-only T_FG monitoring must smoothly pull back around
+    // 74-76°C so T_FG never hits OEM's 80.0°C TFG_VOTER 6-tick hard-disconnect cutoff.
+    let (_pol, mut cfg, _caps) = policy_and_config_for_model("PJZ110");
+    cfg.ufcs_cap_max = 13_700;
+    cfg.thermal_target = 480; // high batt_temp target so only T_FG protects the protection board
+    let mut sc = SimScenario::base_op13(15, 150_000);
+    sc.start_soc = 35.0;
+    sc.start_temp_01c = 370.0;
+    sc.duration_s = 180.0;
+    sc.tfg_model = true;
+    sc.cfg_override = Some(cfg);
+
+    let rep = run_closed_loop_sim(&sc);
+    assert_eq!(rep.engage_count, 1);
+    assert!(
+        rep.peak_bus_ma >= 11_000,
+        "150W UFCS must initially ramp past 11A before T_FG climbs, peak={}",
+        rep.peak_bus_ma
+    );
+    assert!(
+        rep.tfg_protect_events >= 1,
+        "read-only T_FG guard must engage around 72-75°C, rep={:?}",
+        rep
+    );
+    assert!(
+        rep.max_tfg_01c < 800,
+        "proactive T_FG smooth derate must hold strictly below 80.0°C TFG_VOTER cutoff, max_tfg={}",
+        rep.max_tfg_01c
+    );
+    assert_eq!(rep.tfg_over_80c_ticks, 0);
+    assert_eq!(rep.failsafe_events, 0);
+    assert_eq!(rep.bus_drop_events, 0);
+    assert!(rep.end_soc > rep.start_soc + 15);
+}
+
+#[test]
+fn sim_24_1s_aging_high_path_r_svooc_cp_headroom_and_hw_trip_convergence() {
+    // Part A: PKG110 (OnePlus Ace 5, 1S 2:1 CP) aging pack (SOH 80%, 4065mAh, R_cell=44mOhm,
+    // high external bus-referred path R=130mOhm, stock 10.0V CP VBUS_OVP).
+    // Proactive CP_HEADROOM must hold VBUS smoothly below 9.85V with 0 CP OVP trips & 0 FAILSAFE!
+    let (_pol, mut cfg, _caps) = policy_and_config_for_model("PKG110");
+    cfg.svooc_cv_enable = 1;
+    let sv_ok = Some(SvoocStat {
+        curr_ok: true,
+        full_ok: true,
+        warm_ok: true,
+        ap_seen: 20,
+        req_lvl: 73,
+        cp_fault: 0,
+        curr_patched: 10,
+        full_blocked: 0,
+        warm_cap: true,
+        warm_act: true,
+        warm_orig: Temp01C(440),
+        warm_tgt: Temp01C(495),
+        warm_hi: Temp01C(500),
+        pcc_bypass: false,
+        vphy_warm_act: true,
+        txbuff_ok: true,
+        ..Default::default()
+    });
+    let mut sc_a = SimScenario::base_op13(14, 80_000);
+    sc_a.model = "PKG110";
+    sc_a.cell_capacity_mah = 4065.0;
+    sc_a.base_r_mohm = 44.0;
+    sc_a.cp_ext_r_mohm = 130.0;
+    sc_a.cp_vbus_ovp_mv = 9950.0;
+    sc_a.start_soc = 28.0;
+    sc_a.start_temp_01c = 385.0;
+    sc_a.duration_s = 240.0;
+    sc_a.cfg_override = Some(cfg.clone());
+    sc_a.svooc_stat = sv_ok;
+
+    let rep_a = run_closed_loop_sim(&sc_a);
+    assert_eq!(rep_a.engage_count, 1, "aging 1S SVOOC must engage cleanly, rep={:?}", rep_a);
+    assert!(
+        rep_a.cp_headroom_events >= 1,
+        "high external path R must trigger proactive CP_HEADROOM before 9.95V CP OVP, rep={:?}",
+        rep_a
+    );
+    assert_eq!(
+        rep_a.cp_ovp_trips, 0,
+        "proactive CP_HEADROOM must prevent 9.95V CP VBUS_OVP oscillation, rep={:?}",
+        rep_a
+    );
+    assert_eq!(rep_a.hw_trip_events, 0);
+    assert_eq!(rep_a.failsafe_events, 0);
+    assert!(rep_a.end_soc >= 42, "must sustain smooth ~50W charging, got {}%", rep_a.end_soc);
+
+    // Part B: Unknown / tighter CP hardware OVP at 9.65V (below proactive 9.85V vbus_soft_max).
+    // HwTripDetector must catch the 11V rail spike + 0V collapse, derate immediately via SoftRatchet,
+    // and converge cleanly within <= 2 hardware trips instead of oscillating 24 times!
+    let mut sc_b = sc_a;
+    sc_b.cp_vbus_ovp_mv = 9650.0;
+    let rep_b = run_closed_loop_sim(&sc_b);
+    assert!(
+        rep_b.hw_trip_events >= 1 && rep_b.hw_trip_events <= 2,
+        "tighter 9.65V CP OVP must converge in 1..=2 HwTrip events, rep={:?}",
+        rep_b
+    );
+    assert!(
+        rep_b.cp_ovp_trips <= 2,
+        "must stop oscillating within <=2 hardware trips, rep={:?}",
+        rep_b
+    );
+    assert_eq!(rep_b.failsafe_events, 0);
+    assert!(rep_b.end_soc >= 38, "must continue stable derated charging, got {}%", rep_b.end_soc);
+}
+
+#[test]
+fn sim_25_2s_ufcs_11v_spike_collapse_derates_without_secondary_failsafe() {
+    // Models GT7Pro 2S UFCS cold/high-R 11V open-circuit rail spike + partial collapse (~7V, ~0A):
+    // HwTripDetector must catch the spike+collapse, derate immediately, and keep ir_drop_hold active
+    // so recovery does not blindly overshoot into FAILSAFE.
+    let mut sc = SimScenario::base_op13(15, 100_000);
+    sc.start_soc = 56.0;
+    sc.start_temp_01c = 200.0;
+    sc.base_r_mohm = 72.0;
+    sc.duration_s = 120.0;
+    sc.disturbances.push(SimDisturbance {
+        start_s: 35.0,
+        end_s: 37.5,
+        kind: DisturbanceKind::CpSpikeTransient {
+            spike_vbus_mv: 10_945.0,
+            collapse_vbus_mv: 6965.0,
+        },
+    });
+
+    let rep = run_closed_loop_sim(&sc);
+    assert_eq!(
+        rep.hw_trip_events, 1,
+        "2S UFCS 11V rail spike + collapse to ~7V/0A must trigger HwTripDetector once, rep={:?}",
+        rep
+    );
+    assert_eq!(
+        rep.failsafe_events, 0,
+        "HwTrip derate + ir_drop_hold must prevent secondary FAILSAFE overshoot, rep={:?}",
+        rep
+    );
+    assert_eq!(rep.failsafe_latches, 0);
+    assert!(rep.end_soc > rep.start_soc + 3);
+}
+
+#[test]
+fn sim_26_pkx110_1s_high_soc_ufcs_no_coarse_overshoot_and_calm_ocv_recover() {
+    // Part A: OnePlus 13T (PKX110, 1S 2:1 CP) 80W UFCS plugged in at 70% SOC with realistic
+    // 55mOhm cell + transient load shunt pulling vbat briefly below eff.warn at 40..44s:
+    // near-warn/high-SOC coarse guards (freshness + 1S lead cap + post-warn coarse pause)
+    // must keep 0 FAILSAFE and 0 HARD_RED while maintaining smooth charging.
+    let (_pol, cfg, _caps) = policy_and_config_for_model("PKX110");
+    let mut sc = SimScenario::base_op13(15, 80_000);
+    sc.model = "PKX110";
+    sc.cell_capacity_mah = 5600.0;
+    sc.base_r_mohm = 55.0;
+    sc.start_soc = 70.0;
+    sc.start_temp_01c = 365.0;
+    sc.duration_s = 120.0;
+    sc.adapter.transport_lag_ms = 250;
+    sc.adapter.rise_slew_ma_s = 1200.0;
+    sc.cfg_override = Some(cfg.clone());
+    sc.disturbances.push(SimDisturbance {
+        start_s: 40.0,
+        end_s: 44.0,
+        kind: DisturbanceKind::ScreenLoad {
+            i_sys_cell_ma: 1400.0,
+            led_on: true,
+        },
+    });
+
+    let rep = run_closed_loop_sim(&sc);
+    assert_eq!(rep.engage_count, 1, "PKX110 70% UFCS must engage cleanly, rep={:?}", rep);
+    assert_eq!(
+        rep.failsafe_events, 0,
+        "1S high-SOC UFCS + shunt dip must not overshoot into FAILSAFE, rep={:?}",
+        rep
+    );
+    assert_eq!(
+        rep.hard_red_events, 0,
+        "1S high-SOC UFCS + shunt dip must not hit HARD_RED, rep={:?}",
+        rep
+    );
+    assert!(rep.end_soc >= 74, "must continue charging smoothly past 74%, got {}%", rep.end_soc);
+
+    // Part B: Even under an external 180mV OVP surge forcing a FAILSAFE latch at 75% SOC
+    // (where resting OCV ~4235mV > fixed 4200mV FAILSAFE_RECOVER_MV), calm-OCV recovery
+    // must automatically unlock after 5s zero-current rest and resume derated charging.
+    let mut sc_b = sc;
+    sc_b.start_soc = 75.0;
+    sc_b.disturbances.clear();
+    sc_b.disturbances.push(SimDisturbance {
+        start_s: 10.0,
+        end_s: 16.0,
+        kind: DisturbanceKind::OvpSurge { extra_mv: 180.0 },
+    });
+    let rep_b = run_closed_loop_sim(&sc_b);
+    assert_eq!(rep_b.failsafe_latches, 1, "transient OVP surge should trigger 1 latch, rep={:?}", rep_b);
+    assert!(
+        rep_b.engage_count >= 2,
+        "high-SOC calm-OCV recovery must re-engage after 5s zero-current rest instead of wedging, rep={:?}",
+        rep_b
+    );
+    assert!(!rep_b.failsafe_breaker);
+    assert_ne!(rep_b.final_phase, "failsafe");
 }

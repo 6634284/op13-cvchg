@@ -41,6 +41,158 @@ pub const HARD_RED_REPEAT_WINDOW_MS: u64 = 120_000;
 pub const HARD_RED_LOCK_EPISODES: u8 = 2;
 pub const HIGH_SOC_GENTLE_COARSE_CAP_MA: i64 = 100;
 pub const SLOPE_BRAKE_DV_MV: i64 = 30;
+/// Near-warn / high-SOC coarse-step safety bounds (prevents blind multi-step overshoot on
+/// unchanged gauge frames, post-warn load-shunt dips, or lagged adapter ramp-ups, especially 1S).
+pub const COARSE_NEAR_WARN_MARGIN_MV: i64 = 120;
+pub const COARSE_POST_WARN_MARGIN_MV: i64 = 80;
+pub const COARSE_HIGH_SOC_THRESH: i64 = 65;
+pub const COARSE_MAX_LEAD_1S_MA: i64 = 350;
+pub const COARSE_MAX_LEAD_2S_MA: i64 = 600;
+
+/// 11V-bus direct-charge CP VBUS headroom guardrails (universal across 1S/2S & UFCS/PPS/SVOOC).
+/// Keeps external high-resistance path drop (BTB/PCB/aging pack) safely below the fixed ~10.0V/10.5V
+/// CP VBUS_OVP rail without over-clamping low-FV 1S cells or touching healthy 2S (<= 9.42V) / 20V rails.
+pub const CP_VBUS_VALID_MIN_MV: i64 = 6500;
+pub const CP_VBUS_VALID_MAX_MV: i64 = 10_400;
+pub const CP_VBUS_WARN_MV: i64 = 9780;
+pub const CP_VBUS_SOFT_MAX_MV: i64 = 9850;
+pub const CP_VBUS_FAST_POLL_MARGIN_MV: i64 = 180;
+pub const CP_VBUS_RECOVER_HYST_MV: i64 = 120;
+pub const CP_VBUS_CUT_MIN_INTERVAL_MS: u64 = 1000;
+pub const CP_VBUS_CUT_PCT: i64 = 4;
+
+/// Universal hardware-trip collapse detector thresholds (11V open-circuit rail spike -> collapse).
+pub const HW_TRIP_SPIKE_MIN_MV: i64 = 10_450;
+pub const HW_TRIP_SPIKE_MAX_MV: i64 = 12_500;
+pub const HW_TRIP_COLLAPSE_WINDOW_MS: u64 = 4500;
+pub const HW_TRIP_MIN_PRE_IBUS_MA: i64 = 1500;
+pub const HW_TRIP_DERATE_PCT: i64 = 85;
+
+/// True when `vbus_mv` sits inside the active 11V direct-charge operating band (6.5V..10.4V).
+/// Automatically ignores 0V/5V buck, missing telemetry (`0`), open-circuit 11V spikes, and 20V rails.
+pub const fn is_cp_vbus_in_11v_band(vbus_mv: i64) -> bool {
+    vbus_mv >= CP_VBUS_VALID_MIN_MV && vbus_mv < CP_VBUS_VALID_MAX_MV
+}
+
+/// Fixed 11V direct-charge CP VBUS headroom bounds `(vbus_warn_mv, vbus_soft_max_mv)`.
+/// Hardware CP VBUS_OVP (`sc8547d` `0x5a`) is a fixed ~10.0V rail across 1S/2S models regardless of
+/// cell FV, so keeping fixed `9780 / 9850 mV` avoids prematurely clamping lower-FV 1S packs (4.48–4.50V).
+pub const fn cp_vbus_headroom_bounds() -> (i64, i64) {
+    (CP_VBUS_WARN_MV, CP_VBUS_SOFT_MAX_MV)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HwTripObs {
+    pub vbus_mv: i64,
+    pub vbat_mv: i64,
+    pub ibat_ibus: BusMa,
+    pub discharging: bool,
+    pub v_high_ok: bool,
+    pub saw_high_v: bool,
+    pub now_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HwTripEvent {
+    pub pre_ibus: BusMa,
+    pub pre_vbus_mv: i64,
+    pub spike_vbus_mv: i64,
+}
+
+/// Protocol-agnostic hardware CP/adapter trip collapse detector.
+/// Captures the verified 11V open-circuit rail spike (`10.45..=12.50V`) followed within 4.5s
+/// by VBUS collapse or current/voltage crash during active high-load charging.
+#[derive(Clone, Debug, Default)]
+pub struct HwTripDetector {
+    last_good_vbus_mv: i64,
+    last_good_vbat_mv: i64,
+    last_good_ibus_ma: i64,
+    last_good_ms: u64,
+    spike_armed_ms: u64,
+    spike_vbus_mv: i64,
+    pre_trip_ibus_ma: i64,
+    pre_trip_vbus_mv: i64,
+    pre_trip_vbat_mv: i64,
+}
+
+impl HwTripDetector {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub const fn is_armed(&self) -> bool {
+        self.spike_armed_ms > 0
+    }
+
+    pub fn observe(&mut self, obs: HwTripObs) -> Option<HwTripEvent> {
+        let HwTripObs {
+            vbus_mv,
+            vbat_mv,
+            ibat_ibus,
+            discharging,
+            v_high_ok,
+            saw_high_v,
+            now_ms,
+        } = obs;
+        if self.spike_armed_ms > 0 {
+            if now_ms.saturating_sub(self.spike_armed_ms) > HW_TRIP_COLLAPSE_WINDOW_MS {
+                self.spike_armed_ms = 0;
+            } else {
+                let low_curr =
+                    discharging || ibat_ibus.0 <= (self.pre_trip_ibus_ma / 4).max(300);
+                let vbus_collapsed = vbus_mv < 5500;
+                let curr_collapsed = low_curr
+                    && (vbus_mv < self.spike_vbus_mv - 500
+                        || vbat_mv <= self.pre_trip_vbat_mv - 150);
+                if vbus_collapsed || curr_collapsed {
+                    let ev = HwTripEvent {
+                        pre_ibus: BusMa(self.pre_trip_ibus_ma),
+                        pre_vbus_mv: self.pre_trip_vbus_mv,
+                        spike_vbus_mv: self.spike_vbus_mv,
+                    };
+                    self.spike_armed_ms = 0;
+                    self.last_good_ms = 0;
+                    return Some(ev);
+                }
+                if is_cp_vbus_in_11v_band(vbus_mv)
+                    && vbus_mv < 10_300
+                    && !low_curr
+                    && vbat_mv >= self.pre_trip_vbat_mv - 100
+                {
+                    self.spike_armed_ms = 0;
+                }
+            }
+        }
+
+        if self.spike_armed_ms == 0
+            && saw_high_v
+            && self.last_good_ms > 0
+            && now_ms.saturating_sub(self.last_good_ms) <= 3000
+            && self.last_good_ibus_ma >= HW_TRIP_MIN_PRE_IBUS_MA
+            && (HW_TRIP_SPIKE_MIN_MV..=HW_TRIP_SPIKE_MAX_MV).contains(&vbus_mv)
+        {
+            self.spike_armed_ms = now_ms;
+            self.spike_vbus_mv = vbus_mv;
+            self.pre_trip_ibus_ma = self.last_good_ibus_ma;
+            self.pre_trip_vbus_mv = self.last_good_vbus_mv;
+            self.pre_trip_vbat_mv = self.last_good_vbat_mv;
+            return None;
+        }
+
+        if self.spike_armed_ms == 0
+            && v_high_ok
+            && !discharging
+            && is_cp_vbus_in_11v_band(vbus_mv)
+            && ibat_ibus.0 >= 500
+        {
+            self.last_good_vbus_mv = vbus_mv;
+            self.last_good_vbat_mv = vbat_mv;
+            self.last_good_ibus_ma = ibat_ibus.0;
+            self.last_good_ms = now_ms;
+        }
+        None
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct GaugeTracker {
@@ -342,12 +494,22 @@ impl SoftRatchet {
         !was_locked && self.locked
     }
 
-    pub fn step_recovery(&mut self, inp: &RegInput<'_>, permanent_cv: bool) {
+    pub fn step_recovery(
+        &mut self,
+        inp: &RegInput<'_>,
+        permanent_cv: bool,
+        ir_drop_hold: bool,
+        vbus_recover_blocked: bool,
+    ) {
         let Some(cur_sc) = self.cap else { return };
         if self.locked || inp.cv_only || inp.vbat.0 >= inp.eff.stop {
             if permanent_cv && !self.locked {
                 self.cap = None;
             }
+            self.stable_hits = 0;
+            return;
+        }
+        if ir_drop_hold || vbus_recover_blocked {
             self.stable_hits = 0;
             return;
         }
@@ -374,12 +536,14 @@ pub struct RegInput<'a> {
     pub proto: FastProto,
     pub series: CellSeries,
     pub vbat: CellMv,
+    pub vbus_mv: i64,
     pub ibat_ibus: BusMa,
     pub soc: i64,
     pub discharging: bool,
     pub v_high_ok: bool,
     pub cv_only: bool,
     pub cap: BusMa,
+    pub tfg_protect: Option<BusMa>,
     pub thermal_ceil: BusMa,
     pub pps_env: Option<BusMa>,
     pub kernel_safety: Option<BusMa>,
@@ -407,8 +571,10 @@ pub struct PidState {
     pub freeze_raise: bool,
     pub seen_warn_vbat: bool,
     pub ir_drop_hold: bool,
+    pub last_vbus_cut_ms: u64,
     pub ratchet: SoftRatchet,
     pub dcir: DcirMonitor,
+    pub hw_trip: HwTripDetector,
     pub pps_hold: PpsHoldGuard,
 }
 
@@ -426,8 +592,10 @@ impl PidState {
         self.last_ms = now_t;
         self.seen_warn_vbat = vbat.0 >= eff.warn;
         self.ir_drop_hold = false;
+        self.last_vbus_cut_ms = 0;
         self.ratchet.reset_after_timer_reset();
         self.dcir.reset_windows();
+        self.hw_trip.reset();
         self.pps_hold.clear();
     }
 
@@ -478,8 +646,24 @@ impl PidState {
         let pps_env = inp.pps_env.map(|v| v.0).unwrap_or(0);
         let error = eff.setpoint - vbat;
 
-        self.ratchet
-            .step_recovery(inp, inp.cv_only && inp.soc >= inp.cfg.soc_cv_only);
+        let (vbus_warn, _) = cp_vbus_headroom_bounds();
+        let vbus_in_band = inp.v_high_ok
+            && !inp.discharging
+            && inp.ibat_ibus.0 >= 500
+            && is_cp_vbus_in_11v_band(inp.vbus_mv);
+        let vbus_hold_raise =
+            self.hw_trip.is_armed() || (vbus_in_band && inp.vbus_mv >= vbus_warn);
+        let vbus_near_warn =
+            vbus_in_band && inp.vbus_mv >= vbus_warn - CP_VBUS_FAST_POLL_MARGIN_MV;
+        let vbus_recover_blocked = self.hw_trip.is_armed()
+            || (vbus_in_band && inp.vbus_mv >= vbus_warn - CP_VBUS_RECOVER_HYST_MV);
+
+        self.ratchet.step_recovery(
+            inp,
+            inp.cv_only && inp.soc >= inp.cfg.soc_cv_only,
+            self.ir_drop_hold,
+            vbus_recover_blocked,
+        );
 
         let pps_db = inp.proto == FastProto::Pps
             && !inp.discharging
@@ -489,7 +673,12 @@ impl PidState {
             && target < inp.ibat_ibus.0 + 220
             && (!g.slow_mode || vbat < eff.warn);
 
-        if error > 0 && !self.freeze_raise && inp.v_high_ok && (!g.stale || pps_db) {
+        if error > 0
+            && !self.freeze_raise
+            && !vbus_hold_raise
+            && inp.v_high_ok
+            && (!g.stale || pps_db)
+        {
             self.integral += error * dt_ms / 1000;
         } else if error < 0 {
             if self.integral > 0 {
@@ -534,6 +723,7 @@ impl PidState {
                 || vbat >= eff.stop
                 || (g.stale && !pps_db)
                 || self.freeze_raise
+                || vbus_hold_raise
                 || inp.cv_only;
             if blocked {
                 adjust = 0;
@@ -567,15 +757,39 @@ impl PidState {
         }
 
         if adjust != 0 {
+            let near_warn_or_hi_soc =
+                vbat >= eff.warn - COARSE_NEAR_WARN_MARGIN_MV || inp.soc >= COARSE_HIGH_SOC_THRESH;
+            let post_warn_near =
+                self.seen_warn_vbat && vbat >= eff.warn - COARSE_POST_WARN_MARGIN_MV;
+            let coarse_fresh_ok = g.fresh
+                || inp.proto == FastProto::Pps
+                || (!near_warn_or_hi_soc && !self.seen_warn_vbat);
+            let max_lead_ma = if inp.series == CellSeries::S1 && inp.v_high_ok {
+                COARSE_MAX_LEAD_1S_MA
+            } else {
+                COARSE_MAX_LEAD_2S_MA
+            };
+            let lead_headroom_ma = if inp.proto != FastProto::Pps
+                && near_warn_or_hi_soc
+                && !inp.discharging
+                && inp.ibat_ibus.0 > 0
+            {
+                Some((inp.ibat_ibus.0 + max_lead_ma - target).max(0))
+            } else {
+                None
+            };
             let coarse = (adjust > 0
                 && inp.cfg.ramp_coarse_ma > 0
                 && !self.ir_drop_hold
                 && !slope_brake
+                && !post_warn_near
                 && self.ratchet.cap.is_none()
                 && g.seen_fresh
+                && coarse_fresh_ok
                 && !g.stale
                 && inp.cap.0 > 0
-                && target < inp.cap.0 * inp.cfg.ramp_coarse_below_pct / 100)
+                && target < inp.cap.0 * inp.cfg.ramp_coarse_below_pct / 100
+                && lead_headroom_ma != Some(0))
                 .then(|| {
                     let ohms_cap = self.dcir.ohms_coarse_cap_ma(
                         eff,
@@ -584,8 +798,12 @@ impl PidState {
                         inp.v_high_ok,
                         inp.cool_mode,
                     );
-                    inp.proto
-                        .coarse_raise_step(inp, inp.cool_mode || self.dcir.high_r_mode, ohms_cap)
+                    let step_cap = lead_headroom_ma.map_or(ohms_cap, |h| ohms_cap.min(h));
+                    inp.proto.coarse_raise_step(
+                        inp,
+                        inp.cool_mode || self.dcir.high_r_mode || vbus_near_warn,
+                        step_cap,
+                    )
                 })
                 .flatten();
 
@@ -650,6 +868,7 @@ impl PidState {
         let cand = self.generate_stage_a_candidate(inp);
         let votes = StageBVotes {
             cap: Some(inp.cap),
+            tfg_protect: inp.tfg_protect,
             thermal: Some(inp.thermal_ceil),
             pps_env: inp.pps_env,
             kernel_safety: inp.kernel_safety,

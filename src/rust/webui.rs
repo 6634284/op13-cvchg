@@ -12,7 +12,9 @@ use std::thread;
 use std::time::Duration;
 
 use crate::config::{conf_update_keys, conf_write_default, load_config_and_policy, Config};
-use crate::control::{effective_temp_bounds, parse_warm_stat, read_effective_temp_bounds};
+use crate::control::{
+    effective_temp_bounds_with_svooc, parse_svooc_stat, parse_warm_stat, read_effective_temp_bounds,
+};
 use crate::device::{DevicePolicy, PlatformCaps};
 use crate::power::cap_for_proto;
 use crate::sys::{
@@ -166,11 +168,20 @@ fn ht_hold_status(
     cfg: &Config,
     policy: &DevicePolicy,
     temp: Option<i64>,
+    chgtype: Option<i64>,
     ctl_pid: u32,
     ht_active: bool,
 ) -> bool {
-    let tb = read_effective_temp_bounds(env, cfg, policy, None);
-    let t = temp.or_else(|| read_battery_log(env).map(|b| b.batt_temp));
+    let batt_fallback = if temp.is_none() || chgtype.is_none() {
+        read_battery_log(env)
+    } else {
+        None
+    };
+    let t = temp.or_else(|| batt_fallback.as_ref().map(|b| b.batt_temp));
+    let ct = chgtype
+        .or_else(|| batt_fallback.as_ref().map(|b| b.charge_type))
+        .filter(|&c| c > 0);
+    let tb = read_effective_temp_bounds(env, cfg, policy, ct);
     if let Some(tv) = t {
         if tv >= tb.engage_max.0 {
             return true;
@@ -216,10 +227,16 @@ pub fn cmd_status(env: &SysEnv) -> String {
     let hook_ladder = read_hook("ladder_hook");
     let hook_warm = read_hook("warm_hook");
     let hook_pdo = read_hook("pdo_hook");
+    let hook_svooc_full = read_hook("svooc_full_hook");
+    let hook_svooc_warm = read_hook("svooc_warm_hook");
+    let svooc_ibus_ma = read_num_val(&env.cvchg_param_dir.join("svooc_ibus_ma"));
+    let svooc_init_cap_ma = read_num_val(&env.cvchg_param_dir.join("svooc_init_cap_ma"));
     let puc_stat = read_trimmed(&env.cvchg_param_dir.join("puc_stat")).unwrap_or_default();
     let full_stat = read_trimmed(&env.cvchg_param_dir.join("full_stat")).unwrap_or_default();
     let warm_stat = read_trimmed(&env.cvchg_param_dir.join("warm_stat")).unwrap_or_default();
     let pdo_stat = read_trimmed(&env.cvchg_param_dir.join("pdo_stat")).unwrap_or_default();
+    let svooc_stat = read_trimmed(&env.cvchg_param_dir.join("svooc_stat")).unwrap_or_default();
+    let tfg_stat = read_trimmed(&env.cvchg_param_dir.join("tfg_stat")).unwrap_or_default();
 
     let mut puc_patched: u64 = 0;
     let mut puc_skipped: u64 = 0;
@@ -273,8 +290,9 @@ pub fn cmd_status(env: &SysEnv) -> String {
         chgtype,
         adp_pw,
         cpa_pw,
-        cfg.cap_max,
+        cfg.ufcs_cap_max,
         cfg.pps_cap_max,
+        cfg.svooc_cap_max,
     )
     .map(|p| p.cap_ma)
     .unwrap_or(0);
@@ -418,16 +436,25 @@ pub fn cmd_status(env: &SysEnv) -> String {
     let pps_dis_act = read_vot("PPS_DISABLE", "force_active");
     let pps_dis_val = read_vot("PPS_DISABLE", "force_val");
 
+    let caps = PlatformCaps::probe(env);
+    let active_ct = (chgtype > 0).then_some(chgtype);
+    let svooc_active_policy = chgtype == 14
+        && cfg.vooc_enable == 1
+        && cfg.svooc_cv_enable == 1
+        && (caps.has_ap_voocphy || caps.supports_adsp_vooc_assist());
+
     let ht_hold = ht_hold_status(
         env,
         &cfg,
         &policy,
         batt_opt.as_ref().map(|b| b.batt_temp),
+        active_ct,
         pids.ctl_pid,
         ht_active,
     );
     let (plc_active, plc_status) = plc_bypass_status(env);
 
+    let proto_managed = chgtype == 8 || chgtype == 15 || svooc_active_policy;
     let ctl_phase: String = if pids.svc_pid == 0 && pids.ctl_pid == 0 {
         "stopped".into()
     } else if pids.wait_pid != 0 && pids.ctl_pid == 0 {
@@ -443,6 +470,7 @@ pub fn cmd_status(env: &SysEnv) -> String {
                 "done_full" => "terminated".into(),
                 "drop_latched" => "drop_latched".into(),
                 "cv_only" => "cv_only".into(),
+                "adsp_assist" => "adsp_assist".into(),
                 "engaged" => {
                     if st_cv_only {
                         "cv_only".into()
@@ -458,7 +486,7 @@ pub fn cmd_status(env: &SysEnv) -> String {
                         "high_temp".into()
                     } else if plc_active {
                         "bypass".into()
-                    } else if chgtype == 8 || chgtype == 15 {
+                    } else if proto_managed {
                         if dyn_cap > 0 {
                             "idle".into()
                         } else {
@@ -484,7 +512,7 @@ pub fn cmd_status(env: &SysEnv) -> String {
                 "cv_only".to_string()
             } else if last_note.starts_with("BUS_DROP") {
                 "bus_drop".to_string()
-            } else if chgtype == 8 || chgtype == 15 {
+            } else if proto_managed {
                 if dyn_cap > 0 {
                     "engaged".to_string()
                 } else {
@@ -502,9 +530,30 @@ pub fn cmd_status(env: &SysEnv) -> String {
         "boot_delay".into()
     };
 
-    let caps = PlatformCaps::probe(env);
     let sh_inj_ok = u8::from(caps.has_shell_back_tz);
     let sh_inj_act = u8::from(shell_temp_inject_active(env));
+    let sh_gate_temp = if svooc_active_policy {
+        crate::control::SHELL_GATE_SVOOC_ON_01C
+    } else {
+        crate::control::SHELL_GATE_ON_01C
+    };
+    let sh_inj_state = if sh_inj_ok == 0 {
+        "unavailable"
+    } else if cfg.shell_temp_inject == 0 {
+        "off"
+    } else if sh_inj_act == 1 {
+        "active"
+    } else if ht_hold {
+        "ht_restored"
+    } else if plc_active {
+        "bypass_restored"
+    } else if online != 1 {
+        "unplugged"
+    } else if proto_managed {
+        "standby"
+    } else {
+        "idle_proto"
+    };
     let plc_buck_ok = u8::from(
         caps.has_plc_force_buck
             && env.vot_dir.join("PLC_FORCE_BUCK/force_active").exists()
@@ -513,18 +562,36 @@ pub fn cmd_status(env: &SysEnv) -> String {
     let plc_buck_act = u8::from(plc_force_buck_active(env));
 
     let ws_parsed = parse_warm_stat(&warm_stat);
-    let policy_warm_target = ws_parsed
-        .as_ref()
-        .and_then(|w| w.captured_target_temp(None))
-        .unwrap_or(policy.warm_target_temp);
-    let policy_over_high = ws_parsed
-        .as_ref()
-        .and_then(|w| w.captured_over_high_temp(None))
-        .unwrap_or(policy.over_high_temp);
-    let policy_engage_max = effective_temp_bounds(
+    let svs_parsed = parse_svooc_stat(&svooc_stat);
+    let policy_warm_target = if svooc_active_policy {
+        svs_parsed
+            .as_ref()
+            .and_then(crate::control::thresholds::SvoocStat::captured_warm_target)
+            .unwrap_or_else(|| crate::units::Temp01C(policy.warm_target_temp.0.min(495)))
+    } else {
+        ws_parsed
+            .as_ref()
+            .and_then(|w| w.captured_target_temp(None))
+            .unwrap_or(policy.warm_target_temp)
+    };
+    let policy_over_high = if svooc_active_policy {
+        svs_parsed
+            .as_ref()
+            .and_then(crate::control::thresholds::SvoocStat::captured_warm_hi)
+            .unwrap_or_else(|| crate::units::Temp01C(policy.over_high_temp.0.min(500)))
+    } else {
+        ws_parsed
+            .as_ref()
+            .and_then(|w| w.captured_over_high_temp(None))
+            .unwrap_or(policy.over_high_temp)
+    };
+    // Unified safe temperature ceiling (`495` = 49.5°C across all devices & protocols).
+    let policy_engage_max = effective_temp_bounds_with_svooc(
         &Config::default_for(&policy),
         &policy,
         ws_parsed.as_ref(),
+        None,
+        None,
     )
     .engage_max;
     let pps_validate_max = Config::pps_no_ladder_validate_max(&policy);
@@ -551,10 +618,16 @@ pub fn cmd_status(env: &SysEnv) -> String {
     out.push_str(&format!("LADDER_HOOK={}\n", hook_ladder));
     out.push_str(&format!("WARM_HOOK={}\n", hook_warm));
     out.push_str(&format!("PDO_HOOK={}\n", hook_pdo));
+    out.push_str(&format!("SVOOC_FULL_HOOK={}\n", hook_svooc_full));
+    out.push_str(&format!("SVOOC_WARM_HOOK={}\n", hook_svooc_warm));
+    out.push_str(&format!("SVOOC_IBUS_MA={}\n", svooc_ibus_ma));
+    out.push_str(&format!("SVOOC_INIT_CAP_MA={}\n", svooc_init_cap_ma));
     out.push_str(&format!("PUC_STAT={}\n", puc_stat));
     out.push_str(&format!("FULL_STAT={}\n", full_stat));
     out.push_str(&format!("WARM_STAT={}\n", warm_stat));
     out.push_str(&format!("PDO_STAT={}\n", pdo_stat));
+    out.push_str(&format!("SVOOC_STAT={}\n", svooc_stat));
+    out.push_str(&format!("TFG_STAT={}\n", tfg_stat));
     out.push_str(&format!("PUC_PATCHED={}\n", puc_patched));
     out.push_str(&format!("PUC_SKIPPED={}\n", puc_skipped));
     out.push_str(&format!("VBAT_MV={}\n", vbat_mv));
@@ -586,6 +659,8 @@ pub fn cmd_status(env: &SysEnv) -> String {
     out.push_str(&format!("PROTO_REPLUG_MASK={}\n", st_proto_replug_mask));
     out.push_str(&format!("SHELL_INJECT_NODE_OK={}\n", sh_inj_ok));
     out.push_str(&format!("SHELL_INJECT_ACTIVE={}\n", sh_inj_act));
+    out.push_str(&format!("SHELL_INJECT_STATE={}\n", sh_inj_state));
+    out.push_str(&format!("SHELL_INJECT_GATE_TEMP={}\n", sh_gate_temp));
     out.push_str(&format!("PLC_FORCE_BUCK_NODE_OK={}\n", plc_buck_ok));
     out.push_str(&format!("PLC_FORCE_BUCK_ACTIVE={}\n", plc_buck_act));
     out.push_str(&cfg.emit_cfg_kv());
@@ -595,7 +670,7 @@ pub fn cmd_status(env: &SysEnv) -> String {
         policy.pps_no_ladder_clamp.0
     ));
     out.push_str(&format!("POLICY_PPS_VALIDATE_MAX_MV={}\n", pps_validate_max));
-    out.push_str(&format!("POLICY_CAP_MAX={}\n", policy.cap_max.0));
+    out.push_str(&format!("POLICY_UFCS_CAP_MAX={}\n", policy.ufcs_cap_max.0));
     out.push_str(&format!("POLICY_UFCS_MAX_W={}\n", policy.ufcs_max_w()));
     out.push_str(&format!("POLICY_SVOOC_MAX_W={}\n", policy.vooc_max_w));
     out.push_str(&format!(
@@ -603,6 +678,10 @@ pub fn cmd_status(env: &SysEnv) -> String {
         u8::from(policy.ufcs_below_svooc())
     ));
     out.push_str(&format!("POLICY_PPS_CAP_MAX={}\n", policy.pps_cap_max.0));
+    out.push_str(&format!(
+        "POLICY_SVOOC_CAP_MAX={}\n",
+        policy.svooc_cap_max().0
+    ));
     out.push_str(&format!("POLICY_WARM_TARGET={}\n", policy_warm_target.0));
     out.push_str(&format!("POLICY_OVER_HIGH={}\n", policy_over_high.0));
     out.push_str(&format!(
@@ -612,6 +691,15 @@ pub fn cmd_status(env: &SysEnv) -> String {
     out.push_str("POLICY_TERM_CURR_SCOPE=bus_11v\n");
     out.push_str(&format!("CAPS_UFCS={}\n", u8::from(caps.has_ufcs_curr)));
     out.push_str(&format!("CAPS_PPS={}\n", u8::from(caps.has_pps_curr)));
+    out.push_str(&format!("CAPS_VOOC_CURR={}\n", u8::from(caps.has_vooc_curr)));
+    out.push_str(&format!(
+        "CAPS_AP_VOOCPHY={}\n",
+        u8::from(caps.has_ap_voocphy)
+    ));
+    out.push_str(&format!(
+        "CAPS_ADSP_VOOC_ASSIST={}\n",
+        u8::from(caps.supports_adsp_vooc_assist())
+    ));
     out.push_str(&format!(
         "CAPS_UFCS_DISABLE={}\n",
         u8::from(caps.has_ufcs_disable)
@@ -634,7 +722,16 @@ fn emit_nodes_body(env: &SysEnv) -> String {
     let mmi = read_trimmed(&env.mmi_file).unwrap_or_else(|| "NA".into());
     out.push_str(&format!("MMI={}\n", if mmi.is_empty() { "NA" } else { &mmi }));
     let mut eff_lines = Vec::new();
-    for &v in VOT_NODES {
+    let mut nodes: Vec<&str> = VOT_NODES.to_vec();
+    if env.vot_dir.join("VOOC_CURR").is_dir() && !nodes.contains(&"VOOC_CURR") {
+        // Place VOOC_CURR right after PPS_CURR for clean protocol grouping in diagnostics.
+        if let Some(pos) = nodes.iter().position(|&n| n == "PPS_CURR") {
+            nodes.insert(pos + 1, "VOOC_CURR");
+        } else {
+            nodes.push("VOOC_CURR");
+        }
+    }
+    for &v in &nodes {
         let fa = read_trimmed(&env.vot_dir.join(v).join("force_active"))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "NA".into());
@@ -775,6 +872,8 @@ pub fn cmd_set_conf(env: &SysEnv, args: &[String]) -> (i32, String) {
     let old_ufcs = cfg.ufcs_enable;
     let old_vooc = cfg.vooc_enable;
     let old_pps = cfg.pps_enable;
+    let old_svooc_cv = cfg.svooc_cv_enable;
+    let old_svooc_cap = cfg.svooc_cap_max;
     let old_bypass_buck = cfg.bypass_force_buck;
     let old_cell_series = cfg.cell_series;
 
@@ -801,7 +900,7 @@ pub fn cmd_set_conf(env: &SysEnv, args: &[String]) -> (i32, String) {
 
     let pids = find_module_pids_fast(env);
     let ht_active = read_ht_active_fast(env, pids.ctl_pid);
-    let ht_hold = ht_hold_status(env, &cfg, &policy, None, pids.ctl_pid, ht_active);
+    let ht_hold = ht_hold_status(env, &cfg, &policy, None, None, pids.ctl_pid, ht_active);
 
     let mut replug = 0u8;
     let mut deferred_ht = 0u8;
@@ -831,6 +930,17 @@ pub fn cmd_set_conf(env: &SysEnv, args: &[String]) -> (i32, String) {
         }
     }
 
+    if cfg.svooc_cv_enable != old_svooc_cv
+        || cfg.svooc_cap_max != old_svooc_cap
+        || cfg.vooc_enable != old_vooc
+    {
+        if ht_hold {
+            deferred_ht = 1;
+        } else if pids.ctl_pid == 0 {
+            let _ = crate::service::sync_svooc_init_cap_for(env, &cfg, &policy);
+        }
+    }
+
     if cfg.shell_temp_inject == 0 && pids.ctl_pid == 0 {
         shell_temp_inject_clear(env);
     }
@@ -856,7 +966,7 @@ pub fn cmd_reset_conf(env: &SysEnv) -> (i32, String) {
     let (cfg, policy) = load_config_and_policy(env);
     let pids = find_module_pids_fast(env);
     let ht_active = read_ht_active_fast(env, pids.ctl_pid);
-    let ht_hold = ht_hold_status(env, &cfg, &policy, None, pids.ctl_pid, ht_active);
+    let ht_hold = ht_hold_status(env, &cfg, &policy, None, None, pids.ctl_pid, ht_active);
 
     let mut deferred_ht = 0u8;
     if ht_hold {
@@ -868,6 +978,9 @@ pub fn cmd_reset_conf(env: &SysEnv) -> (i32, String) {
     if pids.ctl_pid == 0 {
         clear_kernel_hooks(env);
         shell_temp_inject_clear(env);
+        if !ht_hold {
+            let _ = crate::service::sync_svooc_init_cap_for(env, &cfg, &policy);
+        }
     }
     let replug = if (old.ufcs_enable != 1 || old.vooc_enable != 1 || old.pps_enable != 1)
         && read_trimmed(&env.usb_online_file).as_deref() == Some("1")
@@ -1261,7 +1374,13 @@ pub fn cmd_csv_read(env: &SysEnv, bn: &str) -> (i32, String) {
         }
         if matches!(
             note,
-            "FAILSAFE" | "FAILSAFE_BREAKER" | "HARD_RED" | "EMERG" | "HIGH_TEMP_RELEASE" | "BUS_DROP"
+            "FAILSAFE"
+                | "FAILSAFE_BREAKER"
+                | "HARD_RED"
+                | "EMERG"
+                | "HW_TRIP"
+                | "HIGH_TEMP_RELEASE"
+                | "BUS_DROP"
         ) {
             prot += 1;
         }

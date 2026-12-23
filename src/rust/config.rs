@@ -8,8 +8,10 @@ use std::fs;
 #[cfg(test)]
 use std::path::Path;
 
-use crate::device::DevicePolicy;
-use crate::sys::{parse_u64_strict, write_atomic, DirLock, SysEnv, UFCS_CAP_MAX};
+use crate::device::{DevicePolicy, MAX_SAFE_TEMP_01C};
+use crate::sys::{
+    parse_u64_strict, write_atomic, DirLock, SysEnv, SVOOC_CAP_MAX_LIMIT, UFCS_CAP_MAX_LIMIT,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConfError {
@@ -29,8 +31,14 @@ pub struct Config {
     pub ufcs_enable: u8,
     pub vooc_enable: u8,
     pub pps_enable: u8,
-    pub cap_max: i64,
+    /// SVOOC(14) acceleration switch (default 1 = integrated; hidden conf override 0 = stock bypass):
+    /// - AP VOOCPHY devices: un-stepping + 100mA CC/CV + 49.5°C WARM + thermal PI + shell inject.
+    /// - Qualcomm ADSP devices: pure-userspace `VOOC_CURR` thermal PI (anti-windup, non-increasing at SOC>=76%)
+    ///   + `T_FG` guard + `COOL_DOWN=0` + `svooc_warm_hook` 49.5°C + shell inject (preserves ADSP native voltage curve).
+    pub svooc_cv_enable: u8,
+    pub ufcs_cap_max: i64,
     pub pps_cap_max: i64,
+    pub svooc_cap_max: i64,
     pub soc_cv_only: i64,
     pub vbat_cv_only: i64,
     pub setpoint: i64,
@@ -88,7 +96,7 @@ impl Config {
         Self {
             thermal_target: 450,
             derate_floor_ma: 910,
-            shell_temp_inject: 0,
+            shell_temp_inject: 1,
             shell_temp_inject_val: 360,
             bypass_force_buck: 0,
             engage_max_temp: engage_max,
@@ -96,8 +104,10 @@ impl Config {
             ufcs_enable: 1,
             vooc_enable: 1,
             pps_enable: 1,
-            cap_max: policy.cap_max.0,
+            svooc_cv_enable: 1,
+            ufcs_cap_max: policy.ufcs_cap_max.0,
             pps_cap_max: policy.pps_cap_max.0,
+            svooc_cap_max: policy.svooc_cap_max().0,
             soc_cv_only: 85,
             vbat_cv_only: policy.setpoint.0,
             setpoint: policy.setpoint.0,
@@ -177,6 +187,7 @@ impl Config {
             "UFCS_ENABLE" => self.ufcs_enable = parse_bool(val)?,
             "VOOC_ENABLE" => self.vooc_enable = parse_bool(val)?,
             "PPS_ENABLE" => self.pps_enable = parse_bool(val)?,
+            "SVOOC_CV_ENABLE" => self.svooc_cv_enable = parse_bool(val)?,
             "TIMER_RESET_ENABLE" => self.timer_reset_enable = parse_bool(val)?,
             "FULL_HOOK_ENABLE" => self.full_hook_enable = parse_bool(val)?,
             "LADDER_HOOK_ENABLE" => self.ladder_hook_enable = parse_bool(val)?,
@@ -187,8 +198,9 @@ impl Config {
             "SHELL_TEMP_INJECT_VAL" => self.shell_temp_inject_val = parse_num(val)?,
             "ENGAGE_MAX_TEMP" => self.engage_max_temp = parse_num(val)?,
             "ENGAGE_RESUME_TEMP" => self.engage_resume_temp = parse_num(val)?,
-            "CAP_MAX" => self.cap_max = parse_num(val)?,
+            "UFCS_CAP_MAX" | "CAP_MAX" => self.ufcs_cap_max = parse_num(val)?,
             "PPS_CAP_MAX" => self.pps_cap_max = parse_num(val)?,
+            "SVOOC_CAP_MAX" => self.svooc_cap_max = parse_num(val)?,
             "SOC_CV_ONLY" => self.soc_cv_only = parse_num(val)?,
             "VBAT_CV_ONLY" => self.vbat_cv_only = parse_num(val)?,
             "SETPOINT" => self.setpoint = parse_num(val)?,
@@ -240,6 +252,7 @@ impl Config {
     }
 
     fn apply_raw_str(&mut self, content: &str, mut errors: Option<&mut Vec<String>>) {
+        let mut saw_ufcs_cap_max = false;
         for (idx, raw) in content.lines().enumerate() {
             let line = raw.split('#').next().unwrap_or("").trim();
             if line.is_empty() {
@@ -249,10 +262,15 @@ impl Config {
                 let k = line[..eq].trim();
                 let v = line[eq + 1..].trim();
                 if !k.is_empty() {
+                    if k == "CAP_MAX" && saw_ufcs_cap_max {
+                        continue;
+                    }
                     if let Err(e) = self.set_var(k, v) {
                         if let Some(ref mut errs) = errors {
                             errs.push(format!("line {} ({}={}): {}", idx + 1, k, v, e.code));
                         }
+                    } else if k == "UFCS_CAP_MAX" {
+                        saw_ufcs_cap_max = true;
                     }
                 }
             }
@@ -280,18 +298,18 @@ impl Config {
     /// Policy-driven fallback clamping for hand-edited or migrated `cvchg.conf`.
     /// Clamps missing/out-of-range values to `policy` (never hardcodes OP13 4560 mV / 4480 mV / 500).
     pub fn sanitize_for(&mut self, policy: &DevicePolicy) {
-        let max_engage_t = policy.default_engage_max_temp_01c().0;
-        let max_cap = policy.cap_max.0;
+        let max_engage_t = MAX_SAFE_TEMP_01C;
+        let max_cap = policy.ufcs_cap_max.0;
         let max_pps_cap = policy.pps_cap_max.0;
 
-        if !(300..=500).contains(&self.thermal_target) {
+        if !(300..=max_engage_t).contains(&self.thermal_target) {
             self.thermal_target = 450;
         }
         if !(300..=2000).contains(&self.derate_floor_ma) {
             self.derate_floor_ma = 910;
         }
         if self.shell_temp_inject > 1 {
-            self.shell_temp_inject = 0;
+            self.shell_temp_inject = 1;
         }
         if !(350..=450).contains(&self.shell_temp_inject_val) {
             self.shell_temp_inject_val = 360;
@@ -305,11 +323,17 @@ impl Config {
         if self.engage_resume_temp < 300 || self.engage_resume_temp >= self.engage_max_temp {
             self.engage_resume_temp = (self.engage_max_temp - 20).max(300);
         }
-        if !(500..=UFCS_CAP_MAX).contains(&self.cap_max) {
-            self.cap_max = max_cap.clamp(500, UFCS_CAP_MAX);
+        if !(500..=UFCS_CAP_MAX_LIMIT).contains(&self.ufcs_cap_max) {
+            self.ufcs_cap_max = max_cap.clamp(500, UFCS_CAP_MAX_LIMIT);
         }
         if !(500..=max_pps_cap).contains(&self.pps_cap_max) {
             self.pps_cap_max = max_pps_cap;
+        }
+        if self.svooc_cv_enable > 1 {
+            self.svooc_cv_enable = 1;
+        }
+        if !(500..=SVOOC_CAP_MAX_LIMIT).contains(&self.svooc_cap_max) {
+            self.svooc_cap_max = policy.svooc_cap_max().0;
         }
         if self.soc_cv_only > 100 {
             self.soc_cv_only = 85;
@@ -451,7 +475,7 @@ impl Config {
                 detail: detail.to_string(),
             })
         };
-        let max_engage_t = policy.default_engage_max_temp_01c().0;
+        let max_engage_t = MAX_SAFE_TEMP_01C;
         let max_pps_cap = policy.pps_cap_max.0;
         let pps_val_max = Self::pps_no_ladder_validate_max(policy);
 
@@ -463,6 +487,9 @@ impl Config {
         }
         if self.pps_enable > 1 {
             return err("invalid_value", "PPS_ENABLE");
+        }
+        if self.svooc_cv_enable > 1 {
+            return err("invalid_value", "SVOOC_CV_ENABLE");
         }
         if self.ufcs_enable == 0 && self.vooc_enable == 0 && self.pps_enable == 0 {
             return err(
@@ -485,7 +512,7 @@ impl Config {
         if self.bypass_force_buck > 1 {
             return err("invalid_value", "BYPASS_FORCE_BUCK");
         }
-        if !(300..=500).contains(&self.thermal_target) {
+        if !(300..=max_engage_t).contains(&self.thermal_target) {
             return err("invalid_value", "THERMAL_TARGET");
         }
         if !(300..=2000).contains(&self.derate_floor_ma) {
@@ -503,11 +530,14 @@ impl Config {
         if !(300..=max_engage_t).contains(&self.full_hook_max_temp) {
             return err("invalid_value", "FULL_HOOK_MAX_TEMP");
         }
-        if !(500..=UFCS_CAP_MAX).contains(&self.cap_max) {
-            return err("invalid_value", "CAP_MAX");
+        if !(500..=UFCS_CAP_MAX_LIMIT).contains(&self.ufcs_cap_max) {
+            return err("invalid_value", "UFCS_CAP_MAX");
         }
         if !(500..=max_pps_cap).contains(&self.pps_cap_max) {
             return err("invalid_value", "PPS_CAP_MAX");
+        }
+        if !(500..=SVOOC_CAP_MAX_LIMIT).contains(&self.svooc_cap_max) {
+            return err("invalid_value", "SVOOC_CAP_MAX");
         }
         if self.soc_cv_only > 100 || !(4000..=4600).contains(&self.vbat_cv_only) {
             return err("invalid_value", "CV_ONLY");
@@ -592,8 +622,8 @@ impl Config {
     }
 
     pub fn emit_cfg_kv(&self) -> String {
-        let mut s = String::with_capacity(1024);
-        let pairs: [(&str, i64); 46] = [
+        let mut s = String::with_capacity(1152);
+        let pairs: [(&str, i64); 48] = [
             ("CFG_THERMAL_TARGET", self.thermal_target),
             ("CFG_DERATE_FLOOR_MA", self.derate_floor_ma),
             ("CFG_SHELL_TEMP_INJECT", self.shell_temp_inject as i64),
@@ -604,10 +634,12 @@ impl Config {
             ("CFG_UFCS_ENABLE", self.ufcs_enable as i64),
             ("CFG_VOOC_ENABLE", self.vooc_enable as i64),
             ("CFG_PPS_ENABLE", self.pps_enable as i64),
+            ("CFG_SVOOC_CV_ENABLE", self.svooc_cv_enable as i64),
             ("CFG_FULL_HOOK_ENABLE", self.full_hook_enable as i64),
             ("CFG_LADDER_HOOK_ENABLE", self.ladder_hook_enable as i64),
-            ("CFG_CAP_MAX", self.cap_max),
+            ("CFG_UFCS_CAP_MAX", self.ufcs_cap_max),
             ("CFG_PPS_CAP_MAX", self.pps_cap_max),
+            ("CFG_SVOOC_CAP_MAX", self.svooc_cap_max),
             ("CFG_SOC_CV_ONLY", self.soc_cv_only),
             ("CFG_VBAT_CV_ONLY", self.vbat_cv_only),
             ("CFG_SETPOINT", self.setpoint),
@@ -682,13 +714,23 @@ pub fn conf_update_keys(env: &SysEnv, pairs: &[String], already_locked: bool) ->
     for arg in pairs {
         if let Some(spec) = arg.strip_prefix('!') {
             if let Some(eq) = spec.find('=') {
-                let k = spec[..eq].to_string();
+                let raw_k = &spec[..eq];
+                let k = if raw_k == "CAP_MAX" {
+                    "UFCS_CAP_MAX".to_string()
+                } else {
+                    raw_k.to_string()
+                };
                 let v = spec[eq + 1..].to_string();
                 upd.remove(&k);
                 cmt.insert(k, v);
             }
         } else if let Some(eq) = arg.find('=') {
-            let k = arg[..eq].to_string();
+            let raw_k = &arg[..eq];
+            let k = if raw_k == "CAP_MAX" {
+                "UFCS_CAP_MAX".to_string()
+            } else {
+                raw_k.to_string()
+            };
             let v = arg[eq + 1..].to_string();
             if !upd.contains_key(&k) {
                 order.push(k.clone());
@@ -708,6 +750,14 @@ pub fn conf_update_keys(env: &SysEnv, pairs: &[String], already_locked: bool) ->
     let mut line_act: Vec<bool> = vec![false; lines.len()];
     let mut act_idx: HashMap<String, usize> = HashMap::new();
     let mut cmt_idx: HashMap<String, usize> = HashMap::new();
+    let norm_key = |k: &str| -> String {
+        if k == "CAP_MAX" && (upd.contains_key("UFCS_CAP_MAX") || cmt.contains_key("UFCS_CAP_MAX"))
+        {
+            "UFCS_CAP_MAX".to_string()
+        } else {
+            k.to_string()
+        }
+    };
 
     for (i, raw) in lines.iter().enumerate() {
         let s = raw.trim_start();
@@ -716,17 +766,21 @@ pub fn conf_update_keys(env: &SysEnv, pairs: &[String], already_locked: bool) ->
             if let Some(eq) = rest.find('=') {
                 let k = rest[..eq].trim();
                 if is_upper_ident(k) {
-                    line_key[i] = Some(k.to_string());
+                    let nk = norm_key(k);
+                    line_key[i] = Some(nk.clone());
                     line_act[i] = false;
-                    cmt_idx.entry(k.to_string()).or_insert(i);
+                    cmt_idx.entry(nk).or_insert(i);
                 }
             }
         } else if let Some(eq) = s.find('=') {
             let k = s[..eq].trim();
             if is_upper_ident(k) {
-                line_key[i] = Some(k.to_string());
+                let nk = norm_key(k);
+                line_key[i] = Some(nk.clone());
                 line_act[i] = true;
-                act_idx.insert(k.to_string(), i);
+                if k == "UFCS_CAP_MAX" || !act_idx.contains_key(&nk) {
+                    act_idx.insert(nk, i);
+                }
             }
         }
     }
@@ -904,23 +958,26 @@ pub fn render_default_conf_for_policy(policy: &DevicePolicy) -> String {
 
     format!(
         "# cvchg 配置（{} / {} / profile={} / 标定 FV={}mV — Rust 统一多机型恒压充电控制器）\n\
-         # 说明：仅接管 UFCS(15) 与 PPS(8) 恒压/闭环温控调流；SVOOC(14) 激活时旁路交还原厂控制。\n\
+         # 说明：默认统一接管 UFCS(15)、SVOOC(14) 与 PPS(8) 快充加速与闭环温控：\n\
+         #       AP VOOCPHY 机型支持 SVOOC 去阶梯 100mA 恒压；高通 ADSP 机型支持 VOOC_CURR 温控+49.5°C 温区+T_FG 保护。\n\
          # 修改后通常 1~2s 热重载生效（通过 WebUI 保存自动同步）；\n\
          # 协议开关（UFCS_ENABLE / VOOC_ENABLE / PPS_ENABLE）切换后需物理重新拔插充电器生效，三者不可全关。\n\
          \n\
          # ---- 智能温控（闭环）：将充电中的电池温度稳定在 THERMAL_TARGET ----\n\
          # 按滑动窗口归一化温升速率计算预测温度，温和提前收放电流上限（不交出控制权）。\n\
-         # THERMAL_TARGET: 目标温度（0.1°C；450=45.0°C；范围 300..500）\n\
+         # THERMAL_TARGET: 目标温度（0.1°C；450=45.0°C；本机范围 300..{max_t}）\n\
          THERMAL_TARGET={thermal_target}\n\
          # DERATE_FLOOR_MA={derate_floor_ma}  # 温控允许的最低电流上限（mA；范围 300..2000）\n\
          \n\
-         # ---- 协议使能开关（三者不可全关；切换后需重新拔插充电器生效）----\n\
+         # ---- 协议使能开关（1=启用并接入加速，0=禁用协议；三者不可全关，切换后需重新拔插生效）----\n\
          UFCS_ENABLE={ufcs_enable}\n\
          VOOC_ENABLE={vooc_enable}\n\
          PPS_ENABLE={pps_enable}\n\
+         # SVOOC_CV_ENABLE={svooc_cv_enable}  # 默认 1 随 VOOC_ENABLE 统一启用；仅排障需旁路交还原厂 SVOOC 时手改为 0\n\
          \n\
-         # ---- 壳温注入（可选，默认关闭；仅写 shell_back/emul_temp，高温/拔线/退出自动写 0 还原）----\n\
-         # 规避高目标温下壳温高出电芯 1~2°C 撞破原厂 WARM 门槛掉 5V；下限 350 满足内核 |壳温-电芯温|<=14.9°C 校验。\n\
+         # ---- 壳温注入（默认开启 + 电池温度门控；仅写 shell_back/emul_temp，低温保持原厂、高温/拔线/退出写 0 还原）----\n\
+         # UFCS/PPS 电芯 >=37.0°C 自动介入（<=35.0°C 释放），SVOOC >=33.0°C 介入（<=31.5°C 释放），\n\
+         # 规避高功率升温期壳温正偏撞破系统温区掉 5V；下限 350 满足内核 |壳温-电芯温|<=14.9°C 校验。\n\
          # SHELL_TEMP_INJECT={shell_temp_inject}\n\
          # SHELL_TEMP_INJECT_VAL={shell_temp_inject_val}  # 注入壳温（0.1°C；360=36.0°C；范围 350..450）\n\
          \n\
@@ -933,10 +990,11 @@ pub fn render_default_conf_for_policy(policy: &DevicePolicy) -> String {
          ENGAGE_MAX_TEMP={engage_max_temp}\n\
          ENGAGE_RESUME_TEMP={engage_resume_temp}\n\
          \n\
-         # ---- 协议电流上限 & 重接管（CAP_MAX 500..13700，本机 DTBO 默认 {cap_max}；PPS<=PPS_CAP_MAX）----\n\
-         # UFCS 依 ADAPTER_IMAX_VOTER 与实测功率动态封顶（11V 总线 IBUS 口径）。\n\
-         CAP_MAX={cap_max}\n\
+         # ---- 协议电流上限 & 重接管（UFCS<=UFCS_CAP_MAX，PPS<=PPS_CAP_MAX，SVOOC<=SVOOC_CAP_MAX，三者独立）----\n\
+         # UFCS 依 ADAPTER_IMAX_VOTER 与实测功率动态封顶（11V 总线 IBUS 口径，本机 DTBO 默认 {ufcs_cap_max}）。\n\
+         UFCS_CAP_MAX={ufcs_cap_max}\n\
          PPS_CAP_MAX={pps_cap_max}\n\
+         # SVOOC_CAP_MAX={svooc_cap_max}  # SVOOC 11V 总线 IBUS 上限（500..12700，100mA 步进）\n\
          # MAX_REENGAGE={max_reengage}\n\
          \n\
          # ---- 恒压目标与过压保护（单芯 mV；本机拓扑 {series_str}，标定 FV={fv_def}mV，无钩子 PPS 安全钳位={pps_clamp}mV）----\n\
@@ -998,6 +1056,7 @@ pub fn render_default_conf_for_policy(policy: &DevicePolicy) -> String {
         ufcs_enable = cfg.ufcs_enable,
         vooc_enable = cfg.vooc_enable,
         pps_enable = cfg.pps_enable,
+        svooc_cv_enable = cfg.svooc_cv_enable,
         shell_temp_inject = cfg.shell_temp_inject,
         shell_temp_inject_val = cfg.shell_temp_inject_val,
         bypass_force_buck = cfg.bypass_force_buck,
@@ -1005,8 +1064,9 @@ pub fn render_default_conf_for_policy(policy: &DevicePolicy) -> String {
         max_t = max_t,
         engage_max_temp = cfg.engage_max_temp,
         engage_resume_temp = cfg.engage_resume_temp,
-        cap_max = cfg.cap_max,
+        ufcs_cap_max = cfg.ufcs_cap_max,
         pps_cap_max = cfg.pps_cap_max,
+        svooc_cap_max = cfg.svooc_cap_max,
         max_reengage = cfg.max_reengage,
         series_str = series_str,
         fv_def = policy.fv_default.0,
