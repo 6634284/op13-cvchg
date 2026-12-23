@@ -1,8 +1,10 @@
 # 欧加系（一加 / OPPO / 真我）多协议恒压充电控制模块 `cvchg`
 
-适用设备：以一加 13（`PJZ110`）为参考基线，扩展支持搭载 `oplus_chg_v2` + `/proc/oplus-votable` 的欧加系高通与联发科（天玑 9300–9600）机型（ColorOS / OxygenOS / realme UI，KernelSU & Magisk），当前版本 `v2.4.0`（`versionCode=150`，内置 59 款 DTBO 标定 Profile + 云端 5 世代 KMI 自动编译架构）。
+适用设备：支持搭载 `oplus_chg_v2` + `/proc/oplus-votable` 的欧加系高通（骁龙 8 Gen3-8 Elite Extreme Gen 6）与联发科（天玑 9300–9600）机型（ColorOS / OxygenOS / realme UI，KernelSU & Magisk）。当前版本 `v2.4.0`（`versionCode=150`）已内置 59 款机型的 DTBO 标定 Profile 和 云端 5 世代 KMI 自动编译的内核负载模块。
 
-不刷分区、不改 `dtbo`、不修改原厂 `oplus_chg_v2.ko` 镜像文件：通过 **用户态 `/proc/oplus-votable` 恒压与闭环温控控制器 + 运行期可逆内核辅助模块 `cvchg.ko`（`ko_abi=7`）**，默认统一接管 **UFCS（`15`）、SVOOC（`14`，AP 机型 100 mA 去阶梯恒压 / 高通 ADSP 机型 `VOOC_CURR` 闭环温控与 49.5°C 温区协同）与 PPS（`8`）**；**PD（`6`）与普通 5V DCP（`4`）旁路交还原厂**。停用、卸载、开启系统旁路充电（PLC）或触发 `>= 49.5°C` 统一高温退回时无残留交还原厂（电芯过压红线 `FAILSAFE` 锁存除外）。
+模块不刷分区、不改 `dtbo`、不修改原厂 `oplus_chg_v2.ko` 镜像文件，因此支持**伪回锁**和**越狱模式临时ROOT**设备。模块通过 **用户态 `/proc/oplus-votable` 恒压、闭环温控控制器 和 运行期可逆内核辅助模块 `cvchg.ko`（`ko_abi=7`）**，实现了 **UFCS（`15`）、SVOOC（`14`，AP 机型 100 mA 步进去阶梯恒压 / 高通 ADSP 机型 锚定最高功率阶梯）与 PPS（`8`）多协议恒压充电加速**；**PD（`6`）与普通 5V DCP（`4`）默认旁路交还原厂**。停用、卸载、开启系统旁路充电（PLC）或触发 `>= 49.5°C` 突破温控上限时无残留交还原厂（电芯过压红线 `FAILSAFE` 锁存除外）。
+
+**Bug反馈**请通过模块诊断页**一键导出诊断包**，优先使用**GitHub Issues**反馈，要求**必须**附带**ZIP诊断包**，尽量用**清晰的语言**描述遇到的问题，次选在原帖评论区留言或私信联系。
 
 > 模块使用、完整 48 项配置说明与操作指南见：[产物/cvchg/README.md](产物/cvchg/README.md)
 
@@ -68,8 +70,8 @@
 
 ### 多机型侦察与云端编译
 
-- **新机型自助侦察（只读脱敏）**：在目标 Root 设备执行 `su -c "/data/adb/modules/cvchg/bin/cvchg recon"`，无需下载 OTA 包即可一次性采集 `uname -r` / KMI 键、1S/2S 拓扑、原厂 `fv_mv`、votable 节点、本机 11 个 GKI 核心符号 CRC 与 `oplus_chg_v2.ko` 16 个 kprobe 符号存在性。
-- **GitHub Actions 云端多 KMI 矩阵**：[.github/workflows/build.yml](.github/workflows/build.yml) 自动在云端浅克隆 `OnePlusOSS` / AOSP GKI 内核树并用 [tools/gen_symvers.py](tools/gen_symvers.py) 生成 `Module.symvers`，免去本地存储多套 GB 级内核树，直接组装包含 `6.6-android15-8-4k`、`6.12-android16-6-4k`、`6.12-android16-5-4k`（及实验性 `6.1` / `6.18`）的通用刷机包。
+- **新机型自助侦察（只读脱敏）**：在目标 Root 设备安装模块，打开诊断页-硬件侦察，无需下载 OTA 包即可一次性采集 `uname -r` / KMI 键、1S/2S 拓扑、原厂 `fv_mv`、votable 节点、本机 11 个 GKI 核心符号 CRC 与 `oplus_chg_v2.ko` 16 个 kprobe 符号存在性。
+- **GitHub Actions 云端多 KMI 矩阵**：[.github/workflows/build.yml](.github/workflows/build.yml) 自动在云端浅克隆 `OnePlusOSS` / AOSP GKI 内核树并用 [tools/gen_symvers.py](tools/gen_symvers.py) 生成 `Module.symvers`，免去本地存储多套数 GB 大小的内核树，直接组装包含 `6.6-android15-8-4k`、`6.12-android16-6-4k`、`6.12-android16-5-4k`（及实验性 `6.1` / `6.18`）的通用刷机包。
 
 打包门禁强制检查：
 
@@ -145,8 +147,6 @@
 ---
 
 ## 致谢与许可证
-
-- `v2.0.0` 零依赖 Rust 单二进制架构设计、`insmod` 崩溃循环守卫及 `cvchg.c` 跨代加固参考了社区 Fork [`mingzun09/op13-cvchg`](https://github.com/mingzun09/op13-cvchg)（GPL-2.0-only），在此致谢。
 
 本项目以 **GNU General Public License v2.0（GPL-2.0-only）** 发布，许可证全文见 [LICENSE](LICENSE)。
 
