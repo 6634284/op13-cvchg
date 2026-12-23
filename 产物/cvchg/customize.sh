@@ -6,7 +6,7 @@ _model=$(getprop ro.product.model 2>/dev/null | tr -d '\r')
 _krel=$(cat /proc/sys/kernel/osrelease 2>/dev/null | tr -d '\r')
 ui_print "- 恒压充电模块 ${_ver} Rust 统一多机型版"
 [ -n "$_model" ] && ui_print "- 当前设备: ${_model} | 内核: ${_krel:-unknown}"
-ui_print "- 支持 UFCS、PPS 自适应功率恒压充电加速，闭环温控，旁路让渡，多 KMI 内核钩子与曲线记录"
+ui_print "- 支持 UFCS、SVOOC、PPS 自适应功率恒压充电加速，闭环温控，旁路让渡，多 KMI 内核钩子与曲线记录"
 
 set_perm_recursive "$MODPATH/bin" 0 0 0755 0755
 
@@ -50,6 +50,7 @@ if [ -n "$_modpath_norm" ] && [ "$_modpath_norm" != "/data/adb/modules/cvchg" ];
               "$MODPATH/logs/.device_model" \
               "$MODPATH/logs/.soc_vendor" \
               "$MODPATH/logs/.batt_num" \
+              "$MODPATH/logs/.voocphy_support" \
               "$MODPATH/logs/.ko_insmod_pending" \
               "$MODPATH/logs"/.*.tmp.* 2>/dev/null
     fi
@@ -58,6 +59,15 @@ fi
 [ -f "$MODPATH/bin/cvchg.ko" ] && set_perm "$MODPATH/bin/cvchg.ko" 0 0 0644
 if [ -d "$MODPATH/bin/ko" ]; then
     set_perm_recursive "$MODPATH/bin/ko" 0 0 0755 0644
+fi
+if [ "$_kept_conf" = "1" ]; then
+    if grep -qE '^[[:space:]]*CAP_MAX=' "$MODPATH/cvchg.conf" && ! grep -qE '^[[:space:]]*UFCS_CAP_MAX=' "$MODPATH/cvchg.conf"; then
+        sed -i 's/^\([[:space:]]*\)CAP_MAX=/\1UFCS_CAP_MAX=/' "$MODPATH/cvchg.conf" 2>/dev/null && \
+            ui_print "- 已自动迁移配置键: CAP_MAX -> UFCS_CAP_MAX"
+    fi
+    if grep -qE '^[[:space:]]*SVOOC_CV_ENABLE=0([[:space:]#]|$)' "$MODPATH/cvchg.conf"; then
+        ui_print "! 提示: 保留配置包含 SVOOC_CV_ENABLE=0（已旁路 SVOOC 加速）；正式版默认启用 SVOOC 加速，如需恢复默认请删除该行或在 WebUI 重置配置"
+    fi
 fi
 if [ "$_kept_conf" = "1" ] && [ -x "$MODPATH/bin/cvchg" ]; then
     if _chk_out=$(MODDIR="$MODPATH" "$MODPATH/bin/cvchg" check-conf 2>&1); then

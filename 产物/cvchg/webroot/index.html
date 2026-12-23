@@ -280,7 +280,7 @@
                 <span class="switch-title">SVOOC 协议</span>
                 <span class="mini-tag gray" id="voocNodePill">—</span>
               </div>
-              <div class="switch-desc" id="voocDesc">控制 SVOOC 协议开关</div>
+              <div class="switch-desc" id="voocDesc">开启后默认启用 SVOOC 充电加速（AP 去阶梯恒压 / ADSP 温控与 49.5°C 温区）</div>
             </div>
             <button class="coui-switch-btn on" id="voocSwitch" type="button" role="switch" aria-checked="true"><span class="coui-switch-thumb"></span></button>
           </div>
@@ -300,8 +300,8 @@
         <div class="section-label">温控与高温保护</div>
         <section class="coui-card list-card">
           <label class="field-row" for="inThermalTarget">
-            <span class="field-text"><span class="field-title">目标平衡温度</span><span class="field-sub">30 – 50 °C · PI 闭环稳态目标</span></span>
-            <span class="field-input"><input id="inThermalTarget" type="number" inputmode="decimal" step="0.5" min="30" max="50"><em>°C</em></span>
+            <span class="field-text"><span class="field-title">目标平衡温度</span><span class="field-sub" id="thermalTargetSub">30 – 49.5 °C · PI 闭环稳态目标</span></span>
+            <span class="field-input"><input id="inThermalTarget" type="number" inputmode="decimal" step="0.5" min="30" max="49.5"><em>°C</em></span>
           </label>
           <div class="list-sep"></div>
           <label class="field-row" for="inThermalFloor">
@@ -310,26 +310,31 @@
           </label>
           <div class="list-sep"></div>
           <label class="field-row" for="inEngageMaxTemp">
-            <span class="field-text"><span class="field-title">高温退回 MAX_TEMP</span><span class="field-sub" id="engageMaxTempSub">35 – 50.0 °C · 达到即交还原厂</span></span>
-            <span class="field-input"><input id="inEngageMaxTemp" type="number" inputmode="decimal" step="0.5" min="35" max="50"><em>°C</em></span>
+            <span class="field-text"><span class="field-title">高温退回 MAX_TEMP</span><span class="field-sub" id="engageMaxTempSub">35 – 49.5 °C · 达到即交还原厂</span></span>
+            <span class="field-input"><input id="inEngageMaxTemp" type="number" inputmode="decimal" step="0.5" min="35" max="49.5"><em>°C</em></span>
           </label>
           <div class="list-sep"></div>
           <label class="field-row" for="inEngageResumeTemp">
-            <span class="field-text"><span class="field-title">降温恢复 RESUME_TEMP</span><span class="field-sub" id="engageResumeTempSub">30 – 49.9 °C · 须低于退回阈值</span></span>
-            <span class="field-input"><input id="inEngageResumeTemp" type="number" inputmode="decimal" step="0.1" min="30" max="49.9"><em>°C</em></span>
+            <span class="field-text"><span class="field-title">降温恢复 RESUME_TEMP</span><span class="field-sub" id="engageResumeTempSub">30 – 49.4 °C · 须低于退回阈值</span></span>
+            <span class="field-input"><input id="inEngageResumeTemp" type="number" inputmode="decimal" step="0.1" min="30" max="49.4"><em>°C</em></span>
           </label>
         </section>
 
         <div class="section-label">电流封顶、CV_ONLY 与重接管</div>
         <section class="coui-card list-card">
           <label class="field-row" for="inCapMax">
-            <span class="field-text"><span class="field-title">全局封顶 CAP_MAX</span><span class="field-sub">500 – 13700 mA · 按功率自适应</span></span>
+            <span class="field-text"><span class="field-title">UFCS 封顶 UFCS_CAP_MAX</span><span class="field-sub" id="ufcsCapMaxSub">500 – 13700 mA · 仅控制 UFCS（按功率自适应，与 PPS / SVOOC 独立）</span></span>
             <span class="field-input"><input id="inCapMax" type="number" inputmode="numeric" step="100" min="500" max="13700"><em>mA</em></span>
           </label>
           <div class="list-sep"></div>
           <label class="field-row" for="inPpsCapMax">
             <span class="field-text"><span class="field-title">PPS 封顶 PPS_CAP_MAX</span><span class="field-sub" id="ppsCapMaxSub">500 – 5000 mA</span></span>
             <span class="field-input"><input id="inPpsCapMax" type="number" inputmode="numeric" step="100" min="500" max="5000"><em>mA</em></span>
+          </label>
+          <div class="list-sep"></div>
+          <label class="field-row" for="inSvoocCapMax">
+            <span class="field-text"><span class="field-title">SVOOC 封顶 SVOOC_CAP_MAX</span><span class="field-sub" id="svoocCapMaxSub">500 – 12700 mA · 100mA 步进</span></span>
+            <span class="field-input"><input id="inSvoocCapMax" type="number" inputmode="numeric" step="100" min="500" max="12700"><em>mA</em></span>
           </label>
           <div class="list-sep"></div>
           <label class="field-row" for="inSocCv">
@@ -371,9 +376,9 @@
                 <span class="switch-title">壳温注入</span>
                 <span class="mini-tag gray" id="shellInjectPill">—</span>
               </div>
-              <div class="switch-desc">向 shell_back 写入模拟温度，防止壳温过高掉 5V</div>
+              <div class="switch-desc">默认开启并按温度门控（UFCS/PPS ≥37°C · SVOOC ≥33°C 自动写入，低温保持原厂壳温）</div>
             </div>
-            <button class="coui-switch-btn" id="shellInjectSwitch" type="button" role="switch" aria-checked="false"><span class="coui-switch-thumb"></span></button>
+            <button class="coui-switch-btn on" id="shellInjectSwitch" type="button" role="switch" aria-checked="true"><span class="coui-switch-thumb"></span></button>
           </div>
           <div class="list-sep"></div>
           <label class="field-row" for="inShellInjectVal">
@@ -447,7 +452,7 @@
                 <span class="switch-title">阶梯末档电压改写</span>
                 <span class="mini-tag gray" id="ladderNodePill">—</span>
               </div>
-              <div class="switch-desc">抬高 PPS/UFCS 末档电压防止提前掉 5V</div>
+              <div class="switch-desc">抬高 UFCS/PPS 末档电压防提前掉 5V（SVOOC 通过电流直控去阶梯）</div>
             </div>
             <button class="coui-switch-btn on" id="ladderSwitch" type="button" role="switch" aria-checked="true"><span class="coui-switch-thumb"></span></button>
           </div>
@@ -458,7 +463,7 @@
                 <span class="switch-title">满充判定拦截</span>
                 <span class="mini-tag gray" id="fullHookNodePill">—</span>
               </div>
-              <div class="switch-desc">仅拦截 UFCS/PPS 满充判定</div>
+              <div class="switch-desc">覆盖 UFCS / PPS / SVOOC(AP) 接管期满充判定拦截</div>
             </div>
             <button class="coui-switch-btn on" id="fullHookSwitch" type="button" role="switch" aria-checked="true"><span class="coui-switch-thumb"></span></button>
           </div>
@@ -469,7 +474,7 @@
                 <span class="switch-title">WARM 温区改写</span>
                 <span class="mini-tag gray" id="warmNodePill">—</span>
               </div>
-              <div class="switch-desc" id="warmDesc">模块接管期间自动抬升至 50.0°C，保留原厂 51.0°C 高温保护</div>
+              <div class="switch-desc" id="warmDesc">覆盖 UFCS / PPS / SVOOC，接管期自动抬升至 49.5°C，保留原厂高温保护</div>
             </div>
           </div>
           <div class="list-sep"></div>
@@ -504,7 +509,7 @@
             <div class="list-sep"></div>
             <label class="field-row" for="inTermSoc"><span class="field-text"><span class="field-title">截止电量 TERM_SOC</span><span class="field-sub">90 – 100%</span></span><span class="field-input"><input id="inTermSoc" type="number" inputmode="numeric" step="1" min="90" max="100"><em>%</em></span></label>
             <div class="list-sep"></div>
-            <label class="field-row" for="inFullHookTemp"><span class="field-text"><span class="field-title">满充拦截温度 FULL_HOOK_TEMP</span><span class="field-sub" id="fullHookTempSub">30 – 50.0 °C</span></span><span class="field-input"><input id="inFullHookTemp" type="number" inputmode="decimal" step="0.5" min="30" max="50"><em>°C</em></span></label>
+            <label class="field-row" for="inFullHookTemp"><span class="field-text"><span class="field-title">满充拦截温度 FULL_HOOK_TEMP</span><span class="field-sub" id="fullHookTempSub">30 – 49.5 °C</span></span><span class="field-input"><input id="inFullHookTemp" type="number" inputmode="decimal" step="0.5" min="30" max="49.5"><em>°C</em></span></label>
             <div class="list-sep"></div>
             <label class="field-row" for="inLadderMargin"><span class="field-text"><span class="field-title">阶梯余量 LADDER_MARGIN</span><span class="field-sub">0 – 40 mV</span></span><span class="field-input"><input id="inLadderMargin" type="number" inputmode="numeric" step="5" min="0" max="40"><em>mV</em></span></label>
             <div class="list-sep"></div>
@@ -561,19 +566,26 @@
       <section class="tab-panel" id="tab-diag" role="tabpanel" aria-labelledby="dock-tab-2" aria-hidden="true" inert>
         <h1 class="page-title">诊断与日志</h1>
 
-        <div class="section-label">进程与内核钩子</div>
+        <div class="section-label">运行状态与守护进程</div>
         <section class="coui-card diag-card">
-          <p class="card-desc" id="diagDeviceSub">Rust 守护进程与 kprobe 拦截计数</p>
+          <p class="card-desc" id="diagDeviceSub">机型拓扑、守护进程与保护状态</p>
           <div class="kv-grid">
-            <div class="kv-cell"><span>cvchg service PID</span><b id="pidSvc">—</b></div>
-            <div class="kv-cell"><span>cvchg run PID</span><b id="pidZw">—</b></div>
-            <div class="kv-cell"><span>cvchg wait PID</span><b id="pidCw">—</b></div>
+            <div class="kv-cell"><span>守护与控制进程</span><b id="procState">—</b></div>
+            <div class="kv-cell"><span>架构与当前接管</span><b id="archPhaseState">—</b></div>
             <div class="kv-cell"><span>电池 SOH / 容量</span><b id="battSoh">—</b></div>
-            <div class="kv-cell"><span>WARM 温区改写</span><b id="warmState">—</b></div>
+            <div class="kv-cell"><span>掉 5V / 保护状态</span><b id="dropState">—</b></div>
+          </div>
+        </section>
+
+        <div class="section-label">内核能力与安全护栏</div>
+        <section class="coui-card diag-card">
+          <p class="card-desc">按功能聚合展示 UFCS / PPS / SVOOC 共享内核钩子与保护状态</p>
+          <div class="kv-grid">
+            <div class="kv-cell"><span>去阶梯 / 电流接管</span><b id="unstepState">—</b></div>
             <div class="kv-cell"><span>满充判定拦截</span><b id="fullHookState">—</b></div>
-            <div class="kv-cell"><span>阶梯末档电压改写</span><b id="ladderState">—</b></div>
+            <div class="kv-cell"><span>WARM 温区抬升</span><b id="warmState">—</b></div>
             <div class="kv-cell"><span>UFCS PDO 自愈</span><b id="pdoState">—</b></div>
-            <div class="kv-cell kv-span"><span>掉 5V / 重接管</span><b id="dropState">—</b></div>
+            <div class="kv-cell kv-span"><span>硬件安全护栏 (T_FG / 壳温门控)</span><b id="guardState">—</b></div>
           </div>
         </section>
 
