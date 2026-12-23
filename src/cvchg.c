@@ -1,28 +1,29 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * cvchg 内核辅助模块 —— 一加13 多协议恒压充电
+ * cvchg 内核辅助模块 —— 欧加系多机型多协议恒压充电（ko_abi=7）
  *
- * 四个运行期可逆机制（都在厂商驱动 oplus_chg_v2.ko 内，零硬编码偏移、停用/卸载原子还原）：
+ * 六套运行期可逆机制（都在厂商驱动 oplus_chg_v2.ko 内，零硬编码偏移、零新增 GKI 符号、停用/卸载原子还原）：
  *
  *  A) 阶梯末档改写 kprobe（puc_strategy_get_data 的 v2 实现）
- *     把三方 PPS/UFCS 充电曲线末档的 target_vbat 从 4500mV 抬到 ladder_vbat(默认 4570)，
- *     避免策略在 4500 就 curve exit 掉回 5V。
+ *     把三方 PPS/UFCS 充电曲线末档的 target_vbat 双向热调至 ladder_vbat(默认 4570)，
+ *     避免策略在原厂末档即 curve exit 掉回 5V。
  *     ∵ 该函数有两份同名 LOCAL 实现、且 delta/结构偏移每个小版本都不同，
  *     故用「puc2_strategy_register 锚点自定位 + 指纹校验」在加载时动态解析，而非硬编码。
  *
  *  B) 满充票拦截 kprobe（vote）
- *     仅针对 PPS_DISABLE / PPS_NOT_ALLOW / UFCS_DISABLE / UFCS_NOT_ALLOW 四条 votable，
+ *     full_hook=1 时仅针对 PPS_DISABLE / PPS_NOT_ALLOW / UFCS_DISABLE / UFCS_NOT_ALLOW 四条 votable，
  *     将 CHG_FULL_VOTER（en->0）及 CHG_FULL_COOL_VOTER / CHG_FULL_WARM_VOTER（en->0, val->0）
- *     撤票，阻止内核"低电流误判满充"及 WARM 4130mV 满充锁死导致 PPS/UFCS 退 5V，
- *     同时绝不误伤 CHG_DISABLE / VOOC_DISABLE 及 BATT_TEMP/BTB_TEMP/IBAT_OVER 等安全 voter。
+ *     撤票，阻止内核"低电流误判满充"及 WARM 4130mV 满充锁死导致 PPS/UFCS 退 5V；
+ *     svooc_full_hook=1 时独立扩展至 VOOC_DISABLE / VOOC_NOT_ALLOW；
+ *     绝不误伤 CHG_DISABLE 及 BATT_TEMP/BTB_TEMP/IBAT_OVER 等安全 voter。
  *
- *  C) WARM 温区门槛运行期改写（warm_hook，固定 44.0℃ -> 50.0℃）
- *     跨 C15~C17 动态扫描 oplus_ufcs_monitor_work / oplus_pps_monitor_work 中的 ±1.0℃ 滞回
- *     指纹（ldr + add/sub #10 + str）与 default 回写指纹，定位堆上 default_*_normal_high_temp
- *     与 *_normal_high_temp（并辅以 gauge_update_work / pps_charge_allow_check 覆盖 5V 冷插电
- *     重入检查）；写前四重连续值域指纹校验（强校验 over_high > 500 保留原厂 51.0℃+ 过温保护），
- *     消除 44.5℃ SWITCH_TEMP_RANGE 强退与 43.0℃ BATT_TEMP_VOTER 重入锁死；warm_hook=0 或
- *     rmmod 时持锁原子写回原值 440。
+ *  C) WARM 温区门槛运行期改写（warm_hook，统一 44.0℃ -> 49.5℃）
+ *     跨 C14~C17 动态扫描 oplus_ufcs_monitor_work / oplus_pps_monitor_work 中的 ±1.0℃ 滞回
+ *     指纹（辅以 normal_range / init+reset 回退及 gauge_update_work / pps_charge_allow_check
+ *     覆盖 5V 冷插电重入检查），定位堆上 default_*_normal_high_temp 与 *_normal_high_temp；
+ *     写前四重连续值域指纹校验（保留原厂 50.0/51.0℃+ OVER_HIGH 过温保护），消除 44.5℃
+ *     SWITCH_TEMP_RANGE 强退与 43.0℃ BATT_TEMP_VOTER 重入锁死；warm_hook=0 或 rmmod 时持锁
+ *     原子写回原值 440。
  *
  *  D) UFCS ADSP PDO 就绪位死锁自愈（pdo_hook）
  *     原厂 oplus_chg_adsp_ufcs_pdo_set 先同步阻塞发送 battery_chg_write，返回后才将
@@ -32,6 +33,15 @@
  *     return -1 指令（mov w0, #-1）处挂 kprobe：仅当 USB 在线、未置 exit_flag 且
  *     ufcs_power_ready 确为 0（排除 battery_chg_write 写失败路径）时将其复位为 1，
  *     使下一拍 current_work（~200ms 后）立即恢复 PDO 调流，零断充、零 5V 掉落。
+ *
+ *  E) SVOOC AP/ADSP 钩子组（svooc_ibus_ma / svooc_init_cap_ma / svooc_full_hook / svooc_warm_hook）
+ *     AP VOOCPHY 机型支持 100mA 细步进去阶梯直控（含 PCC 旁路与副 CP 3A 故障限流）、首帧
+ *     ASK_CURRENT_LEVEL 解锁、0x5a->0x58 满充退出拦截及 VOOC/VPHY 双层 44.0->49.5℃ WARM 抬升；
+ *     高通 ADSP 机型 AP 直控钩子零侵入（ap_seen=0），协同启用 svooc_warm_hook 49.5℃ 温区。
+ *
+ *  F) 保护板电量计温度只读探针（tfg_stat）
+ *     只读挂载 oplus_mms_gauge_real_temp 输出 ok temp01 seq，供用户态在 72.0–77.5℃ 提前平滑
+ *     回撤电流，绝不篡改原厂 80.0℃ TFG_VOTER 硬断红线。
  *
  * 历史：v1.6.x 之前的 LCF kretprobe（__lcf_strategy_get_data）已于 v1.7.0 移除 ——
  * 实测 full_hook 完全覆盖其作用（LCF 关闭 + full_hook 开启，3%→100% 零掉压）。
@@ -118,9 +128,9 @@ MODULE_PARM_DESC(ko_abi, "read: monotonic kernel hook ABI version for stale-ko h
  *     （IBAT_OVER/BATT_TEMP/BTB_TEMP/CP_OFFLINE/NO_DATA/TIMEOUT…）全部保持原样。
  *
  * fail-safe：
- *   - 默认 full_hook=0，仅由用户态 cvchg.sh 在 ENGAGE 接管期显式置 1；
+ *   - 默认 full_hook=0，仅由用户态 bin/cvchg 在 ENGAGE 接管期显式置 1；
  *   - 若指针不合法（NULL / 非内核空间 / ERR_PTR），只累加 full_seen、不修改任何寄存器；
- *   - 真正的电压收口与温度保护由用户态 cvchg.sh 负责（FAILSAFE 及 FULL_HOOK_MAX_TEMP 默认 50.0℃、
+ *   - 真正的电压收口与温度保护由用户态 bin/cvchg 负责（FAILSAFE 及 FULL_HOOK_MAX_TEMP 默认 49.5℃、
  *     切协议/释放/退出时均立即将 full_hook 置 0 交还内核）。
  * ==========================================================================*/
 static bool full_hook;
@@ -341,7 +351,7 @@ MODULE_PARM_DESC(full_stat, "read: vote_seen blocked kprobe_ok");
 
 /* ============================================================================
  * 阶梯表运行期改写参数（见下方 puc_kp）
- *   ladder_hook  1 = 允许改写曲线末档 target_vbat（默认 0，由 cvchg.sh 在 ENGAGE 后开启）
+ *   ladder_hook  1 = 允许改写曲线末档 target_vbat（默认 0，由 bin/cvchg 在 ENGAGE 后开启）
  *   ladder_vbat  末档目标电压 mV（默认 4570 = 原厂 UFCS 末档值；强制校验 4400..4600）
  *   ladder_probe 1 = 打印曲线末档行（诊断用，默认 0）
  * ==========================================================================*/
@@ -979,28 +989,29 @@ module_param_cb(puc_stat, &puc_stat_ops, NULL, 0444);
 MODULE_PARM_DESC(puc_stat, "read: calls patched kprobe_ok poisoned ladder_src desc_off skipped skip_reason");
 
 /* ============================================================================
- * 钩子 C：WARM 温区门槛运行期可逆改写（warm_hook，固定 44.0℃ -> 50.0℃）
+ * 钩子 C：WARM 温区门槛运行期可逆改写（warm_hook，统一 44.0℃ -> 49.5℃）
  *
- * 背景（反汇编 C15.126 ~ C17.101 全部 7 版 oplus_chg_v2.ko 确认）：
+ * 背景（反汇编 C14~C17 多代 oplus_chg_v2.ko 确认）：
  *   - UFCS / PPS 的 44.5℃ 触发 SWITCH_TEMP_RANGE(0x13)、44.5℃ 进入 WARM(0x11) 投
  *     CHG_FULL_WARM_VOTER、以及重入检查 shell_temp > 43.0℃ 投 BATT_TEMP_VOTER 锁死 5V，
  *     全部同源读取堆结构体 chip->limits 中的一对相邻配置字段：
  *       default_*_normal_high_temp (初值 440) 与 *_normal_high_temp (初值 440，紧邻 +4 为
- *       *_batt_over_high_temp = 510，紧邻 -4 为 *_normal_low_temp = 350)。
+ *       *_batt_over_high_temp = 500/510/530，紧邻 -4 为 *_normal_low_temp = 350)。
  *   - oplus_chg_v2.ko 在 vendor_dlkm 极早期即完成 probe()，运行期不再调用 OF 读取函数，
  *     因此无法在用户态启动后靠 kretprobe(of_property_read_variable_u32_array) 拦截；
- *     改为运行期直接定位并改写堆上该对字段，同时保留 51.0℃+ 原厂过温强杀，且支持
- *     warm_hook=0 / 高温 50℃ 交还 / rmmod 时持锁原子写回原值 440（零残留）。
+ *     改为运行期直接定位并改写堆上该对字段，同时保留 50.0/51.0℃+ 原厂过温强杀，且支持
+ *     warm_hook=0 / 高温 49.5℃ 交还 / rmmod 时持锁原子写回原值 440（零残留）。
  *
- * 跨版本零硬编码自定位（7/7 版本 × UFCS/PPS = 14/14 静态验证零误判）：
- *   1) 对 oplus_{ufcs,pps}_monitor_work 扫至下一个 paciasp/pacibsp（上限 4608 指令）：
+ * 跨版本零硬编码自定位（全代高通/天玑固件静态验证零误判）：
+ *   1) 对 oplus_{ufcs,pps}_monitor_work 扫至下一个 paciasp/pacibsp（上限 6144 指令，
+ *      辅以 normal_range / init+reset 回退）：
  *      全函数唯一出现成对滞回三指令：
  *        ldr wR, [xBase, #nh] ; add wR, wR, #10 ; str wR, [xBase, #nh]
  *        ldr wR, [xBase, #nh] ; sub wR, wR, #10 ; str wR, [xBase, #nh]
  *      的偏移即 nh_off；向 nh_off 重复回写的源偏移即 def_off（delta = nh_off - def_off）。
  *   2) 为覆盖“冷插电在 44~49℃ 尚未进入 monitor_work 就先被重入检查拦截”的边界，额外解析：
- *      - UFCS：oplus_ufcs_gauge_update_work（7/7 存在，5V 下每 5s 运行）中 ldr+sub #10 偏移；
- *      - PPS ：oplus_pps_charge_allow_check（7/7 存在，重入前执行）中 ldr+sub #10 最大偏移；
+ *      - UFCS：oplus_ufcs_gauge_update_work（5V 下每 5s 运行）中 ldr+sub #10 偏移；
+ *      - PPS ：oplus_pps_charge_allow_check（重入前执行）中 ldr+sub #10 最大偏移；
  *      用同一 delta 推出 def_off，与 monitor_work 共享同一个协议槽位（指向同一堆地址）。
  * ==========================================================================*/
 #define WARM_TARGET_TEMP      495	/* 全机型/全协议统一 49.5℃ 安全上限（保留原厂 500/510/530 OVER_HIGH 红线，同时保证 35.0℃ 壳温注入满足 |ΔT|<=14.9℃）*/
@@ -1042,7 +1053,7 @@ static atomic_t warm_skipped = ATOMIC_INIT(0);
 static inline void warm_lock(unsigned long *flags)  { cv_irq_lock(&warm_lockv, flags); }
 static inline void warm_unlock(unsigned long flags) { cv_irq_unlock(&warm_lockv, flags); }
 
-static int warm_hook;   /* 0/1，默认 0，由 cvchg.sh 控制 */
+static int warm_hook;   /* 0/1，默认 0，由 bin/cvchg 控制 */
 static int warm_hook_set(const char *val, const struct kernel_param *kp);
 static int warm_hook_get(char *buf, const struct kernel_param *kp);
 static const struct kernel_param_ops warm_hook_ops = {
@@ -1050,7 +1061,7 @@ static const struct kernel_param_ops warm_hook_ops = {
 	.get = warm_hook_get,
 };
 module_param_cb(warm_hook, &warm_hook_ops, &warm_hook, 0644);
-MODULE_PARM_DESC(warm_hook, "1 = raise UFCS/PPS WARM threshold 44.0->50.0C; 0 = restore (default 0)");
+MODULE_PARM_DESC(warm_hook, "1 = raise UFCS/PPS WARM threshold 44.0->49.5C; 0 = restore (default 0)");
 
 static bool warm_debug;
 module_param(warm_debug, bool, 0644);
@@ -2507,7 +2518,8 @@ static void __init pdo_init_hook(void)
  *
  * 适用范围：搭载 AP 侧内核 VOOCPHY（oplus,voocphy_support = 2/3，覆盖 ColorOS 14–17 / Linux 6.1–6.18）。
  * 高通 ADSP VOOCPHY（voocphy_support = 1）运行期不调用 oplus_voocphy_set_fastchg_current，
- * ap_seen 恒为 0，天然零侵入且由用户态 fail-closed 旁路。
+ * ap_seen 恒为 0，AP 电流直控/满充/首帧解锁钩子天然零侵入；ADSP 机型仅由用户态 ADSP_VOOC_ASSIST
+ * 协同启用 svooc_warm_hook (49.5℃) 与 VOOC_CURR 闭环温控。
  *
  * 四个独立可逆参数（全部默认 0，卸载/关闭原子还原，零新增 GKI 符号）：
  *   1) svooc_ibus_ma (0 或 300..12700 mA IBUS)：

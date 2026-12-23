@@ -818,7 +818,7 @@
     };
   }
 
-  // warm_stat = "u_ok u_cap u_act u_orig p_ok p_cap p_act p_orig calls patched skipped"
+  // warm_stat = "u_ok u_cap u_act u_orig p_ok p_cap p_act p_orig calls patched skipped u_tgt u_hi p_tgt p_hi"
   function parseWarmStat(d) {
     var p = String((d && d.WARM_STAT) || "").trim().split(/\s+/);
     if (p.length < 11) {

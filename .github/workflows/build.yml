@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Optional tag (e.g. v2.1.0) to publish a formal GitHub Release"
+        description: "Optional tag (e.g. v2.4.0) to publish a formal GitHub Release"
         required: false
         default: ""
       include_experimental:

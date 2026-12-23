@@ -412,7 +412,7 @@ impl ActiveSession {
     }
 }
 
-/// Pure-userspace thermal-assist state for Qualcomm ADSP SVOOC (no PID, no kernel hooks).
+/// AP-side thermal/T_FG/warm-hook assist state for Qualcomm ADSP SVOOC (no PID, no voltage-curve hooks).
 #[derive(Clone, Debug)]
 pub struct AdspAssistSession {
     pub vooc_curr_ma: BusMa,

@@ -156,7 +156,8 @@ impl PlatformCaps {
     }
 
     /// True when this device uses Qualcomm ADSP VOOCPHY and exposes `VOOC_CURR` + `COOL_DOWN`,
-    /// enabling optional pure-userspace AP-side soft thermal-ceiling relaxation (no kernel hooks).
+    /// enabling AP-side `VOOC_CURR` thermal PI, `COOL_DOWN=0`, `T_FG` guard, `svooc_warm_hook` (49.5°C),
+    /// and gated `shell_back` assist while preserving ADSP's native voltage curve.
     pub const fn supports_adsp_vooc_assist(&self) -> bool {
         self.ap_voocphy_known_adsp && self.has_vooc_curr && self.has_cool_down
     }

@@ -2,8 +2,8 @@
 // Two-stage multi-constraint Min-Vote arbiter inspired by Oplus Votable MIN aggregation.
 //
 // Stage A (stateful candidate generator): OverVoltCut (HARD_RED / EMERG) > PpsHold > PidStep
-// Stage B (stateless upper-bound arbiter): min(Candidate, Cap, Thermal, PpsEnv?, KernelSafety?)
-// Tie-break attribution: KernelSafety > Cap > Thermal > PpsEnv > OverVoltCut > Candidate
+// Stage B (stateless upper-bound arbiter): min(Candidate, Cap, TfgProtect?, Thermal, PpsEnv?, KernelSafety?)
+// Tie-break attribution: KernelSafety > Cap > TfgProtect > Thermal > PpsEnv > OverVoltCut > Candidate
 
 use crate::control::proto::FastProto;
 use crate::units::BusMa;

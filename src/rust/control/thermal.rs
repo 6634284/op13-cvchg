@@ -229,7 +229,7 @@ impl ThermalState {
 }
 
 /// Read-only `T_FG` (battery protection-board Fuel Gauge IC temperature) soft-derate guard.
-/// Smoothly pulls back bus current ceiling around 74–76°C to prevent 150W sessions from slamming
+/// Smoothly pulls back bus current ceiling across 72.0–77.5°C to prevent high-power sessions from slamming
 /// into OEM's 80.0°C `TFG_VOTER` hard disconnect while leaving `TFG_VOTER` completely intact.
 #[derive(Clone, Debug, Default)]
 pub struct TfgGuardState {

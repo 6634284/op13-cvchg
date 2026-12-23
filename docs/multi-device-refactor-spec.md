@@ -1,5 +1,7 @@
 # `cvchg` 多机型差异矩阵与架构重构设计规格
 
+> **历史归档说明**：本文档记录 `v2.2.0 → v2.3.0` 多机型架构重构设计基线，现已全部落地；`v2.4.0` 新增的 SVOOC AP/ADSP 加速、只读 `T_FG` 保护与 `49.5°C` 统一温控收口请以 [README.md](../README.md) 及 [产物/cvchg/README.md](../产物/cvchg/README.md) 为准。
+
 - **工作分支**：`feat/multi-device-refactor`
 - **基线提交**：`d96ea10`（基于 `feat/coui-webui`，位于 `v2.2.0` `2a2eb43` 之上 9 个提交）
 - **适用范围**：搭载 `oplus_chg_v2` + `/proc/oplus-votable` 的欧加系（一加 / OPPO / 真我）高通与联发科机型（Android 14–17 / Linux 6.1–6.18 / ColorOS 14–17）

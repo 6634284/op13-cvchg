@@ -34,7 +34,7 @@ pub struct Config {
     pub pps_enable: u8,
     /// SVOOC(14) acceleration switch (default 1 = integrated; hidden conf override 0 = stock bypass):
     /// - AP VOOCPHY devices: un-stepping + 100mA CC/CV + 49.5°C WARM + thermal PI + shell inject.
-    /// - Qualcomm ADSP devices: pure-userspace `VOOC_CURR` thermal PI (anti-windup, non-increasing at SOC>=76%)
+    /// - Qualcomm ADSP devices: AP-side `VOOC_CURR` thermal PI (anti-windup, non-increasing at SOC>=76%)
     ///   + `T_FG` guard + `COOL_DOWN=0` + `svooc_warm_hook` 49.5°C + shell inject (preserves ADSP native voltage curve).
     pub svooc_cv_enable: u8,
     pub ufcs_cap_max: i64,
@@ -993,6 +993,7 @@ pub fn render_default_conf_for_policy(policy: &DevicePolicy) -> String {
          # ---- 协议电流上限 & 重接管（UFCS<=UFCS_CAP_MAX，PPS<=PPS_CAP_MAX，SVOOC<=SVOOC_CAP_MAX，三者独立）----\n\
          # UFCS 依 ADAPTER_IMAX_VOTER 与实测功率动态封顶（11V 总线 IBUS 口径，本机 DTBO 默认 {ufcs_cap_max}）。\n\
          UFCS_CAP_MAX={ufcs_cap_max}\n\
+         # 三方 PPS 11V 总线 IBUS 上限（500..6000，与机型表及 UFCS/SVOOC 解耦；本机 DTBO 默认 {pps_cap_max}）\n\
          PPS_CAP_MAX={pps_cap_max}\n\
          # SVOOC_CAP_MAX={svooc_cap_max}  # SVOOC 11V 总线 IBUS 上限（500..12700，100mA 步进）\n\
          # MAX_REENGAGE={max_reengage}\n\

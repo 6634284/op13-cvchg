@@ -164,7 +164,7 @@ pub(crate) fn policy_and_config_for_model(model: &str) -> (DevicePolicy, Config,
 #[derive(Clone, Copy, Debug)]
 struct AdapterProfile {
     /// Periodic kernel sample-and-hold dispatch period (ms; 0 = immediate votable callback,
-    /// 500 = accelerated AP VOOCPHY `ap_event`, 2000 = stock unaccelerated `ap_event` ZOH).
+    /// 500 = native AP VOOCPHY `vol_event_handle` cadence, 2000 = slow/legacy ZOH stress test).
     zoh_period_ms: u64,
     /// Command-to-adapter transport dead-time (ms).
     transport_lag_ms: u64,

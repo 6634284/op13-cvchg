@@ -22,7 +22,7 @@
 #     LLVM_BIN=/usr/lib/llvm-18/bin    # 可选覆盖 LLVM 工具链目录
 #     PYTHON_ELF=python3               # 可选覆盖含 pyelftools 的 python3 路径
 #     RUST_TARGET=aarch64-unknown-linux-musl
-#     ZIP_NAME=cvchg-v2.1.0.zip        # 可选覆盖导出 zip 文件名
+#     ZIP_NAME=cvchg-v2.4.0.zip        # 可选覆盖导出 zip 文件名
 # ============================================================================
 set -eo pipefail
 
