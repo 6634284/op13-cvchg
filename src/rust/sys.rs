@@ -466,8 +466,7 @@ fn env_path(key: &str, default: &str) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(default))
 }
 
-#[allow(dead_code)]
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct BatteryLog {
     pub vbat_mv: i64,
     pub ibat_raw: i64,
@@ -480,17 +479,11 @@ pub struct BatteryLog {
     pub wired_online: i64,
     pub charge_type: i64,
     pub wired_vbus_mv: i64,
-    pub wired_ibus_ma: i64,
     pub led_on: bool,
     pub fv_mv: i64,
-    pub fcc_ma: i64,
-    pub wired_icl_ma: i64,
-    pub mmi_chg: i64,
     pub batt_rm: i64,
     pub batt_fcc: i64,
     pub batt_soh: i64,
-    pub adapter_id: String,
-    pub has_batt_rm: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1525,11 +1518,7 @@ pub fn read_battery_log(env: &SysEnv) -> Option<BatteryLog> {
         (0, false)
     };
 
-    let rm_str = get("batt_rm");
-    let (batt_rm, has_batt_rm) = match parse_i64_strict(rm_str) {
-        Some(v) if v >= 0 => (v, true),
-        _ => (0, false),
-    };
+    let batt_rm = parse_i64_strict(get("batt_rm")).filter(|&v| v >= 0).unwrap_or(0);
 
     Some(BatteryLog {
         vbat_mv,
@@ -1543,17 +1532,11 @@ pub fn read_battery_log(env: &SysEnv) -> Option<BatteryLog> {
         wired_online,
         charge_type,
         wired_vbus_mv,
-        wired_ibus_ma: parse_i64_strict(get("wired_ibus_ma")).unwrap_or(0),
         led_on: parse_i64_strict(get("led_on")).unwrap_or(0) != 0,
         fv_mv: parse_i64_strict(get("fv_mv")).unwrap_or(0),
-        fcc_ma: parse_i64_strict(get("fcc_ma")).unwrap_or(0),
-        wired_icl_ma: parse_i64_strict(get("wired_icl_ma")).unwrap_or(0),
-        mmi_chg: parse_i64_strict(get("mmi_chg")).unwrap_or(1),
         batt_rm,
         batt_fcc: parse_i64_strict(get("batt_fcc")).unwrap_or(0),
         batt_soh: parse_i64_strict(get("batt_soh")).unwrap_or(0),
-        adapter_id: get("adapter_id").to_string(),
-        has_batt_rm,
     })
 }
 

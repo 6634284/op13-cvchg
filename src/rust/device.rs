@@ -230,17 +230,6 @@ impl DeviceProfile {
             MAX_SAFE_TEMP_01C
         }
     }
-
-    /// Default userspace high-temp handover threshold (unified `495` = 49.5°C).
-    #[allow(dead_code)]
-    pub const fn default_engage_max_temp_01c(&self) -> i64 {
-        let wt = self.warm_target_temp_01c();
-        if wt < MAX_SAFE_TEMP_01C {
-            wt
-        } else {
-            MAX_SAFE_TEMP_01C
-        }
-    }
 }
 
 /// Helper macro to keep DTBO-calibrated profile definitions compact and readable.
@@ -413,10 +402,9 @@ pub struct DevicePolicy {
     pub cell_series: CellSeries,
     pub cell_series_source: &'static str,
     pub kmi_key: String,
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub profile: Option<&'static DeviceProfile>,
     pub profile_label: String,
-    #[allow(dead_code)]
     pub factory_fv: Option<CellMv>,
     pub fv_default: CellMv,
     pub setpoint: CellMv,
@@ -454,6 +442,7 @@ impl DevicePolicy {
             cell_series: CellSeries::from_u8(p.cell_series).unwrap_or(CellSeries::S2),
             cell_series_source: "profile",
             kmi_key: kmi_key.to_string(),
+            #[cfg(test)]
             profile: Some(p),
             profile_label: label,
             factory_fv: Some(CellMv(p.fv_default_mv)),
@@ -541,6 +530,7 @@ impl DevicePolicy {
             cell_series,
             cell_series_source: series_source,
             kmi_key,
+            #[cfg(test)]
             profile: None,
             profile_label: "auto".to_string(),
             factory_fv: factory_fv_mv.map(CellMv),

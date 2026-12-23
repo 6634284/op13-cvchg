@@ -225,7 +225,6 @@ impl DesiredHooks {
 struct HookGates {
     warm: bool,
     svooc_warm: bool,
-    adsp_shell: bool,
     shell_eligible: bool,
     is_svooc: bool,
 }
@@ -801,7 +800,6 @@ impl ControlEngine {
         HookGates {
             warm,
             svooc_warm,
-            adsp_shell,
             shell_eligible,
             is_svooc,
         }
@@ -1549,7 +1547,7 @@ impl ControlEngine {
             return Some(self.finish_tick(obs, std::mem::take(ev), 2000, false));
         };
         self.fetch_fail = 0;
-        self.batt = b.clone();
+        self.batt = *b;
         if tlog {
             Self::log(
                 ev,

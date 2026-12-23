@@ -658,8 +658,6 @@
     var ufcsMaxW = num(s.POLICY_UFCS_MAX_W, Math.round(capMax * 11 / 1000));
     var svoocMaxW = num(s.POLICY_SVOOC_MAX_W, 0);
     var ufcsLtSvooc = s.POLICY_UFCS_LT_SVOOC === "1" || (svoocMaxW > 0 && ufcsMaxW + 10 <= svoocMaxW);
-    var ppsCapMax = num(s.POLICY_PPS_CAP_MAX, 5000);
-    var svoocCapMax = num(s.POLICY_SVOOC_CAP_MAX, 9100);
     var warmTarget = num(s.POLICY_WARM_TARGET, 495);
     var overHigh = num(s.POLICY_OVER_HIGH, 510);
     var engageMaxTemp = num(s.POLICY_ENGAGE_MAX_TEMP, 495);
@@ -671,8 +669,6 @@
       ufcsMaxW: ufcsMaxW,
       svoocMaxW: svoocMaxW,
       ufcsLtSvooc: ufcsLtSvooc,
-      ppsCapMax: ppsCapMax,
-      svoocCapMax: svoocCapMax,
       warmTarget: warmTarget,
       overHigh: overHigh,
       engageMaxTemp: engageMaxTemp
@@ -719,8 +715,6 @@
 
   function syncPolicyConstraints(d) {
     var pol = getPolicy(d);
-    var maxTempC = (pol.engageMaxTemp / 10).toFixed(1);
-    var maxResumeC = ((pol.engageMaxTemp - 1) / 10).toFixed(1);
     var warmC = (pol.warmTarget / 10).toFixed(1);
     var overC = (pol.overHigh / 10).toFixed(1);
 
