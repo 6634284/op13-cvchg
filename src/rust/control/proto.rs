@@ -88,8 +88,31 @@ impl FastProto {
         }
     }
 
+    /// Protocols supporting on-demand MMI pulse Timer Reset (UFCS & AP SVOOC; never PPS).
+    pub const fn supports_timer_reset(self) -> bool {
+        matches!(self, Self::Ufcs | Self::Svooc)
+    }
+
+    /// Competing fast-charge protocol to isolate during MMI Timer Reset pulse and detect as crosstalk.
+    pub const fn tr_competing_proto(self) -> Option<Self> {
+        match self {
+            Self::Ufcs => Some(Self::Svooc),
+            Self::Svooc => Some(Self::Ufcs),
+            Self::Pps => None,
+        }
+    }
+
+    /// Protocol disable votable node corresponding to this protocol.
+    pub const fn disable_node(self) -> &'static str {
+        match self {
+            Self::Ufcs => "UFCS_DISABLE",
+            Self::Svooc => "VOOC_DISABLE",
+            Self::Pps => "PPS_DISABLE",
+        }
+    }
+
     /// Protocol-aware control loop polling cadence (ms).
-    /// AP VOOCPHY dispatches `svooc_ibus_ma` on the accelerated 500ms `ap_event` cadence, so polling
+    /// AP VOOCPHY dispatches `svooc_ibus_ma` on `ibus_check` / `vol_event` cadence, so polling
     /// faster than 500ms in CV adds wakeups without hardware effect.
     pub const fn cv_poll_ms(self, vbat_mv: i64, eff: &EffThresholds) -> u64 {
         match self {

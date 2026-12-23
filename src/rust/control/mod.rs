@@ -104,6 +104,43 @@ fn install_signal_handlers() {
     }
 }
 
+/// Outcome of one post-MMI-pulse Timer Reset renegotiation poll frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TimerResetPoll {
+    Continue,
+    Renegotiated,
+    CompetingProto,
+}
+
+/// Pure symmetric evaluator for Timer Reset post-pulse polling (UFCS <-> SVOOC crosstalk & recovery).
+pub(crate) fn eval_timer_reset_poll(
+    tr_proto: ActiveProto,
+    ct: i64,
+    vbus: i64,
+    caps: &PlatformCaps,
+) -> TimerResetPoll {
+    if tr_proto
+        .tr_competing_proto()
+        .is_some_and(|c| c.chgtype() == ct)
+    {
+        return TimerResetPoll::CompetingProto;
+    }
+    let target_ok = match tr_proto {
+        ActiveProto::Svooc => {
+            ct == ActiveProto::Svooc.chgtype() && vbus > ActiveProto::Svooc.high_v_mv()
+        }
+        ActiveProto::Ufcs => ActiveProto::from_chgtype(ct).is_some_and(|p| {
+            p != ActiveProto::Svooc && caps.supports_proto(ct) && vbus > p.high_v_mv()
+        }),
+        ActiveProto::Pps => false,
+    };
+    if target_ok {
+        TimerResetPoll::Renegotiated
+    } else {
+        TimerResetPoll::Continue
+    }
+}
+
 /// Check whether a `KernelParam` current actuator (e.g. `svooc_ibus_ma`) still holds
 /// the value previously committed (`last_hw_ma`). Comparing against `last_hw_ma` rather
 /// than the newly computed `bus_ma` avoids false `FORCE_REARM` logs whenever target steps
@@ -644,7 +681,7 @@ pub(crate) struct Controller {
     conf_meta: Option<(i64, i64, u64)>,
     log_csv: PathBuf,
     csv_file: Option<File>,
-    vooc_temp_disabled: bool,
+    temp_disabled_proto: Option<&'static str>,
     last_thermal_line: String,
     last_state_line: String,
     cleanup_done: bool,
@@ -669,7 +706,7 @@ impl Controller {
             conf_meta,
             log_csv,
             csv_file: None,
-            vooc_temp_disabled: false,
+            temp_disabled_proto: None,
             last_thermal_line: String::new(),
             last_state_line: String::new(),
             cleanup_done: false,
@@ -846,9 +883,34 @@ impl Controller {
         }
     }
 
-    fn restore_vooc_temp_disable(&mut self) {
-        if self.vooc_temp_disabled {
-            self.vooc_temp_disabled = false;
+    pub(crate) fn isolate_competing_proto_for_tr(&mut self, tr_proto: ActiveProto) {
+        let Some(comp) = tr_proto.tr_competing_proto() else {
+            return;
+        };
+        let enabled = match comp {
+            ActiveProto::Ufcs => self.engine.cfg.ufcs_enable == 1,
+            ActiveProto::Svooc => self.engine.cfg.vooc_enable == 1,
+            ActiveProto::Pps => self.engine.cfg.pps_enable == 1,
+        };
+        if !enabled {
+            return;
+        }
+        let iso_node = comp.disable_node();
+        if PlatformCaps::probe_votables(&self.env).disable_mode_for(iso_node)
+            == ProtoDisableMode::StockOnlySkip
+        {
+            log_line(&format!(
+                "TIMER_RESET WARN {} missing (StockOnlySkip, continuing reset)",
+                iso_node
+            ));
+        } else {
+            self.temp_disabled_proto = Some(iso_node);
+            let _ = set_disable_node(&self.env, iso_node, 1);
+        }
+    }
+
+    pub(crate) fn restore_temp_proto_disable(&mut self) {
+        if let Some(node) = self.temp_disabled_proto.take() {
             if !self.engine.is_high_temp_hold() {
                 let _ = sync_protocol_disables(
                     &self.env,
@@ -857,12 +919,18 @@ impl Controller {
                     self.engine.cfg.pps_enable,
                 );
             } else {
-                let _ = set_disable_node(&self.env, "VOOC_DISABLE", 0);
+                let _ = set_disable_node(&self.env, node, 0);
             }
         }
     }
 
     fn run_timer_reset_io(&mut self, reason: &str) {
+        let tr_proto = self
+            .engine
+            .active()
+            .map(|a| a.proto)
+            .or_else(|| ActiveProto::from_chgtype(self.engine.batt.charge_type))
+            .unwrap_or(ActiveProto::Ufcs);
         let peak_ibus = self.engine.active().map_or(0, |a| a.peak_tracker.peak_ibus.0);
         let tgt = self.engine.target_ma();
         log_line(&format!(
@@ -882,26 +950,26 @@ impl Controller {
             note: "TIMER_START".to_string(),
         });
 
-        if self.rec.pdo_on || self.env.cvchg_param_dir.join("pdo_hook").exists() {
-            let _ = cv_set(&self.env, "pdo_hook", "0");
-            self.rec.pdo_on = false;
+        match tr_proto.current_actuator() {
+            CurrentActuator::KernelParam(param) => {
+                // Release AP SVOOC current override while keeping `svooc_init_cap_ma` armed for re-handshake.
+                let _ = cv_set(&self.env, param, "0");
+            }
+            CurrentActuator::Votable(node) => {
+                if self.rec.pdo_on || self.env.cvchg_param_dir.join("pdo_hook").exists() {
+                    let _ = cv_set(&self.env, "pdo_hook", "0");
+                    self.rec.pdo_on = false;
+                }
+                let _ = clear_vot_pair(&self.env, node);
+            }
         }
-        let _ = clear_vot_pair(&self.env, "UFCS_CURR");
         self.rec.last_hw_ma = -1;
         if let Some(a) = self.engine.active_mut() {
             a.last_written = BusMa(-1);
         }
 
-        if self.engine.cfg.vooc_enable == 1 {
-            if PlatformCaps::probe_votables(&self.env).disable_mode_for("VOOC_DISABLE")
-                == ProtoDisableMode::StockOnlySkip
-            {
-                log_line("TIMER_RESET WARN VOOC_DISABLE missing (StockOnlySkip, continuing reset)");
-            } else {
-                self.vooc_temp_disabled = true;
-                let _ = set_disable_node(&self.env, "VOOC_DISABLE", 1);
-            }
-        }
+        // Temporarily isolate the competing protocol during MMI pulse (UFCS <-> SVOOC).
+        self.isolate_competing_proto_for_tr(tr_proto);
 
         if !vset(&self.env, &self.env.mmi_file, "0") {
             log_line("TIMER_RESET write0 failed");
@@ -911,7 +979,7 @@ impl Controller {
                 a.pid.last_ms = t;
             }
             let _ = mmi_restore(&self.env);
-            self.restore_vooc_temp_disable();
+            self.restore_temp_proto_disable();
             self.engine.session.thermal.reset_window(self.engine.batt.batt_temp, t);
             return;
         }
@@ -922,7 +990,7 @@ impl Controller {
         }
         if !mmi_restore(&self.env) && !mmi_restore(&self.env) {
             log_line("TIMER_RESET write1 retry failed -> write_fail");
-            self.restore_vooc_temp_disable();
+            self.restore_temp_proto_disable();
             self.engine.mark_write_fail();
             return;
         }
@@ -941,20 +1009,19 @@ impl Controller {
                 if let Some(b) = self.fetch_valid_batt() {
                     let (onl, ct, vbus) = (b.wired_online, b.charge_type, b.wired_vbus_mv);
                     latest_batt = Some(b);
-                    if ct == 14 {
-                        break;
-                    }
                     if timer_reset_poll_should_break(usb_onl, onl, &mut offline_hits) {
                         break;
                     }
                     if onl == 0 {
                         continue;
                     }
-                    if ActiveProto::from_chgtype(ct)
-                        .is_some_and(|p| self.engine.caps.supports_proto(ct) && vbus > p.high_v_mv())
-                    {
-                        renego_ok = true;
-                        break;
+                    match eval_timer_reset_poll(tr_proto, ct, vbus, &self.engine.caps) {
+                        TimerResetPoll::CompetingProto => break,
+                        TimerResetPoll::Renegotiated => {
+                            renego_ok = true;
+                            break;
+                        }
+                        TimerResetPoll::Continue => {}
                     }
                 } else if timer_reset_poll_should_break(usb_onl, 0, &mut offline_hits) {
                     break;
@@ -962,7 +1029,7 @@ impl Controller {
             }
         }
 
-        self.restore_vooc_temp_disable();
+        self.restore_temp_proto_disable();
         let done_ev = self.engine.finish_timer_reset(
             latest_batt, now_ms(), renego_ok, pulse_ms, poll, cvchg_loaded(&self.env),
         );
@@ -1006,7 +1073,7 @@ impl Controller {
         self.cleanup_done = true;
         self.csv_file = None;
         log_line("CLEANUP");
-        self.restore_vooc_temp_disable();
+        self.restore_temp_proto_disable();
         if self.engine.preserve_chg_disable {
             clear_all_forces(&self.env, true);
         } else if self.engine.clean_unplug_exit && !self.engine.is_high_temp_hold() {

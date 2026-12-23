@@ -2,7 +2,9 @@
 // Power-to-current cap calculation for UFCS(15), PPS(8), and SVOOC(14).
 // Architecture inspired by mingzun09/op13-cvchg (GPL-2.0-only).
 
-use crate::sys::{read_adapter_imax, SysEnv, SVOOC_CAP_MAX_LIMIT, UFCS_CAP_MAX_LIMIT};
+use crate::sys::{
+    read_adapter_imax, SysEnv, PPS_CAP_MAX_LIMIT, SVOOC_CAP_MAX_LIMIT, UFCS_CAP_MAX_LIMIT,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProtoCap {
@@ -67,9 +69,9 @@ pub fn proto_max_cap_full(
             let pps_m = if pps_cap_max > 0 {
                 pps_cap_max
             } else {
-                m.min(5000)
+                m.min(PPS_CAP_MAX_LIMIT)
             };
-            m = pps_m.min(5000);
+            m = pps_m.min(PPS_CAP_MAX_LIMIT);
         }
         15 => {
             m = m.min(UFCS_CAP_MAX_LIMIT);
@@ -121,8 +123,8 @@ pub const fn desired_svooc_init_cap_ma(
 /// Guardrail for UFCS(15): clamps by ADAPTER_IMAX_VOTER (<=100W: any positive vote;
 /// above 100W: votes >9100 mA to avoid stale 100W DT caps pinning native 120W/150W devices)
 /// and hard-caps at UFCS_CAP_MAX_LIMIT (13700 mA).
-/// Guardrail for PPS(8): uses `pps_cap_max` (decoupled from low-UFCS `ufcs_cap_max`),
-/// hard-caps at 5000 mA (falling back to `ufcs_cap_max.min(5000)` only when `pps_cap_max <= 0`).
+/// Guardrail for PPS(8): uses `pps_cap_max` (decoupled from device profile & low-UFCS `ufcs_cap_max`),
+/// hard-caps at `PPS_CAP_MAX_LIMIT` (6000 mA; falling back to `ufcs_cap_max.min(6000)` only when `pps_cap_max <= 0`).
 /// Guardrail for SVOOC(14): uses `svooc_cap_max` (decoupled from low-UFCS `ufcs_cap_max`),
 /// hard-caps at SVOOC_CAP_MAX_LIMIT (12700 mA), and quantizes to 100 mA wire steps.
 pub fn cap_for_proto_req(req: ProtoCapReq) -> Option<ProtoCap> {

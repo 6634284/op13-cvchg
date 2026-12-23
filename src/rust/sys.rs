@@ -20,6 +20,8 @@ pub const MODULE_VERSION: &str = "v2.4.0";
 pub const EXPECTED_KO_ABI: i64 = 7;
 /// Hard 11V-bus current upper bound for UFCS(15) (`13700 mA`).
 pub const UFCS_CAP_MAX_LIMIT: i64 = 13700;
+/// Hard 11V-bus current upper bound for PPS(8) (`6000 mA`, decoupled from per-device profile defaults).
+pub const PPS_CAP_MAX_LIMIT: i64 = 6000;
 /// 7-bit AP VOOCPHY SVOOC wire protocol ceiling (`127 * 100 mA = 12700 mA` IBUS).
 pub const SVOOC_CAP_MAX_LIMIT: i64 = 12700;
 

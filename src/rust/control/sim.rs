@@ -2279,3 +2279,53 @@ fn sim_27_adsp_svooc_tfg_readonly_soft_derate_and_ocp_clamp() {
     assert_eq!(rep.tfg_over_80c_ticks, 0);
     assert_eq!(rep.failsafe_events, 0);
 }
+
+#[test]
+fn sim_28_pkj110_svooc_3min_adapter_throttle_timer_reset() {
+    // OPPO Find X8 Ultra (PKJ110, 2S AP VOOCPHY): stock 100W SVOOC charger throttles from
+    // ~9.0A to 7.2A at t=180s (real field signature). SVOOC reuses UFCS's Timer Reset
+    // mechanism to detect sustained peak drop and reset back to full current safely.
+    let (_pol, cfg, _caps) = policy_and_config_for_model("PKJ110");
+    let mut sc = SimScenario::base_op13(14, 100_000);
+    sc.model = "PKJ110";
+    sc.cell_capacity_mah = 3050.0;
+    sc.base_r_mohm = 34.0;
+    sc.start_soc = 20.0;
+    sc.start_temp_01c = 340.0;
+    sc.duration_s = 260.0;
+    sc.cfg_override = Some(cfg);
+    sc.svooc_stat = Some(SvoocStat {
+        curr_ok: true,
+        full_ok: true,
+        warm_ok: true,
+        ap_seen: 25,
+        req_lvl: 91,
+        cp_fault: 0,
+        curr_patched: 10,
+        full_blocked: 0,
+        warm_cap: true,
+        warm_act: true,
+        warm_orig: Temp01C(440),
+        warm_tgt: Temp01C(495),
+        warm_hi: Temp01C(500),
+        pcc_bypass: false,
+        vphy_warm_act: true,
+        txbuff_ok: true,
+        ..Default::default()
+    });
+    sc.disturbances.push(SimDisturbance {
+        start_s: 180.0,
+        end_s: 260.0,
+        kind: DisturbanceKind::AdapterThrottle { cap_bus_ma: 7200.0 },
+    });
+
+    let rep = run_closed_loop_sim(&sc);
+    assert_eq!(rep.engage_count, 1, "PKJ110 AP SVOOC must engage cleanly, rep={:?}", rep);
+    assert!(
+        rep.timer_reset_events >= 1,
+        "SVOOC 3-minute 9A->7.2A adapter throttle must trigger Timer Reset, rep={:?}",
+        rep
+    );
+    assert_eq!(rep.failsafe_events, 0, "SVOOC Timer Reset must not trip FAILSAFE, rep={:?}", rep);
+    assert_eq!(rep.bus_drop_events, 0);
+}

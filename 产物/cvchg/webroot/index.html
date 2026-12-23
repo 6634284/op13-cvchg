@@ -328,8 +328,8 @@
           </label>
           <div class="list-sep"></div>
           <label class="field-row" for="inPpsCapMax">
-            <span class="field-text"><span class="field-title">PPS 封顶 PPS_CAP_MAX</span><span class="field-sub" id="ppsCapMaxSub">500 – 5000 mA</span></span>
-            <span class="field-input"><input id="inPpsCapMax" type="number" inputmode="numeric" step="100" min="500" max="5000"><em>mA</em></span>
+            <span class="field-text"><span class="field-title">PPS 封顶 PPS_CAP_MAX</span><span class="field-sub" id="ppsCapMaxSub">500 – 6000 mA</span></span>
+            <span class="field-input"><input id="inPpsCapMax" type="number" inputmode="numeric" step="100" min="500" max="6000"><em>mA</em></span>
           </label>
           <div class="list-sep"></div>
           <label class="field-row" for="inSvoocCapMax">
@@ -400,7 +400,7 @@
           <div class="switch-row">
             <div class="switch-text">
               <div class="switch-title">Timer Reset 伪插拔</div>
-              <div class="switch-desc">仅 UFCS 降档按需复位 · 含 180min 兜底</div>
+              <div class="switch-desc">UFCS / SVOOC 降档按需复位 · 含 180min 兜底</div>
             </div>
             <button class="coui-switch-btn on" id="timerResetSwitch" type="button" role="switch" aria-checked="true"><span class="coui-switch-thumb"></span></button>
           </div>
@@ -809,6 +809,6 @@
   </div>
 
   <div class="coui-toast" id="toast" role="status" aria-live="polite" hidden></div>
-  <script src="app.js?v=85"></script>
+  <script src="app.js?v=86"></script>
 </body>
 </html>

@@ -10,7 +10,8 @@ use std::path::Path;
 
 use crate::device::{DevicePolicy, MAX_SAFE_TEMP_01C};
 use crate::sys::{
-    parse_u64_strict, write_atomic, DirLock, SysEnv, SVOOC_CAP_MAX_LIMIT, UFCS_CAP_MAX_LIMIT,
+    parse_u64_strict, write_atomic, DirLock, SysEnv, PPS_CAP_MAX_LIMIT, SVOOC_CAP_MAX_LIMIT,
+    UFCS_CAP_MAX_LIMIT,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -326,8 +327,8 @@ impl Config {
         if !(500..=UFCS_CAP_MAX_LIMIT).contains(&self.ufcs_cap_max) {
             self.ufcs_cap_max = max_cap.clamp(500, UFCS_CAP_MAX_LIMIT);
         }
-        if !(500..=max_pps_cap).contains(&self.pps_cap_max) {
-            self.pps_cap_max = max_pps_cap;
+        if !(500..=PPS_CAP_MAX_LIMIT).contains(&self.pps_cap_max) {
+            self.pps_cap_max = max_pps_cap.clamp(500, PPS_CAP_MAX_LIMIT);
         }
         if self.svooc_cv_enable > 1 {
             self.svooc_cv_enable = 1;
@@ -476,7 +477,6 @@ impl Config {
             })
         };
         let max_engage_t = MAX_SAFE_TEMP_01C;
-        let max_pps_cap = policy.pps_cap_max.0;
         let pps_val_max = Self::pps_no_ladder_validate_max(policy);
 
         if self.ufcs_enable > 1 {
@@ -533,7 +533,7 @@ impl Config {
         if !(500..=UFCS_CAP_MAX_LIMIT).contains(&self.ufcs_cap_max) {
             return err("invalid_value", "UFCS_CAP_MAX");
         }
-        if !(500..=max_pps_cap).contains(&self.pps_cap_max) {
+        if !(500..=PPS_CAP_MAX_LIMIT).contains(&self.pps_cap_max) {
             return err("invalid_value", "PPS_CAP_MAX");
         }
         if !(500..=SVOOC_CAP_MAX_LIMIT).contains(&self.svooc_cap_max) {
@@ -1022,8 +1022,8 @@ pub fn render_default_conf_for_policy(policy: &DevicePolicy) -> String {
          LADDER_HOOK_ENABLE={ladder_hook_enable}\n\
          # LADDER_MV_MARGIN={ladder_mv_margin}    # 阶梯末档 = min(eff_setpoint + margin, FAILSAFE-5)（钳在 4400..4590）\n\
          \n\
-         # ---- Timer Reset 按需伪插拔（仅 UFCS 有效，禁止对 PPS 触发）----\n\
-         # 触发前先撤 UFCS_CURR 并临时置 VOOC_DISABLE=1（结束后恢复），防双协议头切 SVOOC。\n\
+         # ---- Timer Reset 按需伪插拔（UFCS / AP-SVOOC 有效，禁止对 PPS 触发）----\n\
+         # 触发前先撤当前协议控流并临时隔离另一协议（UFCS 禁 VOOC，SVOOC 禁 UFCS），结束后恢复。\n\
          # TIMER_RESET_ENABLE={timer_reset_enable}\n\
          # TIMER_RESET_INTERVAL={timer_reset_interval}\n\
          # TIMER_RESET_SOC={timer_reset_soc}\n\

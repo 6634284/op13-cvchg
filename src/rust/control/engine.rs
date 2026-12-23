@@ -1466,8 +1466,12 @@ impl ControlEngine {
             self.batt.charge_type,
         );
         if let Some(a) = self.active_mut() {
+            let hit_competing = a
+                .proto
+                .tr_competing_proto()
+                .is_some_and(|c| c.chgtype() == ct);
             a.saw_high_v = renego_ok;
-            a.renegotiate_until_ms = if !renego_ok && onl == 1 && ct != 14 {
+            a.renegotiate_until_ms = if !renego_ok && onl == 1 && !hit_competing {
                 post_now_ms.saturating_add(8000)
             } else {
                 0
@@ -1998,7 +2002,11 @@ impl ControlEngine {
         });
         if let ChargePhase::Active(a) = &mut self.phase {
             if a.renegotiate_until_ms != 0 {
-                if now >= a.renegotiate_until_ms || self.batt.charge_type == FastProto::Svooc.chgtype() {
+                let hit_competing = a
+                    .proto
+                    .tr_competing_proto()
+                    .is_some_and(|c| c.chgtype() == self.batt.charge_type);
+                if now >= a.renegotiate_until_ms || hit_competing {
                     a.renegotiate_until_ms = 0;
                 } else if !renego_ready {
                     return Some(self.finish_tick(obs, std::mem::take(ev), 1000, false));
@@ -2186,7 +2194,7 @@ impl ControlEngine {
 
         self.update_cv_stage(&mut ev, false);
 
-        // Active housekeeping & UFCS Timer Reset check
+        // Active housekeeping & UFCS/SVOOC Timer Reset check
         let (proto, cv_only, target_now, tr_reason) = {
             let ChargePhase::Active(a) = &mut self.phase else { unreachable!() };
             if self.batt.vbat_mv >= self.eff.warn {
@@ -2201,12 +2209,21 @@ impl ControlEngine {
             } else {
                 a.zero_ibat_hits = 0;
             }
-            if a.proto == FastProto::Ufcs && !self.batt.discharging && v_high {
+            let supports_tr = a.proto.supports_timer_reset();
+            if supports_tr && !self.batt.discharging && v_high {
                 a.peak_tracker.observe(ibat_ibus, now);
             }
+            let hw_fault_active = (a.proto == FastProto::Svooc
+                && obs.svooc_stat.as_ref().is_some_and(|s| s.cp_fault > 0))
+                || obs
+                    .kernel_safety
+                    .vote
+                    .as_ref()
+                    .is_some_and(|v| v.voter != "CABLE_MAX_VOTER");
             let mut tr = None;
             let tr_ok = self.cfg.timer_reset_enable == 1
-                && a.proto == FastProto::Ufcs
+                && supports_tr
+                && !hw_fault_active
                 && !a.cv_stage.is_cv_only()
                 && !self.batt.discharging
                 && v_high

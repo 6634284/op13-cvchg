@@ -724,9 +724,9 @@
     var warmC = (pol.warmTarget / 10).toFixed(1);
     var overC = (pol.overHigh / 10).toFixed(1);
 
-    if ($("inPpsCapMax")) $("inPpsCapMax").max = String(pol.ppsCapMax);
+    if ($("inPpsCapMax")) $("inPpsCapMax").max = "6000";
     setText("ufcsCapMaxSub", "500 – 13700 mA");
-    setText("ppsCapMaxSub", "500 – " + pol.ppsCapMax + " mA");
+    setText("ppsCapMaxSub", "500 – 6000 mA");
     setText("svoocCapMaxSub", "500 – 12700 mA（100mA 步进）");
     setText("warmDesc", "覆盖 UFCS / PPS / SVOOC，接管期自动抬升至 " + warmC + "°C，保留原厂 " + overC + "°C 高温保护");
     setText(
