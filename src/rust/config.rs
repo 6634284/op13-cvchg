@@ -126,7 +126,7 @@ impl Config {
             failsafe_hold_ticks: 3,
             failsafe_recover_mv: policy.failsafe_recover.0,
             fv_target: policy.fv_default.0.max(policy.setpoint.0),
-            timer_reset_enable: if gt7_pro { 0 } else { 1 },
+            timer_reset_enable: 1,
             timer_reset_interval: 180,
             timer_reset_soc: 80,
             timer_reset_max: 8,
