@@ -2,7 +2,7 @@
 
 适用设备：支持搭载 `oplus_chg_v2` + `/proc/oplus-votable` 的欧加系高通（骁龙 8 Gen3-8 Elite Extreme Gen 6）与联发科（天玑 9300–9600）机型（ColorOS / OxygenOS / realme UI，KernelSU & Magisk）。当前版本 `v2.4.1`（`versionCode=151`）已内置 59 款机型的 DTBO 标定 Profile 和 云端 5 世代 KMI 自动编译的内核负载模块。
 
-模块不刷分区、不改 `dtbo`、不修改原厂 `oplus_chg_v2.ko` 镜像文件，因此支持**伪回锁**和**越狱模式临时ROOT**设备。模块通过 **用户态 `/proc/oplus-votable` 恒压、闭环温控控制器 和 运行期可逆内核辅助模块 `cvchg.ko`（`ko_abi=7`）**，实现了 **UFCS（`15`）、SVOOC（`14`，AP 机型 100 mA 步进去阶梯恒压 / 高通 ADSP 机型 锚定最高功率阶梯）与 PPS（`8`）多协议恒压充电加速**；**PD（`6`）与普通 5V DCP（`4`）默认旁路交还原厂**。停用、卸载、开启系统旁路充电（PLC）或触发 `>= 49.5°C` 突破温控上限时无残留交还原厂（电芯过压红线 `FAILSAFE` 锁存除外）。
+模块不刷分区、不改 `dtbo`、不修改原厂 `oplus_chg_v2.ko` 镜像文件，因此支持**伪回锁**和**越狱模式临时ROOT**设备。模块通过 **用户态 `/proc/oplus-votable` 恒压、闭环温控控制器 和 运行期可逆内核辅助模块 `cvchg.ko`（`ko_abi=7`）**，实现了 **UFCS（`15`）、SVOOC（`14`，AP 机型 100 mA 步进去阶梯恒压 / 高通 ADSP 机型 锚定最高功率阶梯）与 PPS（`8`）多协议恒压充电加速**；**PD（`6`）与普通 5V DCP（`4`）默认旁路交还原厂**。停用、卸载、开启系统旁路充电（PLC）或触发设备 Profile 的温控上限时无残留交还原厂（电芯过压红线 `FAILSAFE` 锁存除外）。
 
 **Bug反馈**请通过模块诊断页**一键导出诊断包**，优先使用**GitHub Issues**反馈，要求**必须**附带**ZIP诊断包**，尽量用**清晰的语言**描述遇到的问题，次选在原帖评论区留言或私信联系。
 
@@ -96,14 +96,14 @@
 - **`puc_strategy_get_data` kprobe（`ladder_hook`）**：
   - 初始化时以全局符号 `puc2_strategy_register` 为锚点自动解码并定位实际调用的 `puc_strategy_get_data` 实现与结构偏移（支持双向 `ladder_vbat` 热更新，亦保留 `ladder_dup_delta` 手工兜底）。
   - 运行期先校验整张阶梯表的值域与单调性，再在锁内保存原值并将末档 `target_vbat` 调整到 `ladder_vbat`（默认 `4570 mV`）；关闭钩子或 `rmmod` 时按原值写回。原值表满（256 项）或校验异常时 fail-closed 拒写（状态见 `puc_stat`，可用 `ladder_reset=1` 复位）。
-- **WARM 温区运行期改写（`warm_hook`，统一 `44.0 → 49.5°C`）**：
-  - 跨 C14–C17 自动扫描 `oplus_{ufcs,pps}_monitor_work`（辅以 `normal_range` / `init+reset` 多级回退与 `gauge_update_work` / `pps_charge_allow_check`）指纹，经四重连续字段值域校验（保留原厂 `50.0/51.0°C+` `OVER_HIGH` 过温保护）后，将 UFCS/PPS WARM 门槛统一抬至 `49.5°C`，消除 `44.5°C` `SWITCH_TEMP_RANGE` 退出与 `43.0°C` `BATT_TEMP_VOTER` 锁 5V。
+- **WARM 温区运行期改写（`warm_hook`，按设备 Profile）**：
+  - 跨 C14–C17 自动扫描 `oplus_{ufcs,pps}_monitor_work`（辅以 `normal_range` / `init+reset` 多级回退与 `gauge_update_work` / `pps_charge_allow_check`）指纹，经四重连续字段值域校验（保留原厂 `OVER_HIGH` 过温保护）后抬升 UFCS/PPS WARM 门槛；通用机型默认 `49.5°C`，realme GT7 Pro（`RMX5010`）使用 `54.0°C`，消除 `44.5°C` `SWITCH_TEMP_RANGE` 退出与 `43.0°C` `BATT_TEMP_VOTER` 锁 5V。
   - 关闭钩子、高温退回、切协议、拔线或卸载模块时原子写回原值 `440`（状态见 15 列 `warm_stat`）。
 - **UFCS PDO 就绪位超时自愈（`pdo_hook`）**：
   - 加载期跨 C15–C17 零硬编码扫描 `oplus_chg_adsp_ufcs_pdo_set`，定位 `ufcs_power_ready` 与超时返回点 `mov w0, #-1`（`0x12800000`）；仅在 UFCS 接管期启用，拦截因 ADSP 回包竞态导致 `ufcs_power_ready` 永久清 0 的死锁并复位就绪位，配合用户态 UFCS 50 mA 量化去重根治温控微步刷写引发的 `ibat` 冻结撞高压掉 5V（状态见 `pdo_stat`）。
 - **SVOOC AP/ADSP 钩子组（`svooc_ibus_ma` / `svooc_init_cap_ma` / `svooc_full_hook` / `svooc_warm_hook`）**：
-  - AP VOOCPHY 机型（`oplus,voocphy_support = 2/3`）：支持 100 mA 细步进恒压去阶梯（含 PCC 旁路与 LR 校验的从 CP 3A 故障限流）、首帧 `ASK_CURRENT_LEVEL` 解锁与协议层确定性回落、`0x5a -> 0x58` 满充退出拦截、以及 VOOC/VPHY 双层 `44.0 → 49.5°C` WARM 抬升；
-  - 高通 ADSP 机型（`oplus,voocphy_support = 1`）：AP 直控/满充/首帧钩子天然零侵入（`ap_seen=0`），仅由 `svooc_warm_hook` 协同将 AP 侧 VOOC WARM 上限抬至 `49.5°C`（状态见 18 列 `svooc_stat`）。
+  - AP VOOCPHY 机型（`oplus,voocphy_support = 2/3`）：支持 100 mA 细步进恒压去阶梯（含 PCC 旁路与 LR 校验的从 CP 3A 故障限流）、首帧 `ASK_CURRENT_LEVEL` 解锁与协议层确定性回落、`0x5a -> 0x58` 满充退出拦截、以及按设备 Profile 抬升 VOOC/VPHY WARM；
+  - 高通 ADSP 机型（`oplus,voocphy_support = 1`）：AP 直控/满充/首帧钩子天然零侵入（`ap_seen=0`），仅由 `svooc_warm_hook` 协同抬升 AP 侧 VOOC WARM 上限（状态见 18 列 `svooc_stat`）。
 - **保护板电量计温度只读探针（`tfg_stat`）**：
   - 只读挂载 `oplus_mms_gauge_real_temp` 采集保护板 NTC/电量计芯片温度（`ok temp01 seq`），绝不篡改原厂 80.0°C `TFG_VOTER` 硬断红线，供用户态在 `72.0–77.5°C` 提前平滑降流。
 - **并发与符号最小化**：使用内联 `local_irq_save` + `atomic_cmpxchg_acquire` / `atomic_set_release` 自旋锁，日志输出全部移出关中断临界区；调试探针 `ufcs_probe` 默认由 `#ifdef CVCHG_ENABLE_UFCS_PROBE` 编译期剔除。
@@ -115,10 +115,10 @@
 主控默认统一接管 `UFCS(15)`、`SVOOC(14)` 与 `PPS(8)`，`PD(6)`、`DCP(4)` 或无效功率旁路交还原厂：
 
 - **三协议独立功率封顶**：结合 `min(adapter_power, cpa_power)`、11V 单调查表、`ADAPTER_IMAX_VOTER` 与独立封顶 `UFCS_CAP_MAX`（`500..13700`，按机型 DTBO 标定，自动兼容迁移旧键 `CAP_MAX`）、`PPS_CAP_MAX`（`500..6000`，与机型表及低 UFCS 解耦）、`SVOOC_CAP_MAX`（`500..12700`，100 mA 步进），并在 Stage B 强制尊重原厂安全选票（`IBUS_OVER_VOTER`、`IBAT_OVER_VOTER`、`SVOOC_CURR_OCP_VOTER` 等）。
-- **临界阻尼速度型 PI 温控、只读 `T_FG` 与统一 49.5°C 高温退回**：以 30s 滑动窗计算温升速率，采用匹配 $I^2 R$ 的电流缩放速度型 PI 律、非对称稳态死区（`[target-0.4°C, target+0.1°C]` 锁流）、极缓升流（`<= 22 mA/s`）与 Anti-Windup；叠加全协议只读 `T_FG` 软降流（`72.0–77.5°C`）；温度达到 `ENGAGE_MAX_TEMP`（默认 `495` = `49.5°C`）时清空全部强控节点、关闭内核钩子、还原壳温注入并写入 `logs/.ht_hold` 完整交还原厂，回落至 `<= 47.5°C` 恢复。
+- **临界阻尼速度型 PI 温控、只读 `T_FG` 与按 Profile 高温退回**：以 30s 滑动窗计算温升速率，采用匹配 $I^2 R$ 的电流缩放速度型 PI 律、非对称稳态死区（`[target-0.4°C, target+0.1°C]` 锁流）、极缓升流（`<= 22 mA/s`）与 Anti-Windup；叠加全协议只读 `T_FG` 软降流（`72.0–77.5°C`）；温度达到 `ENGAGE_MAX_TEMP`（通用默认 `49.5°C`，GT7 Pro 默认 `54.0°C`）时清空全部强控节点、关闭内核钩子、还原壳温注入并写入 `logs/.ht_hold` 完整交还原厂，回落至对应滞回阈值恢复。
 - **恒压、CP 压差保护、红线锁存与异常恢复**：低端压段在电量计新鲜采样门控与高 SOC 超前限幅下按 `RAMP_COARSE_MA` 粗调爬升；11V 轨主动保持 `CP_HEADROOM` 压差余量并辅以 `HwTripDetector` 硬断收敛；三方 PPS 启用跟流包络、预刹车与慢刷重触发保护；达到 `SOC_CV_ONLY`（`85%`）或 `VBAT_CV_ONLY` 切入只降不升 `CV_ONLY`；`FAILSAFE` 连续 3 有效拍（极端过压零延迟瞬锁）锁存 `CHG_DISABLE=1`，支持低温压降、无流 `calm_ocv` 与高电量 30s 静置交还原厂恢复；单会话连续 2 次锁存自动熔断交还原厂。
 - **按需 `TIMER_RESET`（UFCS 走 `mmi_chg` / AP-SVOOC 走 `VOOC_DISABLE` 软退栈，禁止 PPS）**：采用 20s 滑动窗稳态峰值 + 相对门槛防瞬时尖峰误触发（另保留 180 分钟兜底）；UFCS 隔离 `VOOC_DISABLE=1`，AP-SVOOC 双禁 `UFCS_DISABLE`+`PPS_DISABLE`、闭环等 `charge_type!=14 && vbus<6V` 后重握手，失败立即交还原厂并会话熔断，成功经 40s 恢复/60s 稳态校验防热衰减反复踢断；全协议修复 `renego=0` 宽限期满仍停 5V 的死锁。
-- **内核钩子与门控壳温注入统一收口**：`full_hook` / `ladder_hook` / `pdo_hook` / `svooc_full_hook` 仅在对应协议接管期开启；`warm_hook` / `svooc_warm_hook` 在插电在线、`< 49.5°C`、非 `FAILSAFE`、非满充时按协议门控开启（含 ≥41°C 热插预挂防 44°C 原厂 WARM 拦截）；`shell_back` 壳温注入默认开启并采用滞回温度门控（UFCS/PPS ≥37.0°C 介入 / ≤35.0°C 释放，SVOOC ≥33.0°C 介入 / ≤31.5°C 释放），待机、低温、高温、旁路、拔线、停服或卸载一律清 `0` 还原。
+- **内核钩子与门控壳温注入统一收口**：`full_hook` / `ladder_hook` / `pdo_hook` / `svooc_full_hook` 仅在对应协议接管期开启；`warm_hook` / `svooc_warm_hook` 在插电在线、低于设备 Profile 温区、非 `FAILSAFE`、非满充时按协议门控开启（含 ≥41°C 热插预挂防 44°C 原厂 WARM 拦截）；`shell_back` 壳温注入按设备策略开启并采用滞回温度门控，待机、低温、高温、旁路、拔线、停服或卸载一律清 `0` 还原。
 
 ### 3. 零轮询监听、守护与 WebUI
 

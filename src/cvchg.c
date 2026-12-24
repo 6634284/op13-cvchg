@@ -17,7 +17,7 @@
  *     svooc_full_hook=1 时独立扩展至 VOOC_DISABLE / VOOC_NOT_ALLOW；
  *     绝不误伤 CHG_DISABLE 及 BATT_TEMP/BTB_TEMP/IBAT_OVER 等安全 voter。
  *
- *  C) WARM 温区门槛运行期改写（warm_hook，统一 44.0℃ -> 49.5℃）
+ *  C) WARM 温区门槛运行期改写（warm_hook，按设备 Profile 抬升 44.0℃）
  *     跨 C14~C17 动态扫描 oplus_ufcs_monitor_work / oplus_pps_monitor_work 中的 ±1.0℃ 滞回
  *     指纹（辅以 normal_range / init+reset 回退及 gauge_update_work / pps_charge_allow_check
  *     覆盖 5V 冷插电重入检查），定位堆上 default_*_normal_high_temp 与 *_normal_high_temp；
@@ -37,7 +37,7 @@
  *  E) SVOOC AP/ADSP 钩子组（svooc_ibus_ma / svooc_init_cap_ma / svooc_full_hook / svooc_warm_hook）
  *     AP VOOCPHY 机型支持 100mA 细步进去阶梯直控（含 PCC 旁路与副 CP 3A 故障限流）、首帧
  *     ASK_CURRENT_LEVEL 解锁、0x5a->0x58 满充退出拦截及 VOOC/VPHY 双层 44.0->49.5℃ WARM 抬升；
- *     高通 ADSP 机型 AP 直控钩子零侵入（ap_seen=0），协同启用 svooc_warm_hook 49.5℃ 温区。
+ *     高通 ADSP 机型 AP 直控钩子零侵入（ap_seen=0），协同启用设备 Profile 温区。
  *
  *  F) 保护板电量计温度只读探针（tfg_stat）
  *     只读挂载 oplus_mms_gauge_real_temp 输出 ok temp01 seq，供用户态在 72.0–77.5℃ 提前平滑
@@ -130,7 +130,7 @@ MODULE_PARM_DESC(ko_abi, "read: monotonic kernel hook ABI version for stale-ko h
  * fail-safe：
  *   - 默认 full_hook=0，仅由用户态 bin/cvchg 在 ENGAGE 接管期显式置 1；
  *   - 若指针不合法（NULL / 非内核空间 / ERR_PTR），只累加 full_seen、不修改任何寄存器；
- *   - 真正的电压收口与温度保护由用户态 bin/cvchg 负责（FAILSAFE 及 FULL_HOOK_MAX_TEMP 默认 49.5℃、
+ *   - 真正的电压收口与温度保护由用户态 bin/cvchg 负责（FAILSAFE 及 FULL_HOOK_MAX_TEMP 默认按设备 Profile、
  *     切协议/释放/退出时均立即将 full_hook 置 0 交还内核）。
  * ==========================================================================*/
 static bool full_hook;
@@ -989,7 +989,7 @@ module_param_cb(puc_stat, &puc_stat_ops, NULL, 0444);
 MODULE_PARM_DESC(puc_stat, "read: calls patched kprobe_ok poisoned ladder_src desc_off skipped skip_reason");
 
 /* ============================================================================
- * 钩子 C：WARM 温区门槛运行期可逆改写（warm_hook，统一 44.0℃ -> 49.5℃）
+ * 钩子 C：WARM 温区门槛运行期可逆改写（warm_hook，按设备 Profile 抬升 44.0℃）
  *
  * 背景（反汇编 C14~C17 多代 oplus_chg_v2.ko 确认）：
  *   - UFCS / PPS 的 44.5℃ 触发 SWITCH_TEMP_RANGE(0x13)、44.5℃ 进入 WARM(0x11) 投
@@ -1000,7 +1000,7 @@ MODULE_PARM_DESC(puc_stat, "read: calls patched kprobe_ok poisoned ladder_src de
  *   - oplus_chg_v2.ko 在 vendor_dlkm 极早期即完成 probe()，运行期不再调用 OF 读取函数，
  *     因此无法在用户态启动后靠 kretprobe(of_property_read_variable_u32_array) 拦截；
  *     改为运行期直接定位并改写堆上该对字段，同时保留 50.0/51.0℃+ 原厂过温强杀，且支持
- *     warm_hook=0 / 高温 49.5℃ 交还 / rmmod 时持锁原子写回原值 440（零残留）。
+ *     warm_hook=0 / 高温达到设备上限交还 / rmmod 时持锁原子写回原值 440（零残留）。
  *
  * 跨版本零硬编码自定位（全代高通/天玑固件静态验证零误判）：
  *   1) 对 oplus_{ufcs,pps}_monitor_work 扫至下一个 paciasp/pacibsp（上限 6144 指令，
@@ -1014,7 +1014,7 @@ MODULE_PARM_DESC(puc_stat, "read: calls patched kprobe_ok poisoned ladder_src de
  *      - PPS ：oplus_pps_charge_allow_check（重入前执行）中 ldr+sub #10 最大偏移；
  *      用同一 delta 推出 def_off，与 monitor_work 共享同一个协议槽位（指向同一堆地址）。
  * ==========================================================================*/
-#define WARM_TARGET_TEMP      495	/* 全机型/全协议统一 49.5℃ 安全上限（保留原厂 500/510/530 OVER_HIGH 红线，同时保证 35.0℃ 壳温注入满足 |ΔT|<=14.9℃）*/
+#define WARM_TARGET_TEMP_DEFAULT 495	/* 默认 49.5℃；用户态按设备 Profile 写入运行期目标 */
 #define WARM_SCAN_MAX_INSNS   6144	/* 0x6000B，覆盖高通/天玑 C14~C17 超长 monitor_work（实测最高 4961 条）*/
 #define WARM_SUB10_MAX_INSNS  256	/* 0x400B，覆盖 gauge_update / allow_check */
 #define WARM_MAX_CANDS        16
@@ -1061,7 +1061,18 @@ static const struct kernel_param_ops warm_hook_ops = {
 	.get = warm_hook_get,
 };
 module_param_cb(warm_hook, &warm_hook_ops, &warm_hook, 0644);
-MODULE_PARM_DESC(warm_hook, "1 = raise UFCS/PPS WARM threshold 44.0->49.5C; 0 = restore (default 0)");
+MODULE_PARM_DESC(warm_hook, "1 = raise UFCS/PPS WARM threshold per warm_target_temp; 0 = restore (default 0)");
+
+static int warm_target_temp = WARM_TARGET_TEMP_DEFAULT;
+module_param(warm_target_temp, int, 0644);
+MODULE_PARM_DESC(warm_target_temp, "WARM hook target in 0.1C units (device policy, default 495)");
+
+static inline s32 warm_target_for_over_high(s32 over_high)
+{
+	s32 target = clamp(READ_ONCE(warm_target_temp), 450, 550);
+
+	return over_high > target ? target : over_high - 5;
+}
 
 static bool warm_debug;
 module_param(warm_debug, bool, 0644);
@@ -1679,8 +1690,8 @@ static int warm_apply_slot_locked(struct warm_slot *s, unsigned long def_a,
 		v_nh  = (s32)puc_rd_u32((const void *)nh_a);
 		v_hi  = (s32)puc_rd_u32((const void *)hi_a);
 		v_def = (s32)puc_rd_u32((const void *)def_a);
-		/* 全机型/全协议统一写 495(49.5℃)，保留原厂 500/510/530 OVER_HIGH 过温强杀红线 */
-		tgt = (v_hi > WARM_TARGET_TEMP) ? WARM_TARGET_TEMP : (v_hi - 5);
+		/* 按设备策略写入目标，始终保留原厂 OVER_HIGH 前 0.5℃ 的独立保护 */
+		tgt = warm_target_for_over_high(v_hi);
 
 		/* 四重连续字段指纹校验（fail-closed）：
 		 *  - normal_low_temp   ∈ [250, 420] (实机 350，兼容跳过 -22 未启用子温区)
@@ -1785,7 +1796,7 @@ static void warm_handle_gated(int slot_idx, unsigned long base, int nh_off, int 
 {
 	struct warm_slot *s = &warm_slots[slot_idx];
 	unsigned long def_a, nh_a, hi_a, flags;
-	s32 v_lo = 0, v_hi = 0, v_def = 0, v_tgt = WARM_TARGET_TEMP;
+	s32 v_lo = 0, v_hi = 0, v_def = 0, v_tgt = WARM_TARGET_TEMP_DEFAULT;
 	int rc = 0;
 
 	if (!READ_ONCE(*gate_var) || !kaddr_valid(base) || (base & 7))
@@ -2519,7 +2530,7 @@ static void __init pdo_init_hook(void)
  * 适用范围：搭载 AP 侧内核 VOOCPHY（oplus,voocphy_support = 2/3，覆盖 ColorOS 14–17 / Linux 6.1–6.18）。
  * 高通 ADSP VOOCPHY（voocphy_support = 1）运行期不调用 oplus_voocphy_set_fastchg_current，
  * ap_seen 恒为 0，AP 电流直控/满充/首帧解锁钩子天然零侵入；ADSP 机型仅由用户态 ADSP_VOOC_ASSIST
- * 协同启用 svooc_warm_hook (49.5℃) 与 VOOC_CURR 闭环温控。
+ * 协同启用 svooc_warm_hook（按设备 Profile）与 VOOC_CURR 闭环温控。
  *
  * 四个独立可逆参数（全部默认 0，卸载/关闭原子还原，零新增 GKI 符号）：
  *   1) svooc_ibus_ma (0 或 300..12700 mA IBUS)：
@@ -2541,7 +2552,7 @@ static void __init pdo_init_hook(void)
  *   4) svooc_warm_hook (bool)：
  *      复用 WARM_SLOT_VOOC（oplus_vooc_check_temp_range / get_temp_range / is_allow_fast_chg）与
  *      WARM_SLOT_VPHY（oplus_voocphy_check_fastchg_real_allow + svooc_curr_pre 运行期协同捕获，
- *      兜底 C14 无 query_temp_range 与 C15–C17 冷插电首帧竞态），双层将 440 -> 495 (49.5℃)，
+ *      兜底 C14 无 query_temp_range 与 C15–C17 冷插电首帧竞态），双层按设备 Profile 抬升 WARM，
  *      关闭/卸载原子还原两槽。
  * ==========================================================================*/
 
@@ -2709,7 +2720,7 @@ static const struct kernel_param_ops svooc_warm_hook_ops = {
 	.get = svooc_warm_hook_get,
 };
 module_param_cb(svooc_warm_hook, &svooc_warm_hook_ops, &svooc_warm_hook, 0644);
-MODULE_PARM_DESC(svooc_warm_hook, "1 = raise SVOOC WARM threshold 44.0->49.5C (vooc+voocphy); 0 = restore (default 0)");
+MODULE_PARM_DESC(svooc_warm_hook, "1 = raise SVOOC WARM threshold per warm_target_temp; 0 = restore (default 0)");
 
 /* 兼容 ColorOS 14/15（3-load：max/ap/temp）、ColorOS 16/17（4-load：max/ap/fcl/temp + pcc/pcc_en）
  * 与 ColorOS 16.0.10.600（5-load：Clang 将 batt_spec_curr = off_max + 4 提前加载至 store_idx 之前） */
@@ -3963,7 +3974,7 @@ puc_skip:;
 		pr_warn("cvchg: register_kprobe(vote) -> %d (full_hook 不可用)\n", ret);
 	}
 
-	/* 钩子 C：WARM 温区 44.0->49.5℃ 运行期可逆改写（UFCS + PPS） */
+	/* 钩子 C：WARM 温区按设备 Profile 运行期可逆改写（UFCS + PPS） */
 	warm_init_hooks();
 
 	/* 钩子 D：UFCS ADSP ufcs_power_ready 超时死锁自愈 */
@@ -4090,4 +4101,4 @@ static void __exit cvchg_exit(void)
 module_init(cvchg_init);
 module_exit(cvchg_exit);
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("Oplus CV charge helper: UFCS/PPS/SVOOC un-stepping + full-vote block + WARM 49.5C rewrite + UFCS PDO recovery + readonly T_FG");
+MODULE_DESCRIPTION("Oplus CV charge helper: UFCS/PPS/SVOOC un-stepping + full-vote block + device-profile WARM rewrite + UFCS PDO recovery + readonly T_FG");

@@ -1719,7 +1719,22 @@ fn test_device_policy_invariants_and_lookup_boundaries() {
         assert_eq!(pol.fv_default, CellMv(p.fv_default_mv));
         assert_eq!(pol.pps_no_ladder_clamp, CellMv(p.pps_no_ladder_clamp_mv));
         assert_eq!(pol.ufcs_no_ladder_clamp, CellMv(p.ufcs_no_ladder_clamp_mv));
-        if mt6993_500.contains(&p.model) {
+        if p.model == "RMX5010" {
+            assert_eq!(pol.over_high_temp, Temp01C(550), "model={}", p.model);
+            assert_eq!(pol.warm_target_temp, Temp01C(540), "model={}", p.model);
+            assert_eq!(
+                pol.default_engage_max_temp_01c(),
+                Temp01C(540),
+                "model={}",
+                p.model
+            );
+            assert_eq!(
+                pol.default_engage_resume_temp_01c(),
+                Temp01C(520),
+                "model={}",
+                p.model
+            );
+        } else if mt6993_500.contains(&p.model) {
             assert_eq!(pol.over_high_temp, Temp01C(500), "model={}", p.model);
             assert_eq!(pol.warm_target_temp, Temp01C(495), "model={}", p.model);
             assert_eq!(
@@ -1775,6 +1790,26 @@ fn test_device_policy_invariants_and_lookup_boundaries() {
     assert_eq!(pol_unk.pps_setpoint, CellMv(4440));
     assert_eq!(pol_unk.pps_no_ladder_clamp, CellMv(4430));
     assert!(pol_unk.is_valid_voltage_hierarchy());
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_gt7_pro_defaults_are_device_scoped() {
+    let (base, env) = make_temp_env("gt7_defaults");
+    fs::write(env.device_model_cache_file(), "RMX5010\n").unwrap();
+    let policy = DevicePolicy::resolve(&env, 0);
+    let cfg = Config::default_for(&policy);
+    assert!(policy.is_gt7_pro());
+    assert_eq!(policy.ufcs_cap_max, BusMa(9100));
+    assert_eq!(cfg.thermal_target, 530);
+    assert_eq!(cfg.engage_max_temp, 540);
+    assert_eq!(cfg.engage_resume_temp, 520);
+    assert_eq!(cfg.vbat_cv_only, 4495);
+    assert_eq!(cfg.ufcs_cap_max, 9100);
+    assert_eq!(cfg.shell_temp_inject, 0);
+    assert!(render_default_conf_for_policy(&policy).contains("THERMAL_TARGET=530"));
+    assert!(render_default_conf_for_policy(&policy).contains("ENGAGE_MAX_TEMP=540"));
+    assert!(render_default_conf_for_policy(&policy).contains("VBAT_CV_ONLY=4495"));
     let _ = fs::remove_dir_all(&base);
 }
 

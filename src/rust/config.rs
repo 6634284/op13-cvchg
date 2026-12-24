@@ -8,7 +8,7 @@ use std::fs;
 #[cfg(test)]
 use std::path::Path;
 
-use crate::device::{DevicePolicy, MAX_SAFE_TEMP_01C};
+use crate::device::DevicePolicy;
 use crate::sys::{
     parse_u64_strict, write_atomic, DirLock, SysEnv, PPS_CAP_MAX_LIMIT, SVOOC_CAP_MAX_LIMIT,
     UFCS_CAP_MAX_LIMIT,
@@ -33,9 +33,9 @@ pub struct Config {
     pub vooc_enable: u8,
     pub pps_enable: u8,
     /// SVOOC(14) acceleration switch (default 1 = integrated; hidden conf override 0 = stock bypass):
-    /// - AP VOOCPHY devices: un-stepping + 100mA CC/CV + 49.5°C WARM + thermal PI + shell inject.
+    /// - AP VOOCPHY devices: un-stepping + 100mA CC/CV + profile WARM + thermal PI + shell inject.
     /// - Qualcomm ADSP devices: AP-side `VOOC_CURR` thermal PI (anti-windup, non-increasing at SOC>=76%)
-    ///   + `T_FG` guard + `COOL_DOWN=0` + `svooc_warm_hook` 49.5°C + shell inject (preserves ADSP native voltage curve).
+    ///   + `T_FG` guard + `COOL_DOWN=0` + profile `svooc_warm_hook` + shell inject (preserves ADSP native voltage curve).
     pub svooc_cv_enable: u8,
     pub ufcs_cap_max: i64,
     pub pps_cap_max: i64,
@@ -94,10 +94,11 @@ impl Config {
             .unwrap_or(1);
         let engage_max = policy.default_engage_max_temp_01c().0;
         let engage_resume = policy.default_engage_resume_temp_01c().0;
+        let gt7_pro = policy.is_gt7_pro();
         Self {
-            thermal_target: 450,
+            thermal_target: if gt7_pro { 530 } else { 450 },
             derate_floor_ma: 910,
-            shell_temp_inject: 1,
+            shell_temp_inject: if gt7_pro { 0 } else { 1 },
             shell_temp_inject_val: 360,
             bypass_force_buck: 0,
             engage_max_temp: engage_max,
@@ -106,11 +107,11 @@ impl Config {
             vooc_enable: 1,
             pps_enable: 1,
             svooc_cv_enable: 1,
-            ufcs_cap_max: policy.ufcs_cap_max.0,
+            ufcs_cap_max: if gt7_pro { 9100 } else { policy.ufcs_cap_max.0 },
             pps_cap_max: policy.pps_cap_max.0,
             svooc_cap_max: policy.svooc_cap_max().0,
             soc_cv_only: 85,
-            vbat_cv_only: policy.setpoint.0,
+            vbat_cv_only: if gt7_pro { 4495 } else { policy.setpoint.0 },
             setpoint: policy.setpoint.0,
             pps_setpoint: policy.pps_setpoint.0,
             volt_max: policy.volt_max.0,
@@ -299,12 +300,12 @@ impl Config {
     /// Policy-driven fallback clamping for hand-edited or migrated `cvchg.conf`.
     /// Clamps missing/out-of-range values to `policy` (never hardcodes OP13 4560 mV / 4480 mV / 500).
     pub fn sanitize_for(&mut self, policy: &DevicePolicy) {
-        let max_engage_t = MAX_SAFE_TEMP_01C;
+        let max_engage_t = policy.max_control_temp_01c();
         let max_cap = policy.ufcs_cap_max.0;
         let max_pps_cap = policy.pps_cap_max.0;
 
         if !(300..=max_engage_t).contains(&self.thermal_target) {
-            self.thermal_target = 450;
+            self.thermal_target = if policy.is_gt7_pro() { 530 } else { 450 };
         }
         if !(300..=2000).contains(&self.derate_floor_ma) {
             self.derate_floor_ma = 910;
@@ -319,7 +320,7 @@ impl Config {
             self.bypass_force_buck = 0;
         }
         if self.engage_max_temp > max_engage_t || self.engage_max_temp < 350 {
-            self.engage_max_temp = max_engage_t;
+            self.engage_max_temp = policy.default_engage_max_temp_01c().0;
         }
         if self.engage_resume_temp < 300 || self.engage_resume_temp >= self.engage_max_temp {
             self.engage_resume_temp = (self.engage_max_temp - 20).max(300);
@@ -376,7 +377,7 @@ impl Config {
             self.ladder_mv_margin = 15;
         }
         if !(300..=max_engage_t).contains(&self.full_hook_max_temp) {
-            self.full_hook_max_temp = max_engage_t;
+            self.full_hook_max_temp = policy.default_engage_max_temp_01c().0;
         }
         if !(0..=2000).contains(&self.ramp_coarse_ma) {
             self.ramp_coarse_ma = 500;
@@ -476,7 +477,7 @@ impl Config {
                 detail: detail.to_string(),
             })
         };
-        let max_engage_t = MAX_SAFE_TEMP_01C;
+        let max_engage_t = policy.max_control_temp_01c();
         let pps_val_max = Self::pps_no_ladder_validate_max(policy);
 
         if self.ufcs_enable > 1 {
@@ -959,7 +960,7 @@ pub fn render_default_conf_for_policy(policy: &DevicePolicy) -> String {
     format!(
         "# cvchg 配置（{} / {} / profile={} / 标定 FV={}mV — Rust 统一多机型恒压充电控制器）\n\
          # 说明：默认统一接管 UFCS(15)、SVOOC(14) 与 PPS(8) 快充加速与闭环温控：\n\
-         #       AP VOOCPHY 机型支持 SVOOC 去阶梯 100mA 恒压；高通 ADSP 机型支持 VOOC_CURR 温控+49.5°C 温区+T_FG 保护。\n\
+         #       AP VOOCPHY 机型支持 SVOOC 去阶梯 100mA 恒压；高通 ADSP 机型支持 VOOC_CURR 温控+机型温区+T_FG 保护。\n\
          # 修改后通常 1~2s 热重载生效（通过 WebUI 保存自动同步）；\n\
          # 协议开关（UFCS_ENABLE / VOOC_ENABLE / PPS_ENABLE）切换后需物理重新拔插充电器生效，三者不可全关。\n\
          \n\

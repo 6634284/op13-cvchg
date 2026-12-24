@@ -16,9 +16,9 @@ use crate::sys::{
 };
 use crate::units::{BusMa, CellMv, CellSeries, Temp01C};
 
-/// Unified safe temperature ceiling across all devices & protocols (UFCS / PPS / AP-SVOOC / ADSP-SVOOC):
-/// `495` = 49.5°C — stays below 50.0°C stock `OVER_HIGH` (MT6993 & SVOOC `vooc_high_temp`) and keeps
-/// `35.0°C` shell_back injection strictly inside the kernel `|ΔT| <= 14.9°C` check (`49.5 - 35.0 = 14.5`).
+/// Default safe temperature ceiling across devices & protocols (UFCS / PPS / AP-SVOOC / ADSP-SVOOC):
+/// `495` = 49.5°C — stays below 50.0°C stock `OVER_HIGH` and keeps `35.0°C` shell_back injection
+/// strictly inside the kernel `|ΔT| <= 14.9°C` check. Device profiles may raise this when calibrated.
 pub const MAX_SAFE_TEMP_01C: i64 = 495;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -221,8 +221,11 @@ pub struct DeviceProfile {
 }
 
 impl DeviceProfile {
-    /// Unified kernel `warm_hook` target temperature (mirrors `cvchg.c`: capped at `495` = 49.5°C).
-    pub const fn warm_target_temp_01c(&self) -> i64 {
+    /// Unified kernel `warm_hook` target temperature.
+    pub fn warm_target_temp_01c(&self) -> i64 {
+        if self.model == "RMX5010" {
+            return 540;
+        }
         let cap = self.over_high_temp_01c - 5;
         if cap < MAX_SAFE_TEMP_01C {
             cap
@@ -309,7 +312,7 @@ pub const BUILTIN_PROFILES: &[DeviceProfile] = &[
     dev_profile!("PKH120",  "OPPO Find N5 Sat",        SocVendor::Qcom, 2, fv: 4520, sp: 4520, pps_sp: 4510, pps_clamp: 4500, vmax: 4525, hred: 4530, fs: 4540, ufcs_cap: 3000,  pps_cap: 5000, vooc_w: 80,  cal: true),
     dev_profile!("OPD2409", "OPPO Pad 4 Pro",          SocVendor::Qcom, 1, fv: 4485, sp: 4485, pps_sp: 4475, pps_clamp: 4450, vmax: 4490, hred: 4495, fs: 4505, ufcs_cap: 4000,  pps_cap: 5000, vooc_w: 67,  cal: true),
     dev_profile!("OPD2413", "OnePlus Pad 2 Pro",       SocVendor::Qcom, 1, fv: 4485, sp: 4485, pps_sp: 4475, pps_clamp: 4450, vmax: 4490, hred: 4495, fs: 4505, ufcs_cap: 4000,  pps_cap: 5000, vooc_w: 67,  cal: true),
-    dev_profile!("RMX5010", "realme GT7 Pro",          SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, ufcs_cap: 10900, pps_cap: 5000, vooc_w: 120, cal: true),
+    dev_profile!("RMX5010", "realme GT7 Pro",          SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, ufcs_cap: 9100,  pps_cap: 5000, vooc_w: 120, over_high: 550, cal: true),
     dev_profile!("RMX5090", "realme GT7 Pro Racing",   SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, ufcs_cap: 10900, pps_cap: 5000, vooc_w: 120, cal: true),
     dev_profile!("RMX6699", "realme GT8",              SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, ufcs_cap: 9100,  pps_cap: 5000, vooc_w: 100, cal: true),
 
@@ -470,6 +473,18 @@ impl DevicePolicy {
         Self::from_profile(&BUILTIN_PROFILES[0], "6.6-android15-8-4k")
     }
 
+    pub fn is_gt7_pro(&self) -> bool {
+        self.model == "RMX5010" || self.model.starts_with("RMX5010-")
+    }
+
+    pub const fn max_control_temp_01c(&self) -> i64 {
+        if self.warm_target_temp.0 > MAX_SAFE_TEMP_01C {
+            self.warm_target_temp.0
+        } else {
+            MAX_SAFE_TEMP_01C
+        }
+    }
+
     /// Resolve active device policy from profile registry, DT `oplus,batt_num`, factory FV & sysfs,
     /// respecting optional `cell_series_override` (1 or 2; 0 = auto).
     pub fn resolve(env: &SysEnv, cell_series_override: u8) -> Self {
@@ -576,13 +591,9 @@ impl DevicePolicy {
         }
     }
 
-    /// Default userspace high-temp handover threshold (unified `495` = 49.5°C across all devices/protocols).
+    /// Default userspace high-temp handover threshold derived from the device WARM policy.
     pub const fn default_engage_max_temp_01c(&self) -> Temp01C {
-        if self.warm_target_temp.0 < MAX_SAFE_TEMP_01C {
-            self.warm_target_temp
-        } else {
-            Temp01C(MAX_SAFE_TEMP_01C)
-        }
+        self.warm_target_temp
     }
 
     /// Default userspace high-temp resume threshold (2.0°C hysteresis below engage max).

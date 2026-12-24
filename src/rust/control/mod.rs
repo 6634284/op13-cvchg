@@ -307,6 +307,7 @@ struct HwReconciler {
     shell_inject_val: Option<i64>,
     ladder_mv_last: i64,
     ladder_fail_logged: bool,
+    warm_target_last: i64,
 }
 
 impl HwReconciler {
@@ -406,6 +407,18 @@ impl HwReconciler {
             self.ladder_on = false;
         }
 
+        let warm_target_path = env.cvchg_param_dir.join("warm_target_temp");
+        if warm_target_path.exists() {
+            let warm_target = engine.policy.warm_target_temp.0;
+            if self.warm_target_last != warm_target
+                || read_num_val(&warm_target_path) != warm_target
+            {
+                if cv_set(env, "warm_target_temp", &warm_target.to_string()) {
+                    self.warm_target_last = warm_target;
+                    log_line(&format!("WARM_TARGET_TEMP={}", warm_target));
+                }
+            }
+        }
         sync_bool_hook(env, "warm_hook", h.warm, &mut self.warm_on, "WARM_HOOK");
         sync_bool_hook(env, "pdo_hook", h.pdo, &mut self.pdo_on, "PDO_HOOK");
         sync_bool_hook(

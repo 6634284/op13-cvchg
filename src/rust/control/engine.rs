@@ -436,6 +436,8 @@ pub const SHELL_GATE_ON_01C: i64 = 370;
 pub const SHELL_GATE_OFF_01C: i64 = 350;
 pub const SHELL_GATE_SVOOC_ON_01C: i64 = 330;
 pub const SHELL_GATE_SVOOC_OFF_01C: i64 = 315;
+const GT7_BUS_DROP_COOLDOWN_MS: u64 = 15_000;
+const GT7_BUS_DROP_STABLE_HITS: i64 = 3;
 
 /// Plug-in session memory surviving across `Active -> Hold/Idle -> Active`.
 #[derive(Clone, Debug, Default)]
@@ -448,6 +450,8 @@ pub struct SessionMemory {
     pub last_drop_ms: u64,
     pub drop_soc_ref: i64,
     pub drop_temp_ref: i64,
+    pub bus_drop_cooldown_until_ms: u64,
+    pub bus_drop_stable_hits: i64,
     pub timer_reset_count: i64,
     /// Session latch disabling SVOOC `VOOC_DISABLE` Timer Reset after a failed reset or relapse.
     pub svooc_tr_latched: bool,
@@ -919,9 +923,11 @@ impl ControlEngine {
 
         let gates = self.hook_gates(tb, cvchg_loaded, svooc_stat, svooc_hard_stopped);
         let ladder_dead = self.active().is_some_and(|a| a.ladder_dead);
+        let cv_only = self.active().is_some_and(|a| a.cv_stage.is_cv_only());
         let want_ladder = allow_ufcs_pps
             && cvchg_loaded
             && self.cfg.ladder_hook_enable == 1
+            && !(self.policy.is_gt7_pro() && cv_only)
             && !ladder_dead
             && need_ladder_hook(self.eff.setpoint_mv(), &self.policy, self.batt.charge_type);
 
@@ -969,7 +975,9 @@ impl ControlEngine {
                 ladder: want_ladder,
                 ladder_mv: self.eff.ladder_mv,
                 warm: gates.warm,
-                pdo: allow_ufcs_pps && self.batt.charge_type == 15,
+                pdo: allow_ufcs_pps
+                    && self.batt.charge_type == 15
+                    && !(self.policy.is_gt7_pro() && cv_only),
                 svooc_full: allow_svooc && self.cfg.full_hook_enable == 1,
                 svooc_warm: gates.svooc_warm,
                 svooc_init_cap_ma,
@@ -1045,6 +1053,8 @@ impl ControlEngine {
             self.session.thermal.clear_all();
             self.session.tfg_guard.reset();
             self.session.dropped_to_5v = false;
+            self.session.bus_drop_cooldown_until_ms = 0;
+            self.session.bus_drop_stable_hits = 0;
         }
     }
 
@@ -2202,6 +2212,18 @@ impl ControlEngine {
         if !self.v_high_ok() {
             return Some(self.finish_tick(obs, std::mem::take(ev), 2000, false));
         }
+        if self.policy.is_gt7_pro() && self.session.bus_drop_cooldown_until_ms > 0 {
+            if now < self.session.bus_drop_cooldown_until_ms {
+                return Some(self.finish_tick(obs, std::mem::take(ev), 1000, false));
+            }
+            self.session.bus_drop_stable_hits += 1;
+            if self.session.bus_drop_stable_hits < GT7_BUS_DROP_STABLE_HITS {
+                return Some(self.finish_tick(obs, std::mem::take(ev), 1000, false));
+            }
+            Self::log(ev, format!("BUS_DROP_COOLDOWN complete vbus={}", self.batt.wired_vbus_mv));
+            self.session.bus_drop_cooldown_until_ms = 0;
+            self.session.bus_drop_stable_hits = 0;
+        }
         if self.session.drop_count > 0 && self.session.drop_count >= self.cfg.max_reengage {
             if !matches!(self.phase, ChargePhase::Hold(HoldState::DropLatched)) {
                 Self::log(ev, format!("drop limit reached {} >= {}, no engage", self.session.drop_count, self.cfg.max_reengage));
@@ -2717,6 +2739,10 @@ impl ControlEngine {
         self.session.last_drop_ms = now;
         self.session.drop_soc_ref = self.batt.ui_soc;
         self.session.drop_temp_ref = self.batt.batt_temp;
+        if self.policy.is_gt7_pro() {
+            self.session.bus_drop_cooldown_until_ms = now.saturating_add(GT7_BUS_DROP_COOLDOWN_MS);
+            self.session.bus_drop_stable_hits = 0;
+        }
         Self::log(
             ev,
             format!(
