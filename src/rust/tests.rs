@@ -4097,13 +4097,18 @@ fn test_dtbo_ufcs_cap_calibration_platform_gate_svooc_warn_and_idle_target_clear
             low_ufcs_count += 1;
         }
     }
-    assert_eq!(low_ufcs_count, 18, "expected 18 SKUs with UFCS < SVOOC");
+    assert_eq!(low_ufcs_count, 17, "expected 17 SKUs with UFCS < SVOOC");
 
     // Spot-check representative models
     let op13 = lookup_profile("PJZ110").unwrap();
     assert_eq!((op13.ufcs_cap_max_ma, op13.vooc_max_w), (9100, 100));
     let op15 = lookup_profile("PLK110").unwrap();
     assert_eq!((op15.ufcs_cap_max_ma, op15.vooc_max_w), (10900, 120));
+    let gt7 = lookup_profile("RMX5010").unwrap();
+    assert_eq!((gt7.ufcs_cap_max_ma, gt7.vooc_max_w), (10900, 120));
+    let gt7_policy = DevicePolicy::from_profile(gt7, "6.6-android15-8-4k");
+    assert_eq!(gt7_policy.ufcs_max_w(), 120);
+    assert!(!gt7_policy.ufcs_below_svooc());
     let op12 = lookup_profile("PJD110").unwrap();
     assert_eq!((op12.ufcs_cap_max_ma, op12.vooc_max_w), (3000, 100));
     let fx8 = lookup_profile("PKB110").unwrap();
