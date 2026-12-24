@@ -1337,6 +1337,15 @@ impl Controller {
         self.last_state_line.clear();
     }
 
+    /// Per-tick housekeeping invoked at the top of `run_loop()`: hot-reloads changed config,
+    /// then retries any protocol-disable nodes left pending after a transient restore failure.
+    pub(crate) fn run_tick_housekeeping(&mut self) {
+        self.reload_conf_if_changed();
+        if !self.temp_disabled_nodes.is_empty() {
+            let _ = self.restore_temp_proto_disable();
+        }
+    }
+
     fn run_loop(&mut self) -> i32 {
         if !self.check_nodes() {
             log_line("NODE_CHECK failed -> exit");
@@ -1368,7 +1377,7 @@ impl Controller {
         self.write_state_file();
 
         while !STOP_REQUESTED.load(Ordering::Relaxed) {
-            self.reload_conf_if_changed();
+            self.run_tick_housekeeping();
             let obs = self.sample_tick_obs();
             let out = self.engine.step_tick(&obs);
             let (exit_code, sleep_ms) = (out.exit_code, out.sleep_ms);

@@ -7332,8 +7332,8 @@ fn test_svooc_tr_audit_fixes_restore_retry_pre_ap_seen_and_self_limits() {
     assert_eq!(ctl_r.temp_disabled_nodes.len(), 3, "all 3 nodes must be retained for retry");
     fs::remove_dir(&ufcs_fa).unwrap();
     fs::write(&ufcs_fa, ufcs_orig).unwrap();
-    assert!(ctl_r.restore_temp_proto_disable(), "retry must succeed once node is writable");
-    assert!(ctl_r.temp_disabled_nodes.is_empty());
+    ctl_r.run_tick_housekeeping();
+    assert!(ctl_r.temp_disabled_nodes.is_empty(), "run_loop housekeeping must retry and clear retained nodes");
     assert_eq!(read_trimmed(&env.vot_dir.join("VOOC_DISABLE/force_active")).as_deref(), Some("0"));
     assert_eq!(read_trimmed(&env.vot_dir.join("UFCS_DISABLE/force_active")).as_deref(), Some("0"));
     assert_eq!(read_trimmed(&env.vot_dir.join("PPS_DISABLE/force_active")).as_deref(), Some("0"));
@@ -7352,8 +7352,8 @@ fn test_svooc_tr_audit_fixes_restore_retry_pre_ap_seen_and_self_limits() {
     assert_eq!(read_trimmed(&env.vot_dir.join("VOOC_DISABLE/force_active")).as_deref(), Some("0"));
     fs::remove_dir(&pps_fa).unwrap();
     fs::write(&pps_fa, pps_orig).unwrap();
-    assert!(ctl_r.restore_temp_proto_disable());
-    assert!(ctl_r.temp_disabled_nodes.is_empty());
+    ctl_r.run_tick_housekeeping();
+    assert!(ctl_r.temp_disabled_nodes.is_empty(), "run_loop housekeeping must also retry HT-hold restores");
     assert_eq!(read_trimmed(&env.vot_dir.join("PPS_DISABLE/force_active")).as_deref(), Some("0"));
     ctl_r.engine.phase = ChargePhase::Idle;
 
@@ -7488,16 +7488,60 @@ fn test_svooc_tr_audit_fixes_restore_retry_pre_ap_seen_and_self_limits() {
     assert!(ctl_v.engine.session.svooc_tr_verify.is_none());
     assert!(!ctl_v.engine.session.svooc_tr_latched);
 
-    // 5c: same-tick CP_HEADROOM cut inside commit_cut_decision cancels without latching
-    ctl_v.engine.session.svooc_tr_verify = Some(SvoocTrVerify::new(BusMa(9000), 34_000));
+    // 5c: same-tick ordering inversion — CP_HEADROOM on the 3rd relapse tick (ibat=7200 < req=8100)
+    //     must cancel SvoocTrVerify before SvoocTrVerify::step() can latch `relapse_under_60s`.
+    let mut v_rel2 = SvoocTrVerify::new(BusMa(9000), 30_000);
+    v_rel2.recovered_at_ms = Some(30_000);
+    v_rel2.relapse_hits = 2;
+    ctl_v.engine.session.svooc_tr_verify = Some(v_rel2);
     ctl_v.engine.active_mut().unwrap().target = BusMa(8500);
-    let out_cp = ctl_v.engine.step_tick(&mk_sv(35_000, 9900, 8200, 4400));
+    ctl_v.engine.active_mut().unwrap().pid.last_vbus_cut_ms = 0;
+    let out_cp = ctl_v.engine.step_tick(&mk_sv(35_000, 9900, 7200, 4400));
     assert!(
         out_cp.events.iter().any(|e| matches!(e, TickEvent::Log(m) if m.contains("SVOOC_TR_VERIFY cancelled (cut=CP_HEADROOM"))),
-        "CP_HEADROOM cut must cancel SvoocTrVerify on the same tick"
+        "CP_HEADROOM cut must cancel SvoocTrVerify on the same tick even on 3rd relapse hit"
     );
     assert!(ctl_v.engine.session.svooc_tr_verify.is_none());
     assert!(!ctl_v.engine.session.svooc_tr_latched);
+
+    // 5d: PID raise limiters (vbat >= eff.warn, ir_drop_hold, vbus_hold_raise) cancel when target < req
+    //     even past the 40s recovery deadline.
+    let (vbus_warn, _) = crate::control::cp_vbus_headroom_bounds();
+    let warn_mv = ctl_v.engine.eff.warn;
+    ctl_v.engine.session.svooc_tr_verify = Some(SvoocTrVerify::new(BusMa(9000), 10_000));
+    ctl_v.engine.active_mut().unwrap().target = BusMa(7000);
+    let _ = ctl_v.engine.step_tick(&mk_sv(60_000, 9200, 7000, warn_mv));
+    assert!(ctl_v.engine.session.svooc_tr_verify.is_none());
+    assert!(!ctl_v.engine.session.svooc_tr_latched, "vbat>=eff.warn must cancel instead of latching");
+
+    ctl_v.engine.session.svooc_tr_verify = Some(SvoocTrVerify::new(BusMa(9000), 10_000));
+    ctl_v.engine.active_mut().unwrap().target = BusMa(7000);
+    ctl_v.engine.active_mut().unwrap().pid.ir_drop_hold = true;
+    let _ = ctl_v.engine.step_tick(&mk_sv(61_000, 9200, 7000, 4400));
+    assert!(ctl_v.engine.session.svooc_tr_verify.is_none());
+    assert!(!ctl_v.engine.session.svooc_tr_latched, "ir_drop_hold must cancel instead of latching");
+
+    ctl_v.engine.active_mut().unwrap().pid.ir_drop_hold = false;
+    ctl_v.engine.session.svooc_tr_verify = Some(SvoocTrVerify::new(BusMa(9000), 10_000));
+    ctl_v.engine.active_mut().unwrap().target = BusMa(7000);
+    let _ = ctl_v.engine.step_tick(&mk_sv(62_000, vbus_warn, 7000, 4400));
+    assert!(ctl_v.engine.session.svooc_tr_verify.is_none());
+    assert!(!ctl_v.engine.session.svooc_tr_latched, "vbus_hold_raise must cancel instead of latching");
+
+    // 6. PROTO_SWITCH (14 -> 15 -> 14 after >40s) clears stale svooc_tr_verify so no false latch fires
+    ctl_v.engine.session.svooc_tr_verify = Some(SvoocTrVerify::new(BusMa(9000), 62_000));
+    let mut ufcs_obs = mk_sv(63_000, 9200, 7000, 4400);
+    ufcs_obs.batt.as_mut().unwrap().charge_type = 15;
+    let _ = ctl_v.engine.step_tick(&ufcs_obs);
+    assert!(
+        ctl_v.engine.session.svooc_tr_verify.is_none(),
+        "PROTO_SWITCH 14->15 must clear stale svooc_tr_verify"
+    );
+    let _ = ctl_v.engine.step_tick(&mk_sv(120_000, 9200, 7000, 4400));
+    assert!(
+        !ctl_v.engine.session.svooc_tr_latched,
+        "returning to SVOOC >40s after PROTO_SWITCH must not falsely latch no_recovery_40s"
+    );
 
     let _ = set_disable_node(&env, "VOOC_DISABLE", 0);
     let _ = fs::remove_dir_all(&base);
