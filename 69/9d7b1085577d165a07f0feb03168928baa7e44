@@ -1,0 +1,14 @@
+src/rust/tests.rs
+  h_e6a7cc95575228 4090
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "699d7b1085577d165a07f0feb03168928baa7e44",
+  "prompts": {},
+  "humans": {
+    "h_e6a7cc95575228": {
+      "author": "Codex <codex@local.invalid>"
+    }
+  }
+}
