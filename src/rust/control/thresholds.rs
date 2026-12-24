@@ -663,7 +663,7 @@ pub const fn timer_reset_peak_drop_req(adapter_peak_ibus: BusMa) -> i64 {
     }
 }
 
-/// Evaluate single-tick adapter throttle condition for on-demand UFCS Timer Reset.
+/// Evaluate single-tick adapter throttle condition for on-demand UFCS / AP-SVOOC Timer Reset.
 /// Removes the legacy `peak >= target - 800` deadlock (which broke 120W GT7 Pro cap=10909 / peak~9100).
 pub const fn eval_timer_reset_throttle(
     cap: BusMa,
@@ -759,6 +759,83 @@ impl SustainedPeakTracker {
             }
         }
         self.peak_ibus
+    }
+}
+
+/// Outcome of one post-`VOOC_DISABLE` SVOOC Timer Reset gain & relapse check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SvoocTrVerifyOutcome {
+    Pending,
+    /// Sustained `>= 90% * pre_peak_ibus` for `HOLD_OK_MS` (60s) -> reset confirmed effective.
+    Passed,
+    /// Controller's own limits (thermal/CV/cap/discharge/safety) intervened -> cancel without latching.
+    Cancelled,
+    /// Failed to recover within 40s or relapsed within 60s -> latch SVOOC TR off for this session.
+    LatchFailed(&'static str),
+}
+
+/// Post-`VOOC_DISABLE` SVOOC Timer Reset gain & relapse verifier (Stage 4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SvoocTrVerify {
+    pub pre_peak_ibus: BusMa,
+    pub started_ms: u64,
+    pub recovered_at_ms: Option<u64>,
+    pub relapse_hits: u8,
+}
+
+impl SvoocTrVerify {
+    pub const RECOVERY_TIMEOUT_MS: u64 = 40_000;
+    pub const HOLD_OK_MS: u64 = 60_000;
+    pub const RELAPSE_DEBOUNCE_TICKS: u8 = 3;
+
+    pub const fn new(pre_peak_ibus: BusMa, started_ms: u64) -> Self {
+        Self {
+            pre_peak_ibus,
+            started_ms,
+            recovered_at_ms: None,
+            relapse_hits: 0,
+        }
+    }
+
+    pub const fn req_ibus_ma(self) -> i64 {
+        self.pre_peak_ibus.0 * 90 / 100
+    }
+
+    pub fn step(&mut self, now_ms: u64, cur_ibus: BusMa, own_limited: bool) -> SvoocTrVerifyOutcome {
+        if own_limited {
+            return SvoocTrVerifyOutcome::Cancelled;
+        }
+        let req = self.req_ibus_ma();
+        match self.recovered_at_ms {
+            None => {
+                if cur_ibus.0 >= req {
+                    self.recovered_at_ms = Some(now_ms);
+                    self.relapse_hits = 0;
+                    SvoocTrVerifyOutcome::Pending
+                } else if now_ms.saturating_sub(self.started_ms) >= Self::RECOVERY_TIMEOUT_MS {
+                    SvoocTrVerifyOutcome::LatchFailed("no_recovery_40s")
+                } else {
+                    SvoocTrVerifyOutcome::Pending
+                }
+            }
+            Some(rec_ms) => {
+                if cur_ibus.0 >= req {
+                    self.relapse_hits = 0;
+                    if now_ms.saturating_sub(rec_ms) >= Self::HOLD_OK_MS {
+                        SvoocTrVerifyOutcome::Passed
+                    } else {
+                        SvoocTrVerifyOutcome::Pending
+                    }
+                } else {
+                    self.relapse_hits = self.relapse_hits.saturating_add(1);
+                    if self.relapse_hits >= Self::RELAPSE_DEBOUNCE_TICKS {
+                        SvoocTrVerifyOutcome::LatchFailed("relapse_under_60s")
+                    } else {
+                        SvoocTrVerifyOutcome::Pending
+                    }
+                }
+            }
+        }
     }
 }
 

@@ -12,13 +12,14 @@ use crate::control::pid::{
     COOL_TEMP_MAX_01C, CP_VBUS_CUT_MIN_INTERVAL_MS, CP_VBUS_CUT_PCT, CP_VBUS_FAST_POLL_MARGIN_MV,
     HW_TRIP_DERATE_PCT, LOW_TEMP_HOLD_01C, LOW_TEMP_RESUME_01C,
 };
-use crate::control::proto::{compute_pps_envelope, FastProto, PpsEnvContext, PpsEnvInput};
+use crate::control::proto::{compute_pps_envelope, FastProto, PpsEnvContext, PpsEnvInput, TimerResetStrategy};
 use crate::control::thermal::{TfgGuardState, ThermalInput, ThermalState};
 use crate::control::thresholds::{
     compute_eff_thresholds_full, effective_temp_bounds_with_svooc, eval_timer_reset_throttle,
-    need_ladder_hook, should_conservative_engage, EffThresholds, FullTermOutcome, FullTermSample,
-    FullTermTracker, KernelSafetyParseResult, KernelSafetyShadowTracker, SustainedPeakTracker,
-    SvoocStat, TempBounds, TfgStat, WarmStat,
+    need_ladder_hook, should_conservative_engage, timer_reset_floor, EffThresholds,
+    FullTermOutcome, FullTermSample, FullTermTracker, KernelSafetyParseResult,
+    KernelSafetyShadowTracker, SustainedPeakTracker, SvoocStat, SvoocTrVerify,
+    SvoocTrVerifyOutcome, TempBounds, TfgStat, WarmStat,
 };
 use crate::device::{DevicePolicy, PlatformCaps};
 use crate::power::{cap_for_proto_req, ProtoCapReq};
@@ -448,6 +449,10 @@ pub struct SessionMemory {
     pub drop_soc_ref: i64,
     pub drop_temp_ref: i64,
     pub timer_reset_count: i64,
+    /// Session latch disabling SVOOC `VOOC_DISABLE` Timer Reset after a failed reset or relapse.
+    pub svooc_tr_latched: bool,
+    /// Active post-`VOOC_DISABLE` recovery/hold verifier (Stage 4).
+    pub svooc_tr_verify: Option<SvoocTrVerify>,
     pub proto_lost_hits: i64,
     pub failsafe_trip_count: u8,
     pub ovp_cap_ma: Option<BusMa>,
@@ -648,6 +653,11 @@ impl ControlEngine {
 
     pub fn mark_write_fail(&mut self) {
         self.write_fail = true;
+    }
+
+    pub fn latch_svooc_tr_unavailable(&mut self) {
+        self.session.svooc_tr_latched = true;
+        self.session.svooc_tr_verify = None;
     }
 
     pub fn on_clear_chg_disable_failed(&mut self) {
@@ -1025,6 +1035,7 @@ impl ControlEngine {
         self.phase = next;
         self.write_fail = false;
         self.last_chgtype = 0;
+        self.session.svooc_tr_verify = None;
         self.session.thermal.hist.clear();
         self.session.thermal.hist_last_ms = 0;
         self.session.thermal.pred = 0;
@@ -1463,13 +1474,18 @@ impl ControlEngine {
             self.batt.wired_online,
             self.batt.charge_type,
         );
+        let mut svooc_failed_release = false;
+        let mut svooc_armed_req = None;
         if let Some(a) = self.active_mut() {
-            let hit_competing = a
-                .proto
-                .tr_competing_proto()
-                .is_some_and(|c| c.chgtype() == ct);
+            let proto = a.proto;
+            let pre_peak = a.peak_tracker.peak_ibus;
+            let hit_competing = proto.is_tr_crosstalk(ct);
             a.saw_high_v = renego_ok;
-            a.renegotiate_until_ms = if !renego_ok && onl == 1 && !hit_competing {
+            a.renegotiate_until_ms = if !renego_ok
+                && onl == 1
+                && !hit_competing
+                && proto.timer_reset_strategy() == TimerResetStrategy::MmiPulse
+            {
                 post_now_ms.saturating_add(8000)
             } else {
                 0
@@ -1481,6 +1497,20 @@ impl ControlEngine {
             a.gauge.resync_baseline_sample(vbat, ibat, series, v_high, post_now_ms);
             a.pid.reset_after_timer_reset(&eff, vbat, post_now_ms);
             a.target = post_timer_reset_target(a.target, post_ibus, dis, ramp, eff_cap, a.ceiling);
+
+            if proto.timer_reset_strategy() == TimerResetStrategy::VoocDisableCycle {
+                if renego_ok {
+                    if pre_peak.0 >= timer_reset_floor(eff_cap).0 {
+                        let v = SvoocTrVerify::new(pre_peak, post_now_ms);
+                        svooc_armed_req = Some((pre_peak.0, v.req_ibus_ma()));
+                        self.session.svooc_tr_verify = Some(v);
+                    } else {
+                        self.session.svooc_tr_verify = None;
+                    }
+                } else {
+                    svooc_failed_release = true;
+                }
+            }
         }
         let ramp_tag = if renego_ok && self.batt.wired_vbus_mv < 8000 { " (ramping)" } else { "" };
         Self::log(
@@ -1492,6 +1522,20 @@ impl ControlEngine {
             ),
         );
         self.csv(&mut ev, "TIMER_DONE");
+        if let Some((peak, req)) = svooc_armed_req {
+            Self::log(
+                &mut ev,
+                format!("SVOOC_TR_VERIFY armed pre_peak={} req>={}mA (40s rec / 60s hold)", peak, req),
+            );
+        }
+        if svooc_failed_release {
+            self.session.svooc_tr_latched = true;
+            Self::log(
+                &mut ev,
+                "SVOOC_TR_LATCH reason=renego_failed -> release to stock".to_string(),
+            );
+            self.enter_phase(ChargePhase::Idle, false);
+        }
         ev
     }
 
@@ -1998,18 +2042,40 @@ impl ControlEngine {
         let renego_ready = FastProto::from_chgtype(self.batt.charge_type).is_some_and(|p| {
             self.proto_eligible(p, obs.cvchg_loaded, obs.svooc_stat.as_ref()) && self.cap_valid
         });
-        if let ChargePhase::Active(a) = &mut self.phase {
-            if a.renegotiate_until_ms != 0 {
-                let hit_competing = a
-                    .proto
-                    .tr_competing_proto()
-                    .is_some_and(|c| c.chgtype() == self.batt.charge_type);
-                if now >= a.renegotiate_until_ms || hit_competing {
-                    a.renegotiate_until_ms = 0;
-                } else if !renego_ready {
-                    return Some(self.finish_tick(obs, std::mem::take(ev), 1000, false));
+        let grace_expired_release = {
+            let mut expired_release = false;
+            if let ChargePhase::Active(a) = &mut self.phase {
+                if a.renegotiate_until_ms != 0 {
+                    let hit_competing = a.proto.is_tr_crosstalk(self.batt.charge_type);
+                    if hit_competing {
+                        a.renegotiate_until_ms = 0;
+                    } else if now >= a.renegotiate_until_ms {
+                        a.renegotiate_until_ms = 0;
+                        // Exit `Active` cleanly if still stuck at 5V / ineligible when grace expires,
+                        // preventing an indefinite `saw_high_v=false` deadlock (both UFCS & SVOOC).
+                        let v_ok = FastProto::from_chgtype(self.batt.charge_type)
+                            .is_some_and(|p| self.batt.wired_vbus_mv > p.high_v_mv());
+                        if !renego_ready || !v_ok {
+                            expired_release = true;
+                        }
+                    } else if !renego_ready {
+                        return Some(self.finish_tick(obs, std::mem::take(ev), 1000, false));
+                    }
                 }
             }
+            expired_release
+        };
+        if grace_expired_release {
+            Self::log(
+                ev,
+                format!(
+                    "TIMER_RESET_GRACE_EXPIRED type={} vbus={} ibat={} -> release to stock",
+                    self.batt.charge_type, self.batt.wired_vbus_mv, self.batt.ibat_ma
+                ),
+            );
+            self.csv(ev, "TR_GRACE_EXIT");
+            self.enter_phase(ChargePhase::Idle, false);
+            return Some(self.finish_tick(obs, std::mem::take(ev), 2000, false));
         }
 
         // Direct protocol switch (drops old ActiveSession automatically)
@@ -2218,10 +2284,17 @@ impl ControlEngine {
                     .vote
                     .as_ref()
                     .is_some_and(|v| v.voter != "CABLE_MAX_VOTER");
+            let vphy_gate_ok = a.proto != FastProto::Svooc
+                || obs.svooc_stat.is_some_and(|s| s.vphy_warm_act)
+                || self.batt.batt_temp < 430;
+            let tr_latched = a.proto.timer_reset_strategy() == TimerResetStrategy::VoocDisableCycle
+                && self.session.svooc_tr_latched;
             let mut tr = None;
             let tr_ok = self.cfg.timer_reset_enable == 1
                 && supports_tr
+                && !tr_latched
                 && !hw_fault_active
+                && vphy_gate_ok
                 && !a.cv_stage.is_cv_only()
                 && !self.batt.discharging
                 && v_high
@@ -2267,6 +2340,45 @@ impl ControlEngine {
         };
         if let Some(a) = self.active_mut() {
             a.ceiling = eff_thermal_ceil;
+        }
+        // Stage 4 post-`VOOC_DISABLE` verification: distinguish fixed-timer recovery from adapter thermal throttle.
+        if proto == FastProto::Svooc {
+            if let Some(mut v) = self.session.svooc_tr_verify.take() {
+                let req = v.req_ibus_ma();
+                let own_limited = !v_high
+                    || self.batt.discharging
+                    || cv_only
+                    || eff_cap < req
+                    || eff_thermal_ceil.0 < req
+                    || kernel_safety.is_some_and(|k| k.0 < req)
+                    || tfg_protect.is_some_and(|t| t.0 < req);
+                match v.step(now, ibat_ibus, own_limited) {
+                    SvoocTrVerifyOutcome::Pending => self.session.svooc_tr_verify = Some(v),
+                    SvoocTrVerifyOutcome::Passed => {
+                        Self::log(
+                            &mut ev,
+                            format!("SVOOC_TR_VERIFY ok ibus={} req>={}mA (60s sustained)", ibat_ibus.0, req),
+                        );
+                    }
+                    SvoocTrVerifyOutcome::Cancelled => {
+                        Self::log(
+                            &mut ev,
+                            format!(
+                                "SVOOC_TR_VERIFY cancelled (own_limit) ibus={} ceil={} cap={} cv={}",
+                                ibat_ibus.0, eff_thermal_ceil.0, eff_cap, u8::from(cv_only)
+                            ),
+                        );
+                    }
+                    SvoocTrVerifyOutcome::LatchFailed(why) => {
+                        self.session.svooc_tr_latched = true;
+                        Self::log(
+                            &mut ev,
+                            format!("SVOOC_TR_LATCH reason={} ibus={} req>={}mA", why, ibat_ibus.0, req),
+                        );
+                        self.csv(&mut ev, "SVOOC_TR_LATCH");
+                    }
+                }
+            }
         }
         if self.batt.vbat_mv >= self.eff.hard_red {
             return self.step_overvolt(obs, ev, ibat_ibus, kernel_safety, tfg_protect, true);

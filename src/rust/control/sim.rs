@@ -425,6 +425,8 @@ struct SimReport {
     cp_ovp_trips: usize,
     bus_drop_events: usize,
     timer_reset_events: usize,
+    svooc_tr_verify_ok_events: usize,
+    svooc_tr_latch_events: usize,
     high_temp_releases: usize,
     high_temp_resumes: usize,
     low_temp_holds: usize,
@@ -1167,6 +1169,10 @@ fn run_closed_loop_sim(sc: &SimScenario) -> SimReport {
                         rep.terminated = true;
                     } else if msg.contains("cap invalid -> release") {
                         rep.saw_cap_invalid_release = true;
+                    } else if msg.starts_with("SVOOC_TR_VERIFY ok ") {
+                        rep.svooc_tr_verify_ok_events += 1;
+                    } else if msg.starts_with("SVOOC_TR_LATCH ") {
+                        rep.svooc_tr_latch_events += 1;
                     }
                 }
                 TickEvent::TimerReset(_) => {
@@ -1200,15 +1206,24 @@ fn run_closed_loop_sim(sc: &SimScenario) -> SimReport {
         }
 
         if triggered_tr {
-            // Simulate 2s MMI disconnect + 3s UFCS renegotiation clearing adapter throttle
+            // Simulate disconnect/exit + renegotiation clearing fixed-timer adapter throttle
+            // (UFCS mmi_chg pulse ~5s; AP-SVOOC VOOC_DISABLE soft exit+re-handshake ~8s).
+            let tr_dur_ms = if sc.proto == 14 { 8000 } else { 5000 };
             plant.throttle_cleared_at_s = sim_s;
             plant.actual_bus_ma = 800.0;
             plant.cmd_queue.clear();
             plant.cmd_overshoot_ma = 0.0;
-            now_ms += 5000;
+            now_ms += tr_dur_ms;
             let (post_batt, _, _, _, _, _, _) =
-                plant.step_physics(5000, now_ms, (now_ms - 10_000) as f64 / 1000.0, sc);
-            let _ = engine.finish_timer_reset(Some(post_batt), now_ms, true, 2000, 3, sc.cvchg_loaded);
+                plant.step_physics(tr_dur_ms, now_ms, (now_ms - 10_000) as f64 / 1000.0, sc);
+            let _ = engine.finish_timer_reset(
+                Some(post_batt),
+                now_ms,
+                true,
+                tr_dur_ms,
+                (tr_dur_ms / 1000) as u32,
+                sc.cvchg_loaded,
+            );
             prev_dt_ms = 500;
             zero_sleep_streak = 0;
             continue;
@@ -2281,18 +2296,19 @@ fn sim_27_adsp_svooc_tfg_readonly_soft_derate_and_ocp_clamp() {
 }
 
 #[test]
-fn sim_28_pkj110_svooc_3min_adapter_throttle_no_mmi_reset() {
+fn sim_28_pkj110_svooc_3min_adapter_throttle_vooc_disable_reset() {
     // OPPO Find X8 Ultra (PKJ110, 2S AP VOOCPHY): stock 100W SVOOC charger throttles from
-    // ~9.0A to 7.2A around t=180s. SVOOC must NOT reuse UFCS's `mmi_chg=0` Timer Reset
-    // (which deadlocks AP VOOCPHY at 5V with stale `charge_type=14`).
+    // ~9.0A to 7.2A around t=180s (fixed firmware timer). AP SVOOC must trigger its decoupled
+    // `VOOC_DISABLE=1 -> 0` soft reset (never `mmi_chg=0`), recover back to ~9.0A, and pass
+    // the 40s recovery / 60s hold verifier without latching or dropping to 5V.
     let (_pol, cfg, _caps) = policy_and_config_for_model("PKJ110");
     let mut sc = SimScenario::base_op13(14, 100_000);
     sc.model = "PKJ110";
     sc.cell_capacity_mah = 3050.0;
     sc.base_r_mohm = 34.0;
-    sc.start_soc = 20.0;
-    sc.start_temp_01c = 340.0;
-    sc.duration_s = 260.0;
+    sc.start_soc = 15.0;
+    sc.start_temp_01c = 310.0;
+    sc.duration_s = 300.0;
     sc.cfg_override = Some(cfg);
     sc.svooc_stat = Some(SvoocStat {
         curr_ok: true,
@@ -2315,17 +2331,23 @@ fn sim_28_pkj110_svooc_3min_adapter_throttle_no_mmi_reset() {
     });
     sc.disturbances.push(SimDisturbance {
         start_s: 180.0,
-        end_s: 260.0,
+        end_s: 300.0,
         kind: DisturbanceKind::AdapterThrottle { cap_bus_ma: 7200.0 },
     });
 
     let rep = run_closed_loop_sim(&sc);
-    assert_eq!(rep.engage_count, 1, "PKJ110 AP SVOOC must engage cleanly, rep={:?}", rep);
+    assert_eq!(rep.engage_count, 1, "PKJ110 AP SVOOC must stay engaged cleanly, rep={:?}", rep);
     assert_eq!(
-        rep.timer_reset_events, 0,
-        "SVOOC must NEVER trigger UFCS mmi_chg=0 Timer Reset, rep={:?}",
+        rep.timer_reset_events, 1,
+        "SVOOC 180s 9A->7.2A throttle must trigger VOOC_DISABLE Timer Reset once, rep={:?}",
         rep
     );
+    assert_eq!(
+        rep.svooc_tr_verify_ok_events, 1,
+        "SVOOC reset must recover >=90% pre-peak and hold 60s, rep={:?}",
+        rep
+    );
+    assert_eq!(rep.svooc_tr_latch_events, 0);
     assert_eq!(rep.failsafe_events, 0);
     assert_eq!(rep.bus_drop_events, 0);
 }

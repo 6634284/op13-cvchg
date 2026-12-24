@@ -34,6 +34,17 @@ impl CurrentActuator {
     }
 }
 
+/// Hardware execution strategy for on-demand adapter Timer Reset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimerResetStrategy {
+    /// Disabled (e.g. PPS — never pulse PPS).
+    None,
+    /// Brief `mmi_chg=0 -> 1` pulse (UFCS only).
+    MmiPulse,
+    /// Clean AP-VOOCPHY soft exit & re-handshake via `VOOC_DISABLE=1 -> 0` (AP SVOOC only).
+    VoocDisableCycle,
+}
+
 /// Supported direct high-voltage fast-charging protocols managed by `cvchg`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FastProto {
@@ -88,17 +99,49 @@ impl FastProto {
         }
     }
 
-    /// Protocols supporting on-demand MMI pulse Timer Reset (UFCS only; never PPS or SVOOC,
-    /// because `mmi_chg=0` deadlocks AP VOOCPHY at 5V while leaving `charge_type=14` latched).
-    pub const fn supports_timer_reset(self) -> bool {
-        matches!(self, Self::Ufcs)
+    /// Hardware execution strategy for on-demand adapter Timer Reset.
+    pub const fn timer_reset_strategy(self) -> TimerResetStrategy {
+        match self {
+            Self::Ufcs => TimerResetStrategy::MmiPulse,
+            Self::Svooc => TimerResetStrategy::VoocDisableCycle,
+            Self::Pps => TimerResetStrategy::None,
+        }
     }
 
-    /// Competing fast-charge protocol to isolate during MMI Timer Reset pulse and detect as crosstalk.
-    pub const fn tr_competing_proto(self) -> Option<Self> {
+    /// Protocols supporting on-demand Timer Reset (UFCS via `mmi_chg`, AP SVOOC via `VOOC_DISABLE`).
+    /// Never PPS.
+    pub const fn supports_timer_reset(self) -> bool {
+        !matches!(self.timer_reset_strategy(), TimerResetStrategy::None)
+    }
+
+    /// Competing fast-charge protocols to isolate during Timer Reset and detect as CPA crosstalk.
+    /// Single source of truth for both isolation (`*_DISABLE=1`) and poll/grace crosstalk checks.
+    pub const fn tr_isolate_protos(self) -> &'static [Self] {
         match self {
-            Self::Ufcs => Some(Self::Svooc),
-            Self::Svooc | Self::Pps => None,
+            Self::Ufcs => &[Self::Svooc],
+            Self::Svooc => &[Self::Ufcs, Self::Pps],
+            Self::Pps => &[],
+        }
+    }
+
+    /// Returns true if `chgtype` belongs to any competing protocol in `tr_isolate_protos()`.
+    pub const fn is_tr_crosstalk(self, chgtype: i64) -> bool {
+        let comps = self.tr_isolate_protos();
+        let mut i = 0;
+        while i < comps.len() {
+            if comps[i].chgtype() == chgtype {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Minimum VBUS (mV) required to confirm post-reset high-voltage renegotiation.
+    pub const fn tr_renegotiate_min_vbus_mv(self) -> i64 {
+        match self {
+            Self::Svooc => 7000,
+            Self::Ufcs | Self::Pps => self.high_v_mv(),
         }
     }
 

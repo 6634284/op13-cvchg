@@ -27,7 +27,7 @@
 3. **过压红线、CP 压差保护、`TIMER_RESET`、`BUS_DROP` 与满充复充**
    - **11V 电荷泵 VBUS 余量保护与硬断收敛**：在 11V 轨（`< 10.2V`）主动保持 `CP_HEADROOM` 压差余量（`9780 / 9850 mV`，避免高阻/老化电芯触发 SC8547 等电荷泵 10.0V OVP 反复断路），并辅以 11V 开路尖峰跌落检测（`HwTripDetector`）即时 85% 降流收敛。
    - **过压锁存与高电量静置恢复**：`FAILSAFE=4575 mV` 累计 `FAILSAFE_HOLD_TICKS=3` 拍（极端过压 `>= min(FAILSAFE+25, 4610) mV` 瞬锁）锁存 `CHG_DISABLE=1`；除低温压降 `< FAILSAFE_RECOVER_MV` 或拔线外，支持静置无流 `calm_ocv`（`<= warn_zone - 60 mV` 满 5s 降额复充）及高电量 30s 静置交还原厂兜底，杜绝高 SOC 死锁；单次会话连续 2 次触发自动进入原厂熔断交还。
-   - **`CV_ONLY`、高 SOC 粗调超前限幅、`TIMER_RESET`（20s 稳态峰值 + 相对门槛）与 `BUS_DROP`**：高 SOC 粗调受实时实测电流超前余量约束防冲顶；UFCS `TIMER_RESET` 采用 20s 滑动窗稳态最小值防瞬时尖峰误触发，触发期自动隔离 `VOOC_DISABLE=1` 并增强瞬时 `wired_online=0` 抗抖。
+   - **`CV_ONLY`、高 SOC 粗调超前限幅、`TIMER_RESET`（20s 稳态峰值 + 相对门槛）与 `BUS_DROP`**：高 SOC 粗调受实时实测电流超前余量约束防冲顶；`TIMER_RESET` 按协议分流（UFCS 走 `mmi_chg` 脉冲并隔离 `VOOC_DISABLE`；AP-SVOOC 走 `VOOC_DISABLE=1->0` 软退栈重握手并双禁 `UFCS_DISABLE`+`PPS_DISABLE`，含 40s/60s 恢复校验与失败熔断交还，禁止 PPS），并增强瞬时 `wired_online=0` 抗抖。
 
 4. **内核辅助 `cvchg.ko`（`ko_abi=7`）**
    - **`vote` kprobe（`full_hook` + SVOOC 满充票协同）**：严格按 `votable->name` 白名单过滤，`full_hook=1` 仅拦截 `PPS_DISABLE` / `PPS_NOT_ALLOW` / `UFCS_DISABLE` / `UFCS_NOT_ALLOW` 下的 `CHG_FULL_VOTER`（`en=0`）、`CHG_FULL_COOL_VOTER` 与 `CHG_FULL_WARM_VOTER`（`en=0, val=0`）；`svooc_full_hook=1` 独立扩展至 `VOOC_DISABLE` / `VOOC_NOT_ALLOW`，防止提前满充锁死退回 5V。
@@ -100,7 +100,7 @@ cvchg/
 | 内核钩子 | `FULL_HOOK_MAX_TEMP` | `495` | `300..495`（`0.1°C`，钩子温度安全阀） |
 | 内核钩子 | `LADDER_HOOK_ENABLE` | `1` | `0` / `1`（接管期改写阶梯末档电压） |
 | 内核钩子 | `LADDER_MV_MARGIN` | `15` | `0..40`（mV，末档 = `min(eff_setpoint + margin, FAILSAFE-5)`，钳在 `4400..4590`） |
-| Timer Reset | `TIMER_RESET_ENABLE` | `1` | `0` / `1`（仅 UFCS 有效，不对 PPS / SVOOC 触发） |
+| Timer Reset | `TIMER_RESET_ENABLE` | `1` | `0` / `1`（UFCS 走 `mmi_chg`；AP-SVOOC 走 `VOOC_DISABLE`；禁止 PPS） |
 | Timer Reset | `TIMER_RESET_INTERVAL` | `180` | `30..3600`（秒） |
 | Timer Reset | `TIMER_RESET_SOC` | `80` | `1..100`（`%`，低于此电量才触发） |
 | Timer Reset | `TIMER_RESET_MAX` | `8` | `0..20`（单次会话最大次数） |

@@ -117,7 +117,7 @@
 - **三协议独立功率封顶**：结合 `min(adapter_power, cpa_power)`、11V 单调查表、`ADAPTER_IMAX_VOTER` 与独立封顶 `UFCS_CAP_MAX`（`500..13700`，按机型 DTBO 标定，自动兼容迁移旧键 `CAP_MAX`）、`PPS_CAP_MAX`（`500..6000`，与机型表及低 UFCS 解耦）、`SVOOC_CAP_MAX`（`500..12700`，100 mA 步进），并在 Stage B 强制尊重原厂安全选票（`IBUS_OVER_VOTER`、`IBAT_OVER_VOTER`、`SVOOC_CURR_OCP_VOTER` 等）。
 - **临界阻尼速度型 PI 温控、只读 `T_FG` 与统一 49.5°C 高温退回**：以 30s 滑动窗计算温升速率，采用匹配 $I^2 R$ 的电流缩放速度型 PI 律、非对称稳态死区（`[target-0.4°C, target+0.1°C]` 锁流）、极缓升流（`<= 22 mA/s`）与 Anti-Windup；叠加全协议只读 `T_FG` 软降流（`72.0–77.5°C`）；温度达到 `ENGAGE_MAX_TEMP`（默认 `495` = `49.5°C`）时清空全部强控节点、关闭内核钩子、还原壳温注入并写入 `logs/.ht_hold` 完整交还原厂，回落至 `<= 47.5°C` 恢复。
 - **恒压、CP 压差保护、红线锁存与异常恢复**：低端压段在电量计新鲜采样门控与高 SOC 超前限幅下按 `RAMP_COARSE_MA` 粗调爬升；11V 轨主动保持 `CP_HEADROOM` 压差余量并辅以 `HwTripDetector` 硬断收敛；三方 PPS 启用跟流包络、预刹车与慢刷重触发保护；达到 `SOC_CV_ONLY`（`85%`）或 `VBAT_CV_ONLY` 切入只降不升 `CV_ONLY`；`FAILSAFE` 连续 3 有效拍（极端过压零延迟瞬锁）锁存 `CHG_DISABLE=1`，支持低温压降、无流 `calm_ocv` 与高电量 30s 静置交还原厂恢复；单会话连续 2 次锁存自动熔断交还原厂。
-- **按需 `TIMER_RESET`（仅 UFCS，禁止对 PPS / SVOOC 触发）**：采用 20s 滑动窗稳态峰值 + 相对门槛防瞬时尖峰误触发（另保留 180 分钟兜底），触发前撤流并临时置 `VOOC_DISABLE=1` 防止双协议头切至 SVOOC。
+- **按需 `TIMER_RESET`（UFCS 走 `mmi_chg` / AP-SVOOC 走 `VOOC_DISABLE` 软退栈，禁止 PPS）**：采用 20s 滑动窗稳态峰值 + 相对门槛防瞬时尖峰误触发（另保留 180 分钟兜底）；UFCS 隔离 `VOOC_DISABLE=1`，AP-SVOOC 双禁 `UFCS_DISABLE`+`PPS_DISABLE`、闭环等 `charge_type!=14 && vbus<6V` 后重握手，失败立即交还原厂并会话熔断，成功经 40s 恢复/60s 稳态校验防热衰减反复踢断；全协议修复 `renego=0` 宽限期满仍停 5V 的死锁。
 - **内核钩子与门控壳温注入统一收口**：`full_hook` / `ladder_hook` / `pdo_hook` / `svooc_full_hook` 仅在对应协议接管期开启；`warm_hook` / `svooc_warm_hook` 在插电在线、`< 49.5°C`、非 `FAILSAFE`、非满充时按协议门控开启（含 ≥41°C 热插预挂防 44°C 原厂 WARM 拦截）；`shell_back` 壳温注入默认开启并采用滞回温度门控（UFCS/PPS ≥37.0°C 介入 / ≤35.0°C 释放，SVOOC ≥33.0°C 介入 / ≤31.5°C 释放），待机、低温、高温、旁路、拔线、停服或卸载一律清 `0` 还原。
 
 ### 3. 零轮询监听、守护与 WebUI
