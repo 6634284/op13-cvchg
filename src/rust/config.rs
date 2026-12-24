@@ -98,7 +98,7 @@ impl Config {
         Self {
             thermal_target: if gt7_pro { 530 } else { 450 },
             derate_floor_ma: 910,
-            shell_temp_inject: if gt7_pro { 0 } else { 1 },
+            shell_temp_inject: 1,
             shell_temp_inject_val: 360,
             bypass_force_buck: 0,
             engage_max_temp: engage_max,
@@ -322,7 +322,10 @@ impl Config {
         if self.engage_max_temp > max_engage_t || self.engage_max_temp < 350 {
             self.engage_max_temp = policy.default_engage_max_temp_01c().0;
         }
-        if self.engage_resume_temp < 300 || self.engage_resume_temp >= self.engage_max_temp {
+        if self.engage_resume_temp < 300
+            || self.engage_resume_temp >= self.engage_max_temp
+            || self.engage_resume_temp > max_engage_t
+        {
             self.engage_resume_temp = (self.engage_max_temp - 20).max(300);
         }
         if !(500..=UFCS_CAP_MAX_LIMIT).contains(&self.ufcs_cap_max) {
@@ -987,7 +990,7 @@ pub fn render_default_conf_for_policy(policy: &DevicePolicy) -> String {
          # 代价：旁路期间输入功率上限约 5V/2A(10W)，高负载游戏可能小幅掉电。\n\
          # BYPASS_FORCE_BUCK={bypass_force_buck}\n\
          \n\
-         # ---- 高温退回原厂（滞回窗口；单位 0.1°C；本机原厂 OVER_HIGH={over_high}，安全上限 {max_t}）----\n\
+         # ---- 高温退回原厂（滞回窗口；单位 0.1°C；本机原厂 OVER_HIGH={over_high}，设备策略上限 {max_t}）----\n\
          ENGAGE_MAX_TEMP={engage_max_temp}\n\
          ENGAGE_RESUME_TEMP={engage_resume_temp}\n\
          \n\

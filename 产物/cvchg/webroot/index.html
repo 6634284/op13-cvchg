@@ -280,7 +280,7 @@
                 <span class="switch-title">SVOOC 协议</span>
                 <span class="mini-tag gray" id="voocNodePill">—</span>
               </div>
-              <div class="switch-desc" id="voocDesc">开启后默认启用 SVOOC 充电加速（AP 去阶梯恒压 / ADSP 温控与 49.5°C 温区）</div>
+              <div class="switch-desc" id="voocDesc">开启后默认启用 SVOOC 充电加速（AP 去阶梯恒压 / ADSP 温控与 Profile WARM 温区）</div>
             </div>
             <button class="coui-switch-btn on" id="voocSwitch" type="button" role="switch" aria-checked="true"><span class="coui-switch-thumb"></span></button>
           </div>
@@ -300,8 +300,8 @@
         <div class="section-label">温控与高温保护</div>
         <section class="coui-card list-card">
           <label class="field-row" for="inThermalTarget">
-            <span class="field-text"><span class="field-title">目标平衡温度</span><span class="field-sub" id="thermalTargetSub">30 – 49.5 °C · PI 闭环稳态目标</span></span>
-            <span class="field-input"><input id="inThermalTarget" type="number" inputmode="decimal" step="0.5" min="30" max="49.5"><em>°C</em></span>
+            <span class="field-text"><span class="field-title">目标平衡温度</span><span class="field-sub" id="thermalTargetSub">30 – 54.0 °C · PI 闭环稳态目标</span></span>
+            <span class="field-input"><input id="inThermalTarget" type="number" inputmode="decimal" step="0.5" min="30" max="54"><em>°C</em></span>
           </label>
           <div class="list-sep"></div>
           <label class="field-row" for="inThermalFloor">
@@ -310,13 +310,13 @@
           </label>
           <div class="list-sep"></div>
           <label class="field-row" for="inEngageMaxTemp">
-            <span class="field-text"><span class="field-title">高温退回 MAX_TEMP</span><span class="field-sub" id="engageMaxTempSub">35 – 49.5 °C · 达到即交还原厂</span></span>
-            <span class="field-input"><input id="inEngageMaxTemp" type="number" inputmode="decimal" step="0.5" min="35" max="49.5"><em>°C</em></span>
+            <span class="field-text"><span class="field-title">高温退回 MAX_TEMP</span><span class="field-sub" id="engageMaxTempSub">35 – 54.0 °C · 达到即交还原厂</span></span>
+            <span class="field-input"><input id="inEngageMaxTemp" type="number" inputmode="decimal" step="0.5" min="35" max="54"><em>°C</em></span>
           </label>
           <div class="list-sep"></div>
           <label class="field-row" for="inEngageResumeTemp">
-            <span class="field-text"><span class="field-title">降温恢复 RESUME_TEMP</span><span class="field-sub" id="engageResumeTempSub">30 – 49.4 °C · 须低于退回阈值</span></span>
-            <span class="field-input"><input id="inEngageResumeTemp" type="number" inputmode="decimal" step="0.1" min="30" max="49.4"><em>°C</em></span>
+            <span class="field-text"><span class="field-title">降温恢复 RESUME_TEMP</span><span class="field-sub" id="engageResumeTempSub">30 – 53.9 °C · 须低于退回阈值</span></span>
+            <span class="field-input"><input id="inEngageResumeTemp" type="number" inputmode="decimal" step="0.1" min="30" max="53.9"><em>°C</em></span>
           </label>
         </section>
 
@@ -474,7 +474,7 @@
                 <span class="switch-title">WARM 温区改写</span>
                 <span class="mini-tag gray" id="warmNodePill">—</span>
               </div>
-              <div class="switch-desc" id="warmDesc">覆盖 UFCS / PPS / SVOOC，接管期自动抬升至 49.5°C，保留原厂高温保护</div>
+              <div class="switch-desc" id="warmDesc">覆盖 UFCS / PPS / SVOOC；GT7 Pro 接管期自动抬升至 54.0°C</div>
             </div>
           </div>
           <div class="list-sep"></div>
@@ -509,7 +509,7 @@
             <div class="list-sep"></div>
             <label class="field-row" for="inTermSoc"><span class="field-text"><span class="field-title">截止电量 TERM_SOC</span><span class="field-sub">90 – 100%</span></span><span class="field-input"><input id="inTermSoc" type="number" inputmode="numeric" step="1" min="90" max="100"><em>%</em></span></label>
             <div class="list-sep"></div>
-            <label class="field-row" for="inFullHookTemp"><span class="field-text"><span class="field-title">满充拦截温度 FULL_HOOK_TEMP</span><span class="field-sub" id="fullHookTempSub">30 – 49.5 °C</span></span><span class="field-input"><input id="inFullHookTemp" type="number" inputmode="decimal" step="0.5" min="30" max="49.5"><em>°C</em></span></label>
+            <label class="field-row" for="inFullHookTemp"><span class="field-text"><span class="field-title">满充拦截温度 FULL_HOOK_TEMP</span><span class="field-sub" id="fullHookTempSub">30 – 54.0 °C</span></span><span class="field-input"><input id="inFullHookTemp" type="number" inputmode="decimal" step="0.5" min="30" max="54"><em>°C</em></span></label>
             <div class="list-sep"></div>
             <label class="field-row" for="inLadderMargin"><span class="field-text"><span class="field-title">阶梯余量 LADDER_MARGIN</span><span class="field-sub">0 – 40 mV</span></span><span class="field-input"><input id="inLadderMargin" type="number" inputmode="numeric" step="5" min="0" max="40"><em>mV</em></span></label>
             <div class="list-sep"></div>

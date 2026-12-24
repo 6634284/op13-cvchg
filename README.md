@@ -97,7 +97,7 @@
   - 初始化时以全局符号 `puc2_strategy_register` 为锚点自动解码并定位实际调用的 `puc_strategy_get_data` 实现与结构偏移（支持双向 `ladder_vbat` 热更新，亦保留 `ladder_dup_delta` 手工兜底）。
   - 运行期先校验整张阶梯表的值域与单调性，再在锁内保存原值并将末档 `target_vbat` 调整到 `ladder_vbat`（默认 `4570 mV`）；关闭钩子或 `rmmod` 时按原值写回。原值表满（256 项）或校验异常时 fail-closed 拒写（状态见 `puc_stat`，可用 `ladder_reset=1` 复位）。
 - **WARM 温区运行期改写（`warm_hook`，按设备 Profile）**：
-  - 跨 C14–C17 自动扫描 `oplus_{ufcs,pps}_monitor_work`（辅以 `normal_range` / `init+reset` 多级回退与 `gauge_update_work` / `pps_charge_allow_check`）指纹，经四重连续字段值域校验（保留原厂 `OVER_HIGH` 过温保护）后抬升 UFCS/PPS WARM 门槛；通用机型默认 `49.5°C`，realme GT7 Pro（`RMX5010`）使用 `54.0°C`，消除 `44.5°C` `SWITCH_TEMP_RANGE` 退出与 `43.0°C` `BATT_TEMP_VOTER` 锁 5V。
+  - 跨 C14–C17 自动扫描 `oplus_{ufcs,pps}_monitor_work`（辅以 `normal_range` / `init+reset` 多级回退与 `gauge_update_work` / `pps_charge_allow_check`）指纹，经四重连续字段值域校验（GT7 Pro 目标为 `54.0°C`，不再按原厂 `50.0°C` 门槛截断；仍受设备策略与内核指纹校验约束）后抬升 UFCS/PPS WARM 门槛；通用机型默认 `49.5°C`，realme GT7 Pro（`RMX5010`）使用 `54.0°C`，消除 `44.5°C` `SWITCH_TEMP_RANGE` 退出与 `43.0°C` `BATT_TEMP_VOTER` 锁 5V。
   - 关闭钩子、高温退回、切协议、拔线或卸载模块时原子写回原值 `440`（状态见 15 列 `warm_stat`）。
 - **UFCS PDO 就绪位超时自愈（`pdo_hook`）**：
   - 加载期跨 C15–C17 零硬编码扫描 `oplus_chg_adsp_ufcs_pdo_set`，定位 `ufcs_power_ready` 与超时返回点 `mov w0, #-1`（`0x12800000`）；仅在 UFCS 接管期启用，拦截因 ADSP 回包竞态导致 `ufcs_power_ready` 永久清 0 的死锁并复位就绪位，配合用户态 UFCS 50 mA 量化去重根治温控微步刷写引发的 `ibat` 冻结撞高压掉 5V（状态见 `pdo_stat`）。

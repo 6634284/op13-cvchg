@@ -16,9 +16,8 @@ use crate::sys::{
 };
 use crate::units::{BusMa, CellMv, CellSeries, Temp01C};
 
-/// Default safe temperature ceiling across devices & protocols (UFCS / PPS / AP-SVOOC / ADSP-SVOOC):
-/// `495` = 49.5°C — stays below 50.0°C stock `OVER_HIGH` and keeps `35.0°C` shell_back injection
-/// strictly inside the kernel `|ΔT| <= 14.9°C` check. Device profiles may raise this when calibrated.
+/// Conservative temperature ceiling for generic devices and protocols (UFCS / PPS / AP-SVOOC / ADSP-SVOOC).
+/// Calibrated device profiles may raise the ceiling when their WARM target is verified. GT7 Pro permits 54.0°C.
 pub const MAX_SAFE_TEMP_01C: i64 = 495;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
