@@ -4087,7 +4087,7 @@ fn test_dtbo_ufcs_cap_calibration_platform_gate_svooc_warn_and_idle_target_clear
             low_ufcs_count += 1;
         }
     }
-    assert_eq!(low_ufcs_count, 17, "expected 17 SKUs with UFCS < SVOOC");
+    assert_eq!(low_ufcs_count, 18, "expected 18 SKUs with UFCS < SVOOC");
 
     // Spot-check representative models
     let op13 = lookup_profile("PJZ110").unwrap();
