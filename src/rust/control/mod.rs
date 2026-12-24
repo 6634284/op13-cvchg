@@ -410,13 +410,12 @@ impl HwReconciler {
         let warm_target_path = env.cvchg_param_dir.join("warm_target_temp");
         if warm_target_path.exists() {
             let warm_target = engine.policy.warm_target_temp.0;
-            if self.warm_target_last != warm_target
-                || read_num_val(&warm_target_path) != warm_target
+            if (self.warm_target_last != warm_target
+                || read_num_val(&warm_target_path) != warm_target)
+                && cv_set(env, "warm_target_temp", &warm_target.to_string())
             {
-                if cv_set(env, "warm_target_temp", &warm_target.to_string()) {
-                    self.warm_target_last = warm_target;
-                    log_line(&format!("WARM_TARGET_TEMP={}", warm_target));
-                }
+                self.warm_target_last = warm_target;
+                log_line(&format!("WARM_TARGET_TEMP={}", warm_target));
             }
         }
         sync_bool_hook(env, "warm_hook", h.warm, &mut self.warm_on, "WARM_HOOK");
