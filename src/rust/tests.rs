@@ -7297,3 +7297,208 @@ fn test_timer_reset_strategy_isolation_fault_guards_and_renego_deadlock_fix() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn test_svooc_tr_audit_fixes_restore_retry_pre_ap_seen_and_self_limits() {
+    use crate::control::thresholds::{SvoocStat, SvoocTrVerify};
+    use crate::control::TickEvent;
+    use crate::sys::{read_trimmed, set_disable_node};
+
+    let (base, mut env) = make_temp_env("svooc_tr_audit_fixes");
+    let vooc_dt = env.dt_root.join("soc/oplus,vooc");
+    fs::create_dir_all(&vooc_dt).unwrap();
+    fs::write(vooc_dt.join("oplus,voocphy_support"), 2u32.to_be_bytes()).unwrap();
+    fs::write(env.device_model_cache_file(), "PKJ110\n").unwrap();
+    fs::write(&env.proc_modules, "cvchg 145808 0 - Live 0x0\n").unwrap();
+    fs::write(&env.conf_path, "UFCS_ENABLE=1\nVOOC_ENABLE=1\nPPS_ENABLE=1\nTIMER_RESET_ENABLE=1\n").unwrap();
+    fs::write(&env.usb_online_file, "1\n").unwrap();
+    let head = ",batt_temp,shell_temp,vbat_mv,vbat_min_mv,ibat_ma,batt_soc,ui_soc,wired_online,charge_type,notify_code,wired_ibus_ma,wired_vbus_mv,smooth_soc,led_on,fv_mv,fcc_ma,wired_icl_ma,mmi_chg,batt_soh,batt_rm,batt_fcc\n";
+    let sv_param = env.cvchg_param_dir.join("svooc_stat");
+    fs::create_dir_all(&env.cvchg_param_dir).unwrap();
+    fs::write(env.cvchg_param_dir.join("svooc_ibus_ma"), "0\n").unwrap();
+    fs::write(env.cvchg_param_dir.join("svooc_full_hook"), "1\n").unwrap();
+    fs::write(env.cvchg_param_dir.join("svooc_init_cap_ma"), "9100\n").unwrap();
+
+    // 1. restore_temp_proto_disable() retains nodes on failure & succeeds on retry (normal + HT hold)
+    let mut ctl_r = Controller::new(env.clone());
+    ctl_r.disarm_cleanup_for_test();
+    ctl_r.isolate_competing_proto_for_tr(FastProto::Svooc);
+    assert!(ctl_r.temp_isolate_disable_node("VOOC_DISABLE"));
+    let ufcs_fa = env.vot_dir.join("UFCS_DISABLE/force_active");
+    let ufcs_orig = fs::read_to_string(&ufcs_fa).unwrap();
+    fs::remove_file(&ufcs_fa).unwrap();
+    fs::create_dir(&ufcs_fa).unwrap(); // triggers instant EISDIR on write -> sync returns false
+    assert!(!ctl_r.restore_temp_proto_disable(), "failed sync must return false");
+    assert_eq!(ctl_r.temp_disabled_nodes.len(), 3, "all 3 nodes must be retained for retry");
+    fs::remove_dir(&ufcs_fa).unwrap();
+    fs::write(&ufcs_fa, ufcs_orig).unwrap();
+    assert!(ctl_r.restore_temp_proto_disable(), "retry must succeed once node is writable");
+    assert!(ctl_r.temp_disabled_nodes.is_empty());
+    assert_eq!(read_trimmed(&env.vot_dir.join("VOOC_DISABLE/force_active")).as_deref(), Some("0"));
+    assert_eq!(read_trimmed(&env.vot_dir.join("UFCS_DISABLE/force_active")).as_deref(), Some("0"));
+    assert_eq!(read_trimmed(&env.vot_dir.join("PPS_DISABLE/force_active")).as_deref(), Some("0"));
+
+    // 1b. HT-hold restore retains only the node that failed to clear while releasing others
+    ctl_r.isolate_competing_proto_for_tr(FastProto::Svooc);
+    assert!(ctl_r.temp_isolate_disable_node("VOOC_DISABLE"));
+    let pps_fa = env.vot_dir.join("PPS_DISABLE/force_active");
+    let pps_orig = fs::read_to_string(&pps_fa).unwrap();
+    fs::remove_file(&pps_fa).unwrap();
+    fs::create_dir(&pps_fa).unwrap();
+    ctl_r.engine.phase = ChargePhase::Hold(crate::control::engine::HoldState::HighTemp);
+    assert!(!ctl_r.restore_temp_proto_disable());
+    assert_eq!(ctl_r.temp_disabled_nodes, vec!["PPS_DISABLE"]);
+    assert_eq!(read_trimmed(&env.vot_dir.join("UFCS_DISABLE/force_active")).as_deref(), Some("0"));
+    assert_eq!(read_trimmed(&env.vot_dir.join("VOOC_DISABLE/force_active")).as_deref(), Some("0"));
+    fs::remove_dir(&pps_fa).unwrap();
+    fs::write(&pps_fa, pps_orig).unwrap();
+    assert!(ctl_r.restore_temp_proto_disable());
+    assert!(ctl_r.temp_disabled_nodes.is_empty());
+    assert_eq!(read_trimmed(&env.vot_dir.join("PPS_DISABLE/force_active")).as_deref(), Some("0"));
+    ctl_r.engine.phase = ChargePhase::Idle;
+
+    // 2. Stage 2 transient VOOC_DISABLE=1 write failure keeps Active, does NOT latch or bump count
+    let sv_base = SvoocStat {
+        curr_ok: true,
+        full_ok: true,
+        warm_ok: true,
+        ap_seen: 100,
+        warm_cap: true,
+        warm_act: true,
+        warm_orig: Temp01C(440),
+        warm_tgt: Temp01C(495),
+        warm_hi: Temp01C(500),
+        vphy_warm_act: true,
+        txbuff_ok: true,
+        ..Default::default()
+    };
+    let mk_sv = |now_ms: u64, vbus: i64, ibat: i64, vbat: i64| TickObs {
+        now_ms,
+        usb_online: Some(true),
+        adapter_power: 100_000,
+        cpa_power: 100_000,
+        cvchg_loaded: true,
+        svooc_stat: Some(sv_base),
+        batt: Some(BatteryLog {
+            charge_type: 14,
+            wired_online: 1,
+            wired_vbus_mv: vbus,
+            ui_soc: 45,
+            vbat_mv: vbat,
+            ibat_ma: ibat,
+            batt_temp: 400,
+            ..Default::default()
+        }),
+        ..TickObs::default()
+    };
+    for sec in [1u64, 15, 30] {
+        let out = ctl_r.engine.step_tick(&mk_sv(sec * 1000, 9200, 8900, 4400));
+        ctl_r.apply_tick_output(out);
+    }
+    let vooc_fa = env.vot_dir.join("VOOC_DISABLE/force_active");
+    let vooc_orig = fs::read_to_string(&vooc_fa).unwrap();
+    fs::remove_file(&vooc_fa).unwrap();
+    fs::create_dir(&vooc_fa).unwrap();
+    ctl_r.run_svooc_disable_timer_reset_io(FastProto::Svooc, "adapter_throttle");
+    assert!(ctl_r.engine.is_engaged(), "transient VOOC_DISABLE=1 failure must keep Active");
+    assert_eq!(ctl_r.engine.session.timer_reset_count, 0);
+    assert!(!ctl_r.engine.session.svooc_tr_latched);
+    fs::remove_dir(&vooc_fa).unwrap();
+    fs::write(&vooc_fa, vooc_orig).unwrap();
+    assert!(ctl_r.restore_temp_proto_disable());
+
+    // 3. Stage 2 -> pre_ap_seen -> Stage 3 ordering rejects old-session tail frames
+    fs::write(&env.head_file, head).unwrap();
+    let write_batt = |ct: i64, vbus: i64| {
+        let row = format!(",400,350,4350,4348,-4000,45,45,1,{},0,4000,{},45,0,4560,9100,4000,1,100,2500,5500\n", ct, vbus);
+        fs::write(&env.content_file, row).unwrap();
+    };
+    let write_sv_ap = |ap_seen: i64| {
+        fs::write(&sv_param, format!("1 1 1 {} 91 0 10 0 1 1 440 495 500 0 1 1 50 1\n", ap_seen)).unwrap();
+    };
+    write_sv_ap(100);
+    write_batt(14, 9100);
+    let content_bg = env.content_file.clone();
+    let sv_bg = sv_param.clone();
+    let bg = std::thread::spawn(move || {
+        // Old session tail frame increments ap_seen 100 -> 105 before exiting to ct=2 / 4800mV
+        fs::write(&sv_bg, "1 1 1 105 91 0 10 0 1 1 440 495 500 0 1 1 50 1\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let row = ",400,350,4100,4098,-1000,45,45,1,2,0,1000,4800,45,0,4560,9100,2000,1,100,2500,5500\n";
+        fs::write(&content_bg, row).unwrap();
+    });
+    let (exit_ok, _) = ctl_r.wait_svooc_soft_exit(500, 15, 20);
+    bg.join().unwrap();
+    assert!(exit_ok, "Stage 2 must succeed once ct=2 && vbus=4800");
+    let pre_ap_seen = crate::control::read_svooc_stat(&env).unwrap().ap_seen;
+    assert_eq!(pre_ap_seen, 105, "pre_ap_seen sampled post-exit must capture tail frame count 105");
+    write_batt(14, 9100);
+    let (stale_ok, _, _) = ctl_r.poll_svooc_renegotiation(FastProto::Svooc, pre_ap_seen, 100, 20);
+    assert!(!stale_ok, "ap_seen==pre_ap_seen (105) must not pass as fresh re-handshake");
+    write_sv_ap(106);
+    let (fresh_ok, _, _) = ctl_r.poll_svooc_renegotiation(FastProto::Svooc, pre_ap_seen, 100, 20);
+    assert!(fresh_ok, "fresh ap_seen (106 > 105) at ct=14 && vbus=9100 must succeed");
+
+    // 4. Stage 2 HV exit timeout (renego=0 while still ct=14 && vbus=8900) keeps Active & thermal.ith_cur
+    ctl_r.engine.session.thermal.ith_cur = 6500;
+    ctl_r.engine.session.thermal.ceil = 6500;
+    let _ = ctl_r.engine.finish_timer_reset(
+        Some(BatteryLog {
+            charge_type: 14,
+            wired_online: 1,
+            wired_vbus_mv: 8900,
+            ui_soc: 45,
+            vbat_mv: 4350,
+            ibat_ma: 7200,
+            batt_temp: 420,
+            ..Default::default()
+        }),
+        40_000,
+        false,
+        8000,
+        8,
+        true,
+    );
+    assert!(ctl_r.engine.is_engaged(), "HV ct=14 exit timeout must stay Active");
+    assert_eq!(ctl_r.engine.session.thermal.ith_cur, 6500, "thermal.ith_cur must be preserved");
+    assert!(ctl_r.engine.active().unwrap().saw_high_v);
+    assert!(ctl_r.engine.session.svooc_tr_latched);
+
+    // 5. SvoocTrVerify self-limit cancellations (ratchet.cap, eff.stop, same-tick CP_HEADROOM cut)
+    env.dry_run = true;
+    let mut ctl_v = Controller::new(env.clone());
+    ctl_v.disarm_cleanup_for_test();
+    for sec in [1u64, 15, 30] {
+        let out = ctl_v.engine.step_tick(&mk_sv(sec * 1000, 9200, 8900, 4400));
+        ctl_v.apply_tick_output(out);
+    }
+    // 5a: ratchet.cap < req cancels without latching
+    ctl_v.engine.session.svooc_tr_verify = Some(SvoocTrVerify::new(BusMa(9000), 30_000));
+    ctl_v.engine.active_mut().unwrap().pid.ratchet.cap = Some(BusMa(7000));
+    let out_r = ctl_v.engine.step_tick(&mk_sv(31_000, 9200, 6800, 4400));
+    assert!(ctl_v.engine.session.svooc_tr_verify.is_none());
+    assert!(!ctl_v.engine.session.svooc_tr_latched);
+    assert!(out_r.events.iter().any(|e| matches!(e, TickEvent::Log(m) if m.contains("SVOOC_TR_VERIFY cancelled"))));
+
+    // 5b: vbat >= eff.stop cancels without latching
+    ctl_v.engine.active_mut().unwrap().pid.ratchet.cap = None;
+    ctl_v.engine.session.svooc_tr_verify = Some(SvoocTrVerify::new(BusMa(9000), 32_000));
+    let stop_mv = ctl_v.engine.eff.stop;
+    let _ = ctl_v.engine.step_tick(&mk_sv(33_000, 9200, 7200, stop_mv));
+    assert!(ctl_v.engine.session.svooc_tr_verify.is_none());
+    assert!(!ctl_v.engine.session.svooc_tr_latched);
+
+    // 5c: same-tick CP_HEADROOM cut inside commit_cut_decision cancels without latching
+    ctl_v.engine.session.svooc_tr_verify = Some(SvoocTrVerify::new(BusMa(9000), 34_000));
+    ctl_v.engine.active_mut().unwrap().target = BusMa(8500);
+    let out_cp = ctl_v.engine.step_tick(&mk_sv(35_000, 9900, 8200, 4400));
+    assert!(
+        out_cp.events.iter().any(|e| matches!(e, TickEvent::Log(m) if m.contains("SVOOC_TR_VERIFY cancelled (cut=CP_HEADROOM"))),
+        "CP_HEADROOM cut must cancel SvoocTrVerify on the same tick"
+    );
+    assert!(ctl_v.engine.session.svooc_tr_verify.is_none());
+    assert!(!ctl_v.engine.session.svooc_tr_latched);
+
+    let _ = set_disable_node(&env, "VOOC_DISABLE", 0);
+    let _ = fs::remove_dir_all(&base);
+}

@@ -697,7 +697,7 @@ pub(crate) struct Controller {
     /// All `*_DISABLE` votables temporarily forced to `1` during an active Timer Reset cycle
     /// (UFCS holds `VOOC_DISABLE`; SVOOC holds `UFCS_DISABLE`, `PPS_DISABLE`, `VOOC_DISABLE`).
     /// Restored atomically on cycle completion, early return, unplug, SIGTERM, and panic cleanup.
-    temp_disabled_nodes: Vec<&'static str>,
+    pub(crate) temp_disabled_nodes: Vec<&'static str>,
     last_thermal_line: String,
     last_state_line: String,
     cleanup_done: bool,
@@ -938,22 +938,42 @@ impl Controller {
         }
     }
 
-    pub(crate) fn restore_temp_proto_disable(&mut self) {
+    pub(crate) fn restore_temp_proto_disable(&mut self) -> bool {
         if self.temp_disabled_nodes.is_empty() {
-            return;
+            return true;
         }
         let nodes = std::mem::take(&mut self.temp_disabled_nodes);
         if !self.engine.is_high_temp_hold() {
-            let _ = sync_protocol_disables(
+            if sync_protocol_disables(
                 &self.env,
                 self.engine.cfg.ufcs_enable,
                 self.engine.cfg.vooc_enable,
                 self.engine.cfg.pps_enable,
-            );
+            ) {
+                true
+            } else {
+                // Retain tracked nodes so subsequent retries / cleanup / Drop keep trying.
+                log_line(&format!(
+                    "TIMER_RESET WARN restore sync_protocol_disables failed -> retain {:?}",
+                    nodes
+                ));
+                self.temp_disabled_nodes = nodes;
+                false
+            }
         } else {
             for node in nodes {
-                let _ = set_disable_node(&self.env, node, 0);
+                if !set_disable_node(&self.env, node, 0) {
+                    self.temp_disabled_nodes.push(node);
+                }
             }
+            if !self.temp_disabled_nodes.is_empty() {
+                log_line(&format!(
+                    "TIMER_RESET WARN HT restore failed -> retain {:?}",
+                    self.temp_disabled_nodes
+                ));
+                return false;
+            }
+            true
         }
     }
 
@@ -1079,12 +1099,102 @@ impl Controller {
         self.handle_events(done_ev);
     }
 
+    /// Stage 2 helper: poll until AP-VOOCPHY exits and 3.0s `check_charger_out_work` completes.
+    pub(crate) fn wait_svooc_soft_exit(&self, budget_ms: u64, step_ms: u64, settle_ms: u64) -> (bool, Option<BatteryLog>) {
+        if self.env.dry_run {
+            return (true, None);
+        }
+        let mut exit_ok = false;
+        let mut latest_batt = None;
+        let mut offline_hits = 0u32;
+        let exit_start = now_ms();
+        while now_ms().saturating_sub(exit_start) < budget_ms
+            && !STOP_REQUESTED.load(Ordering::Relaxed)
+        {
+            sleep_interruptible(step_ms);
+            let usb_onl = self.read_usb_online_opt();
+            if let Some(b) = self.fetch_valid_batt() {
+                let (onl, ct, vbus) = (b.wired_online, b.charge_type, b.wired_vbus_mv);
+                latest_batt = Some(b);
+                if timer_reset_poll_should_break(usb_onl, onl, &mut offline_hits) {
+                    break;
+                }
+                if onl == 1 && svooc_tr_exit_ready(ct, vbus) {
+                    exit_ok = true;
+                    break;
+                }
+            } else if timer_reset_poll_should_break(usb_onl, 0, &mut offline_hits) {
+                break;
+            }
+        }
+        if exit_ok && !STOP_REQUESTED.load(Ordering::Relaxed) {
+            sleep_interruptible(settle_ms);
+            if self.read_usb_online_opt() == Some(false) {
+                exit_ok = false;
+            }
+        }
+        (exit_ok, latest_batt)
+    }
+
+    /// Stage 3 helper: poll until a fresh SVOOC session (`ap_seen > pre_ap_seen`) reaches >7V,
+    /// or abort immediately on UFCS/PPS crosstalk or unplug.
+    pub(crate) fn poll_svooc_renegotiation(
+        &self,
+        tr_proto: ActiveProto,
+        pre_ap_seen: i64,
+        budget_ms: u64,
+        step_ms: u64,
+    ) -> (bool, u64, Option<BatteryLog>) {
+        if self.env.dry_run {
+            return (true, 0, None);
+        }
+        let mut renego_ok = false;
+        let mut poll_ms = 0u64;
+        let mut latest_batt = None;
+        let mut offline_hits = 0u32;
+        let renego_start = now_ms();
+        while poll_ms < budget_ms && !STOP_REQUESTED.load(Ordering::Relaxed) {
+            sleep_interruptible(step_ms);
+            poll_ms = now_ms().saturating_sub(renego_start);
+            let usb_onl = self.read_usb_online_opt();
+            if let Some(b) = self.fetch_valid_batt() {
+                let (onl, ct, vbus) = (b.wired_online, b.charge_type, b.wired_vbus_mv);
+                latest_batt = Some(b);
+                if timer_reset_poll_should_break(usb_onl, onl, &mut offline_hits) {
+                    break;
+                }
+                if onl == 0 {
+                    continue;
+                }
+                let ap_seen = read_svooc_stat(&self.env).map_or(0, |s| s.ap_seen);
+                match eval_timer_reset_poll(
+                    tr_proto,
+                    ct,
+                    vbus,
+                    ap_seen,
+                    pre_ap_seen,
+                    &self.engine.caps,
+                ) {
+                    TimerResetPoll::CompetingProto => break,
+                    TimerResetPoll::Renegotiated => {
+                        renego_ok = true;
+                        break;
+                    }
+                    TimerResetPoll::Continue => {}
+                }
+            } else if timer_reset_poll_should_break(usb_onl, 0, &mut offline_hits) {
+                break;
+            }
+        }
+        (renego_ok, poll_ms, latest_batt)
+    }
+
     /// 4-stage AP-SVOOC soft Timer Reset (`VOOC_DISABLE=1 -> 0`): never touches `mmi_chg`.
     /// Stage 1: release `svooc_ibus_ma`/`svooc_full_hook` (keep `svooc_init_cap_ma`), isolate `UFCS_DISABLE` + `PPS_DISABLE`.
     /// Stage 2: force `VOOC_DISABLE=1` and wait for `ct != 14 && vbus < 6000` (covers 3.0s `check_charger_out_work`) + 500ms settle (8000ms cap).
-    /// Stage 3: release only `VOOC_DISABLE` and poll up to 12s for `ct == 14 && vbus > 7000 && ap_seen > pre_ap_seen` (abort on UFCS/PPS crosstalk).
-    /// Stage 4: restore competing disables and commit outcome (`renego=0` exits to `Idle` + latches session).
-    fn run_svooc_disable_timer_reset_io(&mut self, tr_proto: ActiveProto, reason: &str) {
+    /// Stage 3: sample `pre_ap_seen` AFTER exit settles, release only `VOOC_DISABLE`, and poll up to 12s for `ct == 14 && vbus > 7000 && ap_seen > pre_ap_seen`.
+    /// Stage 4: restore competing disables and commit outcome (`renego=0` exits to `Idle` if dropped, or keeps `Active` if still HV `ct==14`, and latches session).
+    pub(crate) fn run_svooc_disable_timer_reset_io(&mut self, tr_proto: ActiveProto, reason: &str) {
         if PlatformCaps::probe_votables(&self.env).disable_mode_for(tr_proto.disable_node())
             == ProtoDisableMode::StockOnlySkip
         {
@@ -1106,62 +1216,35 @@ impl Controller {
         if let Some(a) = self.engine.active_mut() {
             a.last_written = BusMa(-1);
         }
-        let pre_ap_seen = read_svooc_stat(&self.env).map_or(0, |s| s.ap_seen);
         self.isolate_competing_proto_for_tr(tr_proto);
 
         // Stage 2: closed-loop soft exit via `VOOC_DISABLE=1`.
+        // Transient lock/write failure mirrors UFCS `write0 failed`: do NOT latch session or bump count.
         if !self.temp_isolate_disable_node(tr_proto.disable_node()) {
-            log_line("TIMER_RESET SVOOC VOOC_DISABLE=1 failed -> release");
+            log_line("TIMER_RESET SVOOC VOOC_DISABLE=1 failed (transient) -> keep Active");
+            let t = now_ms();
+            if let Some(a) = self.engine.active_mut() {
+                a.last_timer_reset_ms = t;
+                a.pid.last_ms = t;
+            }
             self.restore_temp_proto_disable();
-            let done_ev = self.engine.finish_timer_reset(
-                None, now_ms(), false, 0, 0, cvchg_loaded(&self.env),
-            );
-            self.handle_events(done_ev);
+            self.engine.session.thermal.reset_window(self.engine.batt.batt_temp, t);
             return;
         }
 
-        let (mut exit_ok, mut latest_batt) = (self.env.dry_run, None);
-        let mut offline_hits = 0u32;
-        if !self.env.dry_run {
-            let exit_start = now_ms();
-            while now_ms().saturating_sub(exit_start) < 8000
-                && !STOP_REQUESTED.load(Ordering::Relaxed)
-            {
-                sleep_interruptible(250);
-                let usb_onl = self.read_usb_online_opt();
-                if let Some(b) = self.fetch_valid_batt() {
-                    let (onl, ct, vbus) = (b.wired_online, b.charge_type, b.wired_vbus_mv);
-                    latest_batt = Some(b);
-                    if timer_reset_poll_should_break(usb_onl, onl, &mut offline_hits) {
-                        break;
-                    }
-                    if onl == 1 && svooc_tr_exit_ready(ct, vbus) {
-                        exit_ok = true;
-                        break;
-                    }
-                } else if timer_reset_poll_should_break(usb_onl, 0, &mut offline_hits) {
-                    break;
-                }
-            }
-            if exit_ok && !STOP_REQUESTED.load(Ordering::Relaxed) {
-                sleep_interruptible(500);
-                if self.read_usb_online_opt() == Some(false) {
-                    exit_ok = false;
-                }
-            }
-        }
+        let (exit_ok, exit_batt) = self.wait_svooc_soft_exit(8000, 250, 500);
         let exit_ms = now_ms().saturating_sub(t_start);
         log_line(&format!(
             "TIMER_RESET svooc_exit ok={} ms={} ct={} vbus={}",
             u8::from(exit_ok),
             exit_ms,
-            latest_batt.map_or(self.engine.batt.charge_type, |b| b.charge_type),
-            latest_batt.map_or(self.engine.batt.wired_vbus_mv, |b| b.wired_vbus_mv)
+            exit_batt.map_or(self.engine.batt.charge_type, |b| b.charge_type),
+            exit_batt.map_or(self.engine.batt.wired_vbus_mv, |b| b.wired_vbus_mv)
         ));
         if !exit_ok {
             self.restore_temp_proto_disable();
             let done_ev = self.engine.finish_timer_reset(
-                latest_batt,
+                exit_batt,
                 now_ms(),
                 false,
                 exit_ms,
@@ -1171,6 +1254,9 @@ impl Controller {
             self.handle_events(done_ev);
             return;
         }
+
+        // Sample `pre_ap_seen` only after old session exit + settle so tail frames cannot forge re-handshake.
+        let pre_ap_seen = read_svooc_stat(&self.env).map_or(0, |s| s.ap_seen);
 
         // Stage 3: release only `VOOC_DISABLE` (keep `UFCS_DISABLE` / `PPS_DISABLE` held against CPA race).
         if !self.release_single_temp_disable(tr_proto.disable_node())
@@ -1182,44 +1268,9 @@ impl Controller {
             return;
         }
 
-        let (mut renego_ok, mut poll_ms) = (self.env.dry_run, 0u64);
-        offline_hits = 0;
-        if !self.env.dry_run {
-            let renego_start = now_ms();
-            while poll_ms < 12_000 && !STOP_REQUESTED.load(Ordering::Relaxed) {
-                sleep_interruptible(500);
-                poll_ms = now_ms().saturating_sub(renego_start);
-                let usb_onl = self.read_usb_online_opt();
-                if let Some(b) = self.fetch_valid_batt() {
-                    let (onl, ct, vbus) = (b.wired_online, b.charge_type, b.wired_vbus_mv);
-                    latest_batt = Some(b);
-                    if timer_reset_poll_should_break(usb_onl, onl, &mut offline_hits) {
-                        break;
-                    }
-                    if onl == 0 {
-                        continue;
-                    }
-                    let ap_seen = read_svooc_stat(&self.env).map_or(0, |s| s.ap_seen);
-                    match eval_timer_reset_poll(
-                        tr_proto,
-                        ct,
-                        vbus,
-                        ap_seen,
-                        pre_ap_seen,
-                        &self.engine.caps,
-                    ) {
-                        TimerResetPoll::CompetingProto => break,
-                        TimerResetPoll::Renegotiated => {
-                            renego_ok = true;
-                            break;
-                        }
-                        TimerResetPoll::Continue => {}
-                    }
-                } else if timer_reset_poll_should_break(usb_onl, 0, &mut offline_hits) {
-                    break;
-                }
-            }
-        }
+        let (renego_ok, poll_ms, poll_batt) =
+            self.poll_svooc_renegotiation(tr_proto, pre_ap_seen, 12_000, 500);
+        let latest_batt = poll_batt.or(exit_batt);
 
         // Stage 4: restore competing protocol disables and commit outcome (including Stage 4 verifier / latch).
         self.restore_temp_proto_disable();
