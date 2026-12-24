@@ -1,0 +1,14 @@
+src/rust/control/mod.rs
+  h_e6a7cc95575228 413-415,417-418
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "b0ede7b18faa084a272acd51da994f8b981dd650",
+  "prompts": {},
+  "humans": {
+    "h_e6a7cc95575228": {
+      "author": "Codex <codex@local.invalid>"
+    }
+  }
+}
