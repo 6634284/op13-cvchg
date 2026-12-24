@@ -1,0 +1,32 @@
+README.md
+  h_e6a7cc95575228 5,99-100,105-106,118,121
+src/cvchg.c
+  h_e6a7cc95575228 20,40,133,992,1003,1017,1064-1075,1693-1694,1799,2533,2555,2723,3977,4104
+src/rust/config.rs
+  h_e6a7cc95575228 11,36,38,97,99,101,110,114,303,308,323,380,480,963
+src/rust/control/engine.rs
+  h_e6a7cc95575228 439-440,453-454,926,930,978-980,1056-1057,2215-2226,2742-2745
+src/rust/control/mod.rs
+  h_e6a7cc95575228 310,410-421
+src/rust/control/thresholds.rs
+  h_e6a7cc95575228 432
+src/rust/device.rs
+  h_e6a7cc95575228 19-21,224-228,315,476-487,594,596
+src/rust/tests.rs
+  h_e6a7cc95575228 1722-1737,1796-1815
+src/rust/webui.rs
+  h_e6a7cc95575228 576,587,594
+产物/cvchg/README.md
+  h_e6a7cc95575228 15-16,25,35,39
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "c6b11d81bc395c7a134f9f23bba836174cf48db2",
+  "prompts": {},
+  "humans": {
+    "h_e6a7cc95575228": {
+      "author": "Codex <codex@local.invalid>"
+    }
+  }
+}
