@@ -661,6 +661,10 @@
     var svoocMaxW = num(s.POLICY_SVOOC_MAX_W, 0);
     var ufcsLtSvooc = s.POLICY_UFCS_LT_SVOOC === "1" || (svoocMaxW > 0 && ufcsMaxW + 10 <= svoocMaxW);
     var warmTarget = num(s.POLICY_WARM_TARGET, 495);
+    // GT7 Pro is calibrated to 54.0°C; stale kernel captures must not downgrade the UI.
+    if (String(s.DEVICE_MODEL || "").trim() === "RMX5010" || String(s.DEVICE_MODEL || "").indexOf("RMX5010-") === 0) {
+      warmTarget = Math.max(warmTarget, 540);
+    }
     var overHigh = num(s.POLICY_OVER_HIGH, 510);
     var engageMaxTemp = num(s.POLICY_ENGAGE_MAX_TEMP, warmTarget);
     return {

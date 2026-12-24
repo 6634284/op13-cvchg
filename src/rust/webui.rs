@@ -569,7 +569,12 @@ pub fn cmd_status(env: &SysEnv) -> String {
 
     let ws_parsed = parse_warm_stat(&warm_stat);
     let svs_parsed = parse_svooc_stat(&svooc_stat);
-    let policy_warm_target = if svooc_active_policy {
+    // GT7 Pro's calibrated 54.0°C profile is authoritative.  Older kernels can
+    // report a stale 49.5°C capture after plug-in; never let that downgrade the
+    // active profile target in the overview or effective handover policy.
+    let policy_warm_target = if policy.is_gt7_pro() {
+        policy.warm_target_temp
+    } else if svooc_active_policy {
         svs_parsed
             .as_ref()
             .and_then(crate::control::thresholds::SvoocStat::captured_warm_target)
