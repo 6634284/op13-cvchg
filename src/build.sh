@@ -424,10 +424,16 @@ if [ "$DO_PACK" = "1" ]; then
         "$MODPKG/post-fs-data.sh" \
         "$MODPKG/uninstall.sh" \
         "$MODPKG/customize.sh" \
-        "$MODPKG/bin/webui.sh"; do
+        "$MODPKG/bin/webui.sh" \
+        "$MODPKG/META-INF/com/google/android/update-binary"; do
         [ -f "$shf" ] || { echo "门禁缺失: $shf 不存在，拒绝打包" >&2; exit 1; }
         "$SH_CHECK" -n "$shf"
     done
+    UPD_SCRIPT="$MODPKG/META-INF/com/google/android/updater-script"
+    [ -f "$UPD_SCRIPT" ] && grep -qx '#MAGISK' "$UPD_SCRIPT" || {
+        echo "门禁缺失: $UPD_SCRIPT 缺失或不含 #MAGISK，拒绝打包" >&2
+        exit 1
+    }
     if [ -f "$MODPKG/webroot/app.js" ] && command -v node >/dev/null 2>&1; then
         node -c "$MODPKG/webroot/app.js"
     fi
