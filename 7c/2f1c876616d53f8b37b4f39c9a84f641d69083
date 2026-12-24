@@ -1,0 +1,83 @@
+产物/cvchg/cvchg.conf
+  s_17881829429bff::t_e23560985145de 17
+  s_17881829429bff::t_2f03d7438019e7 32-33
+  s_17881829429bff::t_7894d3ab997f46 55
+  s_17881829429bff::t_6e1236a521f467 2
+  s_17881829429bff::t_e017b115ba41db 31
+产物/cvchg/webroot/index.html
+  s_17881829429bff::t_c673580c9e2a7b 477
+  s_17881829429bff::t_b3bda0eebe1074 318
+  s_17881829429bff::t_f66a21a7554a1a 283
+  s_17881829429bff::t_12161a754b95e1 313
+  s_17881829429bff::t_6af433761aa06a 319
+  s_17881829429bff::t_ed77ff31f15684 304
+  s_17881829429bff::t_a4ab27f1e30b65 314
+  s_17881829429bff::t_e8560ed9269ad4 303
+  s_17881829429bff::t_e34e3eaa158772 512
+src/rust/config.rs
+  s_17881829429bff::t_28d653ed9ad580 325-328
+  s_17881829429bff::t_cd1c51b5de1eb0 993
+  s_17881829429bff::t_02567e59403e4b 101
+src/rust/device.rs
+  s_17881829429bff::t_e3eef2aa4c0c79 19
+  s_17881829429bff::t_27ecd568d7a57d 20
+src/rust/webui.rs
+  s_17881829429bff::t_103e292ab6816b 594
+产物/cvchg/customize.sh
+  s_17881829429bff::t_feabe89007f087 100
+README.md
+  s_17881829429bff::t_f3adb12a8fd496 100
+src/rust/tests.rs
+  s_17881829429bff::t_26c6bd5dab25c6 2245
+  s_17881829429bff::t_14d5cec0d28b90 5848
+  s_17881829429bff::t_bfe16ff7dbdeeb 1811-1816
+  s_17881829429bff::t_c4ad02b7ff82f5 1810
+  s_17881829429bff::t_e545711274ea52 1725
+  s_17881829429bff::t_bcf045b124b011 5821
+  s_17881829429bff::t_d32e34f3e1de98 5868-5879
+src/cvchg.c
+  s_17881829429bff::t_ebf730f8cfdc93 1068
+  s_17881829429bff::t_1d3f5b4d5f5b2d 992
+  s_17881829429bff::t_ee994337cd20dd 1693
+  s_17881829429bff::t_d6e4f27bbca2f7 1002
+  s_17881829429bff::t_d367195b4a471d 1017
+  s_17881829429bff::t_5ff8b9f68bd2a0 20
+  s_17881829429bff::t_81ce8cf78358dc 24
+  s_17881829429bff::t_6d5efa3ec9425c 39
+产物/cvchg/webroot/app.js
+  s_17881829429bff::t_178dc25e99e4ba 135
+  s_17881829429bff::t_4689acac0446be 80
+  s_17881829429bff::t_8c9c39356f85b4 118
+  s_17881829429bff::t_49adf20c2a95d2 665
+  s_17881829429bff::t_14cccc49c6e860 708,710
+  s_17881829429bff::t_353ce8e9966215 723-732
+  s_17881829429bff::t_0b0e2352360562 1251
+  s_17881829429bff::t_30ddfee61d303f 114
+  s_17881829429bff::t_e73bf9dbd1bbec 1249
+  s_17881829429bff::t_2027a607f3024e 117
+  s_17881829429bff::t_64e8258fd82c1e 737
+产物/cvchg/README.md
+  s_17881829429bff::t_d5b9fce4d3a49f 81
+  s_17881829429bff::t_01795eb7c12c30 101
+  s_17881829429bff::t_9f20b92af90f56 35
+  s_17881829429bff::t_c53116f5074cb3 21
+  s_17881829429bff::t_9804d624df3104 76
+  s_17881829429bff::t_950cf7813da65d 78
+  s_17881829429bff::t_d8eaace83b9e2f 82
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "7c2f1c876616d53f8b37b4f39c9a84f641d69083",
+  "prompts": {},
+  "sessions": {
+    "s_17881829429bff": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "e08f65bb-bca0-4d14-93d8-860ff2b28293",
+        "model": "pa/gpt-6-astra"
+      },
+      "human_author": "Codex <codex@local.invalid>"
+    }
+  }
+}
