@@ -417,7 +417,11 @@ pub fn effective_temp_bounds_with_svooc(
 ) -> TempBounds {
     let is_svooc = chgtype.and_then(FastProto::from_chgtype) == Some(FastProto::Svooc)
         || (chgtype.is_none() && svooc_stat.is_some_and(|s| s.warm_act));
-    let warm_or_policy = if is_svooc {
+    // GT7 Pro's calibrated 54.0°C profile has highest priority. A stale 49.5°C
+    // capture from an older kernel must not lower the active control boundary.
+    let warm_or_policy = if policy.is_gt7_pro() {
+        policy.default_engage_max_temp_01c()
+    } else if is_svooc {
         svooc_stat
             .and_then(SvoocStat::captured_warm_target)
             .unwrap_or_else(|| policy.default_engage_max_temp_01c())
