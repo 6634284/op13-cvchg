@@ -311,7 +311,7 @@ pub const BUILTIN_PROFILES: &[DeviceProfile] = &[
     dev_profile!("PKH120",  "OPPO Find N5 Sat",        SocVendor::Qcom, 2, fv: 4520, sp: 4520, pps_sp: 4510, pps_clamp: 4500, vmax: 4525, hred: 4530, fs: 4540, ufcs_cap: 3000,  pps_cap: 5000, vooc_w: 80,  cal: true),
     dev_profile!("OPD2409", "OPPO Pad 4 Pro",          SocVendor::Qcom, 1, fv: 4485, sp: 4485, pps_sp: 4475, pps_clamp: 4450, vmax: 4490, hred: 4495, fs: 4505, ufcs_cap: 4000,  pps_cap: 5000, vooc_w: 67,  cal: true),
     dev_profile!("OPD2413", "OnePlus Pad 2 Pro",       SocVendor::Qcom, 1, fv: 4485, sp: 4485, pps_sp: 4475, pps_clamp: 4450, vmax: 4490, hred: 4495, fs: 4505, ufcs_cap: 4000,  pps_cap: 5000, vooc_w: 67,  cal: true),
-    dev_profile!("RMX5010", "realme GT7 Pro",          SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, ufcs_cap: 9100,  pps_cap: 5000, vooc_w: 120, over_high: 550, cal: true),
+    dev_profile!("RMX5010", "realme GT7 Pro",          SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, ufcs_cap: 10900, pps_cap: 5000, vooc_w: 120, over_high: 550, cal: true),
     dev_profile!("RMX5090", "realme GT7 Pro Racing",   SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, ufcs_cap: 10900, pps_cap: 5000, vooc_w: 120, cal: true),
     dev_profile!("RMX6699", "realme GT8",              SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, ufcs_cap: 9100,  pps_cap: 5000, vooc_w: 100, cal: true),
 

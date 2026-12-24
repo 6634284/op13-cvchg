@@ -1801,12 +1801,12 @@ fn test_gt7_pro_defaults_are_device_scoped() {
     let policy = DevicePolicy::resolve(&env, 0);
     let cfg = Config::default_for(&policy);
     assert!(policy.is_gt7_pro());
-    assert_eq!(policy.ufcs_cap_max, BusMa(9100));
+    assert_eq!(policy.ufcs_cap_max, BusMa(10900));
     assert_eq!(cfg.thermal_target, 530);
     assert_eq!(cfg.engage_max_temp, 540);
     assert_eq!(cfg.engage_resume_temp, 520);
     assert_eq!(cfg.vbat_cv_only, 4495);
-    assert_eq!(cfg.ufcs_cap_max, 9100);
+    assert_eq!(cfg.ufcs_cap_max, 10900);
     assert_eq!(cfg.timer_reset_enable, 1);
     assert_eq!(cfg.shell_temp_inject, 1);
     let mut high_temp_cfg = cfg.clone();
@@ -1818,6 +1818,7 @@ fn test_gt7_pro_defaults_are_device_scoped() {
     assert!(render_default_conf_for_policy(&policy).contains("THERMAL_TARGET=530"));
     assert!(render_default_conf_for_policy(&policy).contains("ENGAGE_MAX_TEMP=540"));
     assert!(render_default_conf_for_policy(&policy).contains("VBAT_CV_ONLY=4495"));
+    assert!(render_default_conf_for_policy(&policy).contains("UFCS_CAP_MAX=10900"));
     assert!(render_default_conf_for_policy(&policy).contains("TIMER_RESET_ENABLE=1"));
     let _ = fs::remove_dir_all(&base);
 }

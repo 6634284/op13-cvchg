@@ -107,7 +107,7 @@ impl Config {
             vooc_enable: 1,
             pps_enable: 1,
             svooc_cv_enable: 1,
-            ufcs_cap_max: if gt7_pro { 9100 } else { policy.ufcs_cap_max.0 },
+            ufcs_cap_max: policy.ufcs_cap_max.0,
             pps_cap_max: policy.pps_cap_max.0,
             svooc_cap_max: policy.svooc_cap_max().0,
             soc_cv_only: 85,
