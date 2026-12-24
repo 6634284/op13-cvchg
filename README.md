@@ -1,6 +1,6 @@
 # 欧加系（一加 / OPPO / 真我）多协议恒压充电控制模块 `cvchg`
 
-适用设备：支持搭载 `oplus_chg_v2` + `/proc/oplus-votable` 的欧加系高通（骁龙 8 Gen3-8 Elite Extreme Gen 6）与联发科（天玑 9300–9600）机型（ColorOS / OxygenOS / realme UI，KernelSU & Magisk）。当前版本 `v2.4.0`（`versionCode=150`）已内置 59 款机型的 DTBO 标定 Profile 和 云端 5 世代 KMI 自动编译的内核负载模块。
+适用设备：支持搭载 `oplus_chg_v2` + `/proc/oplus-votable` 的欧加系高通（骁龙 8 Gen3-8 Elite Extreme Gen 6）与联发科（天玑 9300–9600）机型（ColorOS / OxygenOS / realme UI，KernelSU & Magisk）。当前版本 `v2.4.1`（`versionCode=151`）已内置 59 款机型的 DTBO 标定 Profile 和 云端 5 世代 KMI 自动编译的内核负载模块。
 
 模块不刷分区、不改 `dtbo`、不修改原厂 `oplus_chg_v2.ko` 镜像文件，因此支持**伪回锁**和**越狱模式临时ROOT**设备。模块通过 **用户态 `/proc/oplus-votable` 恒压、闭环温控控制器 和 运行期可逆内核辅助模块 `cvchg.ko`（`ko_abi=7`）**，实现了 **UFCS（`15`）、SVOOC（`14`，AP 机型 100 mA 步进去阶梯恒压 / 高通 ADSP 机型 锚定最高功率阶梯）与 PPS（`8`）多协议恒压充电加速**；**PD（`6`）与普通 5V DCP（`4`）默认旁路交还原厂**。停用、卸载、开启系统旁路充电（PLC）或触发 `>= 49.5°C` 突破温控上限时无残留交还原厂（电芯过压红线 `FAILSAFE` 锁存除外）。
 
@@ -30,7 +30,7 @@
 │   └── build.sh                唯一编译、测试与打包入口（支持单机与多 KMI）
 ├── 产物/
 │   └── cvchg/                  KernelSU / Magisk 模块根目录（编译二进制不入库，构建/CI 生成）
-│       ├── module.prop         模块元信息（v2.4.0 / versionCode=150）
+│       ├── module.prop         模块元信息（v2.4.1 / versionCode=151）
 │       ├── customize.sh        安装权限设置、平台门禁；覆盖升级保留 cvchg.conf 与 logs/ 并自动迁移旧键
 │       ├── service.sh          薄包装 -> exec bin/cvchg service
 │       ├── post-fs-data.sh     薄包装 -> exec bin/cvchg post-fs-data
