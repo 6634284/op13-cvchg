@@ -1,0 +1,32 @@
+产物/cvchg/module.prop
+  s_17881829429bff::t_e7cfd15a1790f6 3-4
+README.md
+  s_17881829429bff::t_0f6e2a38344a57 3
+  s_17881829429bff::t_53b46927b2285e 33
+产物/cvchg/README.md
+  s_17881829429bff::t_19c81a03aaa7cb 123
+  s_17881829429bff::t_696e760e84e497 3,135
+  s_17881829429bff::t_a1945d2a2c9d77 47
+Cargo.toml
+  s_17881829429bff::t_e58a31cca3a6ec 3
+src/rust/sys.rs
+  s_17881829429bff::t_47ceec1f311f07 17
+Cargo.lock
+  s_17881829429bff::t_49be1caff7f502 7
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "04007c2bf7c910fcc1d3a10bab85f14af7a23fa5",
+  "prompts": {},
+  "sessions": {
+    "s_17881829429bff": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "e08f65bb-bca0-4d14-93d8-860ff2b28293",
+        "model": "pa/gpt-6-astra"
+      },
+      "human_author": "Codex <codex@local.invalid>"
+    }
+  }
+}

@@ -1,0 +1,23 @@
+src/rust/webui.rs
+  s_17881829429bff::t_30571833c2ea73 572-577
+src/rust/control/thresholds.rs
+  s_17881829429bff::t_a31d86fd1930f6 420-424
+产物/cvchg/webroot/app.js
+  s_17881829429bff::t_c175811d06d83f 664-667
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "32dc7406e393c6886398404f1b8e0b69d782726c",
+  "prompts": {},
+  "sessions": {
+    "s_17881829429bff": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "e08f65bb-bca0-4d14-93d8-860ff2b28293",
+        "model": "pa/gpt-6-astra"
+      },
+      "human_author": "Codex <codex@local.invalid>"
+    }
+  }
+}
