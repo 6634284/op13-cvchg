@@ -429,7 +429,7 @@ pub fn effective_temp_bounds_with_svooc(
     let engage_max = cfg
         .engage_max_temp
         .min(warm_or_policy.0)
-        .clamp(350, crate::device::MAX_SAFE_TEMP_01C);
+        .clamp(350, policy.max_control_temp_01c());
     let full_hook_max = cfg.full_hook_max_temp.min(engage_max).max(300);
     let engage_resume = cfg.engage_resume_temp.min(engage_max - 10).max(300);
     TempBounds {

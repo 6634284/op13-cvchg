@@ -12,8 +12,8 @@
    - **UFCS（`charge_type=15`）**：默认目标 `SETPOINT=4560 mV`、`FV_TARGET=4560 mV`；接入高压门限 `6500 mV`（与 `BUS_DROP < 6000 mV` 保持 500 mV 滞回）。电流上限由 `min(adapter_power, cpa_power)`、11V 单调查表、`ADAPTER_IMAX_VOTER` 与 `UFCS_CAP_MAX`（按机型 DTBO 自动标定，兼容旧键 `CAP_MAX`）共同收敛，严格尊重原厂 OCP（`IBUS_OVER_VOTER` / `IBAT_OVER_VOTER`）。
    - **PPS（`charge_type=8`）**：按当前机型 `DevicePolicy` 自动标定目标与无阶梯安全钳位（以一加 13 基线为例：`PPS_SETPOINT=4550 mV`、无阶梯钳位 `4480 mV`、独立上限 `PPS_CAP_MAX=5000 mA`，不受低 UFCS 机型 `UFCS_CAP_MAX` 拖累）。默认开启 `LADDER_HOOK_ENABLE=1` 后由 `cvchg.ko` 将末档 `target_vbat` 双向热同步至 `eff_setpoint + LADDER_MV_MARGIN`（默认 `+15 mV`，上限 `FAILSAFE-5`）；若手动关闭 `LADDER_HOOK_ENABLE=0`，`PPS_SETPOINT` 须不高于当前机型 `POLICY_PPS_VALIDATE_MAX_MV`。
    - **SVOOC（`charge_type=14`，默认纳入统一加速体系）**：随 `VOOC_ENABLE=1` 默认开启（可通过 `cvchg.conf` 设 `SVOOC_CV_ENABLE=0` 手动旁路回退），独立封顶 `SVOOC_CAP_MAX`（100 mA 步进）：
-     - **AP VOOCPHY 机型（47 款，含天玑与高通 AP 电荷泵机型）**：由 `cvchg.ko` 提供 100 mA 细步进恒压去阶梯（`svooc_ibus_ma`）、高电量首帧解锁（`svooc_init_cap_ma`）、满充判定拦截（`svooc_full_hook`）、VOOC/VPHY 双层 `49.5°C` WARM 温区抬升（`svooc_warm_hook`）及副电荷泵故障限流（`cp_fault`）。
-     - **高通 ADSP 机型（如一加 13 / 12 / 15 / Find X7 Ultra / GT5 Pro / GT7 Pro）**：硬件由 ADSP 管理电芯阶梯，模块自动切换至 AP 侧温控协同（`VOOC_CURR` 闭环温控 + `T_FG` 只读防断 + `49.5°C` WARM 温区 + 门控壳温协同），完整保留原厂电压曲线与过流保护（`SVOOC_CURR_OCP_VOTER`）。
+     - **AP VOOCPHY 机型（47 款，含天玑与高通 AP 电荷泵机型）**：由 `cvchg.ko` 提供 100 mA 细步进恒压去阶梯（`svooc_ibus_ma`）、高电量首帧解锁（`svooc_init_cap_ma`）、满充判定拦截（`svooc_full_hook`）、按设备 Profile 抬升 VOOC/VPHY WARM（`svooc_warm_hook`）及副电荷泵故障限流（`cp_fault`）。
+     - **高通 ADSP 机型（如一加 13 / 12 / 15 / Find X7 Ultra / GT5 Pro / GT7 Pro）**：硬件由 ADSP 管理电芯阶梯，模块自动切换至 AP 侧温控协同（`VOOC_CURR` 闭环温控 + `T_FG` 只读防断 + Profile WARM 温区 + 门控壳温协同），完整保留原厂电压曲线与过流保护（`SVOOC_CURR_OCP_VOTER`）。
    - **PD（`6`）/ DCP（`4`）/ 未知功率**：主控直接旁路交还原厂，且绝不将快充钩子或壳温注入泄漏到普通 5V / 18W PD / 满充 100% 涓流态。
    - **系统旁路充电（ColorOS PLC）自动让渡与可选强制 Buck 0W**：主控实时监测 `/sys/class/oplus_chg/common/plc`（缺节点时回退检查 `WIRED_CHARGING_DISABLE` 的 `PLC_VOTER`）；一旦检测到系统/游戏助手开启旁路供电（`status=3 enable` 或 `4 wait`），立即释放全部强控 votable（避免 `force_active=1` 覆盖内核 `PLC_VOTER`）、关闭全部内核钩子并还原壳温注入，完整交还原厂；内置 180s Watchdog（`status=5 timeout -> 3`）续期防抖，关闭旁路后连续确证退出即平滑恢复接管。针对第三方 UFCS/PPS 在 ≤95% 电量下被原厂拉入 CP 策略（`1000–1500 mA`）继续慢充的问题，提供可选开关 `BYPASS_FORCE_BUCK`（默认关闭，跨 C15–C17 同步 `/proc/oplus-votable/PLC_FORCE_BUCK`），开启后仅在系统旁路模式下强制切 5V Buck 实现 0W 真断充（不影响正常快充，旁路输入上限约 10W）。
    - **三协议开关（`UFCS_ENABLE` / `VOOC_ENABLE` / `PPS_ENABLE`）**：对应控制 `{UFCS,VOOC,PPS}_DISABLE` 节点，切换后需**物理重新拔插充电器**生效；三者禁止同时关闭（前后端均拦截，运行期兜底恢复 `PPS_ENABLE=1`）。
@@ -22,7 +22,7 @@
    - **临界阻尼速度型 PI 温控（外环）**：以 30s 滑动窗口计算温升速率（预测展示仅正向外推），采用匹配 $I^2 R$ 的电流缩放速度型 PI 律 + 稳态死区（`[target-0.4°C, target+0.1°C]` 锁流）+ 极缓升流（`<= 22 mA/s`）+ **Anti-Windup**，允许小幅超调后平滑回落并稳在 `THERMAL_TARGET`。
    - **温度门控 `shell_back` 壳温注入（默认开启）**：仅向 `shell_back` 热区写 `emul_temp`（范围 `35.0–45.0°C`，默认 `36.0°C`，满足内核 `|shell_back - batt_temp| <= 14.9°C` 校验），并采用滞回温度门控——**UFCS/PPS 在电池 ≥37.0°C 自动介入（≤35.0°C 释放），SVOOC 在 ≥33.0°C 自动介入（≤31.5°C 释放）**；低温、非快充、拔线、高温退回、旁路、FAILSAFE 或满充时保持原厂真实壳温（写 `0` 瞬时还原）。
    - **全协议保护板电量计 `T_FG` 只读防断**：`cvchg.ko` 只读采集保护板 NTC/电量计芯片温度（绝不篡改原厂 80.0°C `TFG_VOTER` 硬断红线），在 72.0–77.5°C 提前平滑降流，覆盖 UFCS / PPS / SVOOC（含 AP 与 ADSP）。
-   - **统一高温退回（`>= ENGAGE_MAX_TEMP`，默认 `495` = 49.5°C）**：全机型/全协议统一收口至 `49.5°C`（低于所有机型原厂 50.0–51.0°C `OVER_HIGH` 红线），达到即清空全部强控节点、关闭内核钩子、还原壳温注入并写入 `logs/.ht_hold` 完整交还原厂；降温至 `<= ENGAGE_RESUME_TEMP`（默认 `475` = 47.5°C）自动恢复。
+   - **按设备 Profile 高温退回（`>= ENGAGE_MAX_TEMP`）**：通用机型默认收口至 `49.5°C`，realme GT7 Pro（`RMX5010`）默认收口至 `54.0°C`；达到即清空全部强控节点、关闭内核钩子、还原壳温注入并写入 `logs/.ht_hold` 完整交还原厂，降温至对应 `ENGAGE_RESUME_TEMP` 自动恢复。
 
 3. **过压红线、CP 压差保护、`TIMER_RESET`、`BUS_DROP` 与满充复充**
    - **11V 电荷泵 VBUS 余量保护与硬断收敛**：在 11V 轨（`< 10.2V`）主动保持 `CP_HEADROOM` 压差余量（`9780 / 9850 mV`，避免高阻/老化电芯触发 SC8547 等电荷泵 10.0V OVP 反复断路），并辅以 11V 开路尖峰跌落检测（`HwTripDetector`）即时 85% 降流收敛。
@@ -32,11 +32,11 @@
 4. **内核辅助 `cvchg.ko`（`ko_abi=7`）**
    - **`vote` kprobe（`full_hook` + SVOOC 满充票协同）**：严格按 `votable->name` 白名单过滤，`full_hook=1` 仅拦截 `PPS_DISABLE` / `PPS_NOT_ALLOW` / `UFCS_DISABLE` / `UFCS_NOT_ALLOW` 下的 `CHG_FULL_VOTER`（`en=0`）、`CHG_FULL_COOL_VOTER` 与 `CHG_FULL_WARM_VOTER`（`en=0, val=0`）；`svooc_full_hook=1` 独立扩展至 `VOOC_DISABLE` / `VOOC_NOT_ALLOW`，防止提前满充锁死退回 5V。
    - **`puc_strategy_get_data` kprobe（`ladder_hook`）**：通过 `puc2_strategy_register` 自动锚点定位函数与结构偏移，先校验整表再双向热同步改写末档 `target_vbat`，关钩子或卸载时恢复原值；校验或表满 fail-closed 停写（状态见 `puc_stat`）。
-   - **WARM 温区改写（`warm_hook` / `svooc_warm_hook`，统一 `44.0 → 49.5°C`）**：跨 C14–C17 自动扫描 UFCS/PPS（`monitor_work` / `normal_range` / `init+reset` + `gauge_update_work` / `pps_charge_allow_check`）与 SVOOC（VOOC/VPHY 双层）滞回指纹，四重连续字段值域校验后统一将 WARM 门槛抬至 `49.5°C`（保留原厂 `50.0/51.0°C+` `OVER_HIGH` 过温强杀），消除 `44.5°C` `SWITCH_TEMP_RANGE` 与 `43.0°C` `BATT_TEMP_VOTER` 锁 5V；关闭/高温/拔线/卸载原子恢复 `44.0°C`。
+   - **WARM 温区改写（`warm_hook` / `svooc_warm_hook`，按设备 Profile）**：跨 C14–C17 自动扫描 UFCS/PPS（`monitor_work` / `normal_range` / `init+reset` + `gauge_update_work` / `pps_charge_allow_check`）与 SVOOC（VOOC/VPHY 双层）滞回指纹，四重连续字段值域校验后抬升 WARM 门槛；通用机型默认 `49.5°C`，realme GT7 Pro（`RMX5010`）使用 `54.0°C`（保留原厂 `OVER_HIGH` 过温强杀），消除 `44.5°C` `SWITCH_TEMP_RANGE` 与 `43.0°C` `BATT_TEMP_VOTER` 锁 5V；关闭/高温/拔线/卸载原子恢复 `44.0°C`。
    - **UFCS PDO 就绪位自愈（`pdo_hook`）**：跨 C15–C17 零硬编码扫描 `oplus_chg_adsp_ufcs_pdo_set`，在 UFCS 接管期拦截 `ufcs_power_ready` 超时竞态死锁并自动复位就绪位，同时用户态对 `UFCS_CURR` 实施 50 mA 量化去重，根治温控微步刷写导致 `ibat` 冻结撞高压掉 5V。
    - **SVOOC AP 去阶梯与高电量首帧解锁（`svooc_ibus_ma` / `svooc_init_cap_ma` / `svooc_full_hook`）**：仅作用于 AP VOOCPHY 机型（ADSP 机型 `ap_seen=0` 零侵入），提供 100 mA 细步进直控（含 PCC 旁路与副 CP 3A 故障限流）、首帧 `ASK_CURRENT_LEVEL` 握手解锁与确定性协议回落、以及 `0x5a -> 0x58` 满充退出拦截（状态见 18 列 `svooc_stat`）。
    - **保护板电量计温度只读探针（`tfg_stat`）**：只读挂载 `oplus_mms_gauge_real_temp`，输出 `ok temp01 seq` 供用户态在 `72.0–77.5°C` 提前平滑降流，绝不干扰原厂 `80.0°C` `TFG_VOTER`。
-   - **统一生命周期**：`full_hook` / `ladder_hook` / `pdo_hook` / `svooc_full_hook` 仅在对应协议接管期开启，`warm_hook` / `svooc_warm_hook` 在插电在线、`< 49.5°C`、非 `FAILSAFE`、非满充时按协议开启（含 ≥41°C 热插预挂）；待机、拔线、高温、旁路、停服务、卸载一律清 `0`。
+   - **统一生命周期**：`full_hook` / `ladder_hook` / `pdo_hook` / `svooc_full_hook` 仅在对应协议接管期开启，`warm_hook` / `svooc_warm_hook` 在插电在线、低于设备 Profile 温区、非 `FAILSAFE`、非满充时按协议开启（含 ≥41°C 热插预挂）；待机、拔线、高温、旁路、停服务、卸载一律清 `0`。
 
 ---
 

@@ -573,7 +573,7 @@ pub fn cmd_status(env: &SysEnv) -> String {
         svs_parsed
             .as_ref()
             .and_then(crate::control::thresholds::SvoocStat::captured_warm_target)
-            .unwrap_or_else(|| crate::units::Temp01C(policy.warm_target_temp.0.min(495)))
+            .unwrap_or(policy.warm_target_temp)
     } else {
         ws_parsed
             .as_ref()
@@ -584,14 +584,14 @@ pub fn cmd_status(env: &SysEnv) -> String {
         svs_parsed
             .as_ref()
             .and_then(crate::control::thresholds::SvoocStat::captured_warm_hi)
-            .unwrap_or_else(|| crate::units::Temp01C(policy.over_high_temp.0.min(500)))
+            .unwrap_or(policy.over_high_temp)
     } else {
         ws_parsed
             .as_ref()
             .and_then(|w| w.captured_over_high_temp(None))
             .unwrap_or(policy.over_high_temp)
     };
-    // Unified safe temperature ceiling (`495` = 49.5°C across all devices & protocols).
+    // Device-profile temperature ceiling, with 49.5°C retained as the generic default.
     let policy_engage_max = effective_temp_bounds_with_svooc(
         &Config::default_for(&policy),
         &policy,
