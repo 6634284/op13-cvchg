@@ -77,7 +77,7 @@
 
   var ERR_MAP = {
     cvchg_not_loaded: "cvchg 内核模块未加载",
-    invalid_temp_bounds: "高温退回阈值无效：需满足 30°C ≤ 恢复 < 退回 ≤ 49.5°C",
+    invalid_temp_bounds: "高温退回阈值无效：需满足 30°C ≤ 恢复 < 退回 ≤ 当前机型上限",
     invalid_value: "参数超出安全校验范围，请检查输入",
     fv_lt_setpoint: "FV 节点上限 FV_TARGET 不能小于恒压目标 SETPOINT",
     pps_sp_needs_ladder: "关闭阶梯钩子前，请先将 PPS_SETPOINT 降至 ≤4490mV",
@@ -111,11 +111,11 @@
 
   // Tab 2 全部表单字段统一定义：[confKey, inputId, label, scale, defaultVal, isHv]
   var FORM_FIELDS = [
-    ["THERMAL_TARGET",          "inThermalTarget",    "目标平衡温度",             10, 450,   false],
+    ["THERMAL_TARGET",          "inThermalTarget",    "目标平衡温度",             10, 530,   false],
     ["DERATE_FLOOR_MA",         "inThermalFloor",     "温控最低电流",             1,  910,   false],
     ["SHELL_TEMP_INJECT_VAL",   "inShellInjectVal",   "自定义注入壳温",           10, 360,   false],
-    ["ENGAGE_MAX_TEMP",         "inEngageMaxTemp",    "退回阈值 MAX_TEMP",        10, 495,   false],
-    ["ENGAGE_RESUME_TEMP",      "inEngageResumeTemp", "恢复阈值 RESUME_TEMP",     10, 475,   false],
+    ["ENGAGE_MAX_TEMP",         "inEngageMaxTemp",    "退回阈值 MAX_TEMP",        10, 540,   false],
+    ["ENGAGE_RESUME_TEMP",      "inEngageResumeTemp", "恢复阈值 RESUME_TEMP",     10, 520,   false],
     ["UFCS_CAP_MAX",            "inCapMax",           "UFCS_CAP_MAX",            1,  9100,  false],
     ["PPS_CAP_MAX",             "inPpsCapMax",        "PPS_CAP_MAX",             1,  5000,  false],
     ["SVOOC_CAP_MAX",           "inSvoocCapMax",      "SVOOC_CAP_MAX",           1,  9100,  false],
@@ -132,7 +132,7 @@
     ["KD",                      "inKd",               "KD",                      1,  6,     false],
     ["TERM_CURR",               "inTermCurr",         "TERM_CURR",               1,  1100,  false],
     ["TERM_SOC",                "inTermSoc",          "TERM_SOC",                1,  100,   false],
-    ["FULL_HOOK_MAX_TEMP",      "inFullHookTemp",     "FULL_HOOK_MAX_TEMP",      10, 495,   false],
+    ["FULL_HOOK_MAX_TEMP",      "inFullHookTemp",     "FULL_HOOK_MAX_TEMP",      10, 540,   false],
     ["LADDER_MV_MARGIN",        "inLadderMargin",     "LADDER_MV_MARGIN",        1,  15,    false],
     ["RAMP_COARSE_MA",          "inRampCoarse",       "RAMP_COARSE_MA",          1,  500,   false],
     ["RAMP_COARSE_BELOW_PCT",   "inRampPct",          "RAMP_COARSE_BELOW_PCT",   1,  100,   false],
@@ -662,7 +662,7 @@
     var ufcsLtSvooc = s.POLICY_UFCS_LT_SVOOC === "1" || (svoocMaxW > 0 && ufcsMaxW + 10 <= svoocMaxW);
     var warmTarget = num(s.POLICY_WARM_TARGET, 495);
     var overHigh = num(s.POLICY_OVER_HIGH, 510);
-    var engageMaxTemp = num(s.POLICY_ENGAGE_MAX_TEMP, 495);
+    var engageMaxTemp = num(s.POLICY_ENGAGE_MAX_TEMP, warmTarget);
     return {
       fvDefault: fvDefault,
       ppsClamp: ppsClamp,
@@ -705,9 +705,9 @@
     if (code === "pps_sp_needs_ladder") {
       base = "关闭阶梯钩子前，请先将 PPS_SETPOINT 降至 ≤" + pol.ppsValMax + "mV";
     } else if (code === "invalid_temp_bounds") {
-      base = "高温退回阈值无效：需满足 30°C ≤ 恢复 < 退回 ≤ 49.5°C";
+      base = "高温退回阈值无效：需满足 30°C ≤ 恢复 < 退回 ≤ 当前机型上限";
     } else if (code === "invalid_value" && kv && kv.DETAIL === "THERMAL_TARGET") {
-      base = "目标平衡温度需在 30.0 – 49.5°C 范围内";
+      base = "目标平衡温度超出当前机型温控上限";
     } else {
       base = ERR_MAP[code] || (fallbackMsg + (code ? (": " + code) : (res && res.code !== 0 ? (" (exit=" + res.code + ")") : "")));
     }
@@ -720,11 +720,21 @@
     var warmC = (pol.warmTarget / 10).toFixed(1);
     var overC = (pol.overHigh / 10).toFixed(1);
 
+    var tempMaxC = (pol.engageMaxTemp / 10).toFixed(1);
+    var resumeMaxC = ((pol.engageMaxTemp - 1) / 10).toFixed(1);
+    ["inThermalTarget", "inEngageMaxTemp", "inFullHookTemp"].forEach(function (id) {
+      if ($(id)) $(id).max = tempMaxC;
+    });
+    if ($("inEngageResumeTemp")) $("inEngageResumeTemp").max = resumeMaxC;
+    setText("thermalTargetSub", "30 – " + tempMaxC + " °C · PI 闭环稳态目标");
+    setText("engageMaxTempSub", "35 – " + tempMaxC + " °C · 达到即交还原厂");
+    setText("engageResumeTempSub", "30 – " + resumeMaxC + " °C · 须低于退回阈值");
+    setText("fullHookTempSub", "30 – " + tempMaxC + " °C");
     if ($("inPpsCapMax")) $("inPpsCapMax").max = "6000";
     setText("ufcsCapMaxSub", "500 – 13700 mA");
     setText("ppsCapMaxSub", "500 – 6000 mA");
     setText("svoocCapMaxSub", "500 – 12700 mA（100mA 步进）");
-    setText("warmDesc", "覆盖 UFCS / PPS / SVOOC，接管期自动抬升至 " + warmC + "°C，保留原厂 " + overC + "°C 高温保护");
+    setText("warmDesc", "覆盖 UFCS / PPS / SVOOC，接管期自动抬升至 " + warmC + "°C；设备策略 OVER_HIGH=" + overC + "°C，目标必须低于该温区上限");
     setText(
       "hvBaselineDesc",
       "默认按机型基线锁定，解锁后可修改"
@@ -1236,9 +1246,9 @@
         : (svCvBypassed
             ? "SVOOC 协议已开启（配置文件 SVOOC_CV_ENABLE=0 手动旁路加速）"
             : (apVphyCap
-                ? "AP VOOCPHY 架构：开启后默认启用 100mA 去阶梯恒压加速与 49.5°C 温区"
+                ? "AP VOOCPHY 架构：开启后默认启用 100mA 去阶梯恒压加速与 Profile WARM 温区"
                 : (adspAssistCap
-                    ? "高通 ADSP 架构：开启后默认启用 VOOC_CURR 闭环温控与 49.5°C 温区（保留原厂电芯阶梯）"
+                    ? "高通 ADSP 架构：开启后默认启用 VOOC_CURR 闭环温控与 Profile WARM 温区（保留原厂电芯阶梯）"
                     : "控制 SVOOC 协议开关")))
     );
     setText("ppsDesc", ppsDisCap ? "控制 PPS 协议开关（默认接管恒压与闭环温控）" : "当前设备缺少 PPS_DISABLE 节点，由原厂托管");

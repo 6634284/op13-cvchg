@@ -591,7 +591,7 @@ pub fn cmd_status(env: &SysEnv) -> String {
             .and_then(|w| w.captured_over_high_temp(None))
             .unwrap_or(policy.over_high_temp)
     };
-    // Device-profile temperature ceiling, with 49.5°C retained as the generic default.
+    // Device-profile temperature ceiling: generic devices retain their calibrated limit, GT7 Pro supports 54.0°C.
     let policy_engage_max = effective_temp_bounds_with_svooc(
         &Config::default_for(&policy),
         &policy,

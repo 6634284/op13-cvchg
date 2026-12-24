@@ -1722,6 +1722,7 @@ fn test_device_policy_invariants_and_lookup_boundaries() {
         if p.model == "RMX5010" {
             assert_eq!(pol.over_high_temp, Temp01C(550), "model={}", p.model);
             assert_eq!(pol.warm_target_temp, Temp01C(540), "model={}", p.model);
+            assert_eq!(pol.max_control_temp_01c(), 540, "model={}", p.model);
             assert_eq!(
                 pol.default_engage_max_temp_01c(),
                 Temp01C(540),
@@ -1806,7 +1807,13 @@ fn test_gt7_pro_defaults_are_device_scoped() {
     assert_eq!(cfg.engage_resume_temp, 520);
     assert_eq!(cfg.vbat_cv_only, 4495);
     assert_eq!(cfg.ufcs_cap_max, 9100);
-    assert_eq!(cfg.shell_temp_inject, 0);
+    assert_eq!(cfg.shell_temp_inject, 1);
+    let mut high_temp_cfg = cfg.clone();
+    high_temp_cfg.thermal_target = 540;
+    high_temp_cfg.engage_max_temp = 540;
+    high_temp_cfg.engage_resume_temp = 520;
+    high_temp_cfg.full_hook_max_temp = 540;
+    assert!(high_temp_cfg.validate_for(&policy).is_ok());
     assert!(render_default_conf_for_policy(&policy).contains("THERMAL_TARGET=530"));
     assert!(render_default_conf_for_policy(&policy).contains("ENGAGE_MAX_TEMP=540"));
     assert!(render_default_conf_for_policy(&policy).contains("VBAT_CV_ONLY=4495"));
@@ -2235,7 +2242,7 @@ fn test_phase1b_seven_virtual_device_simulation_matrix() {
         assert_eq!(cfg.full_hook_max_temp, 495);
         assert_eq!(check_conf_file(&env).0, 0);
 
-        // Setting ENGAGE_MAX_TEMP=500 on MT6993 OVER_HIGH=500 MUST be rejected to prevent 49.5-50.0C conflict
+        // Generic MT6993 remains capped at its calibrated 49.5°C WARM target.
         let (rc_t, out_t) =
             dispatch_webui(&env, &["set_conf".into(), "ENGAGE_MAX_TEMP=500".into()]);
         assert_eq!(rc_t, 1);
@@ -5811,7 +5818,7 @@ fn test_svooc_p0_p1_p2_audit_fixes() {
 }
 
 #[test]
-fn test_tfg_guard_adsp_assist_and_unified_495_temp_bounds() {
+fn test_tfg_guard_adsp_assist_and_profile_temp_bounds() {
     use crate::control::thresholds::{KernelSafetyParseResult, KernelSafetyVote, TfgStat};
     use crate::control::{parse_tfg_stat, ControlOut, TfgGuardState, ADSP_VOOC_RATCHET_SOC};
 
@@ -5838,7 +5845,7 @@ fn test_tfg_guard_adsp_assist_and_unified_495_temp_bounds() {
     );
     assert!(!tg.active);
 
-    // 2. Unified 49.5°C (495) ceiling across BOTH OP13 (OVER_HIGH=510) and MT6993 (OVER_HIGH=500)
+    // 2. Device-profile limits: generic devices remain at 49.5°C; GT7 Pro permits 54.0°C.
     for model in ["PJZ110", "PLG110"] {
         let pol = DevicePolicy::from_profile(lookup_profile(model).unwrap(), "6.6-android15-8-4k");
         let mut cfg = Config::default_for(&pol);
@@ -5858,6 +5865,18 @@ fn test_tfg_guard_adsp_assist_and_unified_495_temp_bounds() {
         assert_eq!(cfg.engage_max_temp, 495);
         assert_eq!(cfg.full_hook_max_temp, 495);
     }
+    let gt7 = DevicePolicy::from_profile(lookup_profile("RMX5010").unwrap(), "6.6-android15-8-4k");
+    let mut gt7_cfg = Config::default_for(&gt7);
+    gt7_cfg.thermal_target = 540;
+    gt7_cfg.engage_max_temp = 540;
+    gt7_cfg.engage_resume_temp = 520;
+    gt7_cfg.full_hook_max_temp = 540;
+    assert!(gt7_cfg.validate_for(&gt7).is_ok());
+    gt7_cfg.engage_resume_temp = 540;
+    assert!(gt7_cfg.validate_for(&gt7).is_err());
+    gt7_cfg.engage_resume_temp = 520;
+    gt7_cfg.thermal_target = 541;
+    assert!(gt7_cfg.validate_for(&gt7).is_err());
 
     // 3. Unified SVOOC_CV_ENABLE=1 on ADSP PJZ110:
     //    - Enters AdspVoocAssist (VOOC_CURR + COOL_DOWN=0 + svooc_warm=49.5C + shell_back), NEVER touches FV_MAX or svooc_full

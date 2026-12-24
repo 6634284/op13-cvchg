@@ -18,7 +18,7 @@
    - **系统旁路充电（ColorOS PLC）自动让渡与可选强制 Buck 0W**：主控实时监测 `/sys/class/oplus_chg/common/plc`（缺节点时回退检查 `WIRED_CHARGING_DISABLE` 的 `PLC_VOTER`）；一旦检测到系统/游戏助手开启旁路供电（`status=3 enable` 或 `4 wait`），立即释放全部强控 votable（避免 `force_active=1` 覆盖内核 `PLC_VOTER`）、关闭全部内核钩子并还原壳温注入，完整交还原厂；内置 180s Watchdog（`status=5 timeout -> 3`）续期防抖，关闭旁路后连续确证退出即平滑恢复接管。针对第三方 UFCS/PPS 在 ≤95% 电量下被原厂拉入 CP 策略（`1000–1500 mA`）继续慢充的问题，提供可选开关 `BYPASS_FORCE_BUCK`（默认关闭，跨 C15–C17 同步 `/proc/oplus-votable/PLC_FORCE_BUCK`），开启后仅在系统旁路模式下强制切 5V Buck 实现 0W 真断充（不影响正常快充，旁路输入上限约 10W）。
    - **三协议开关（`UFCS_ENABLE` / `VOOC_ENABLE` / `PPS_ENABLE`）**：对应控制 `{UFCS,VOOC,PPS}_DISABLE` 节点，切换后需**物理重新拔插充电器**生效；三者禁止同时关闭（前后端均拦截，运行期兜底恢复 `PPS_ENABLE=1`）。
 
-2. **闭环预测温控、门控壳温注入、只读 `T_FG` 与 49.5°C 统一高温退回**
+2. **闭环预测温控、门控壳温注入、只读 `T_FG` 与按设备策略高温退回**
    - **临界阻尼速度型 PI 温控（外环）**：以 30s 滑动窗口计算温升速率（预测展示仅正向外推），采用匹配 $I^2 R$ 的电流缩放速度型 PI 律 + 稳态死区（`[target-0.4°C, target+0.1°C]` 锁流）+ 极缓升流（`<= 22 mA/s`）+ **Anti-Windup**，允许小幅超调后平滑回落并稳在 `THERMAL_TARGET`。
    - **温度门控 `shell_back` 壳温注入（默认开启）**：仅向 `shell_back` 热区写 `emul_temp`（范围 `35.0–45.0°C`，默认 `36.0°C`，满足内核 `|shell_back - batt_temp| <= 14.9°C` 校验），并采用滞回温度门控——**UFCS/PPS 在电池 ≥37.0°C 自动介入（≤35.0°C 释放），SVOOC 在 ≥33.0°C 自动介入（≤31.5°C 释放）**；低温、非快充、拔线、高温退回、旁路、FAILSAFE 或满充时保持原厂真实壳温（写 `0` 瞬时还原）。
    - **全协议保护板电量计 `T_FG` 只读防断**：`cvchg.ko` 只读采集保护板 NTC/电量计芯片温度（绝不篡改原厂 80.0°C `TFG_VOTER` 硬断红线），在 72.0–77.5°C 提前平滑降流，覆盖 UFCS / PPS / SVOOC（含 AP 与 ADSP）。
@@ -32,7 +32,7 @@
 4. **内核辅助 `cvchg.ko`（`ko_abi=7`）**
    - **`vote` kprobe（`full_hook` + SVOOC 满充票协同）**：严格按 `votable->name` 白名单过滤，`full_hook=1` 仅拦截 `PPS_DISABLE` / `PPS_NOT_ALLOW` / `UFCS_DISABLE` / `UFCS_NOT_ALLOW` 下的 `CHG_FULL_VOTER`（`en=0`）、`CHG_FULL_COOL_VOTER` 与 `CHG_FULL_WARM_VOTER`（`en=0, val=0`）；`svooc_full_hook=1` 独立扩展至 `VOOC_DISABLE` / `VOOC_NOT_ALLOW`，防止提前满充锁死退回 5V。
    - **`puc_strategy_get_data` kprobe（`ladder_hook`）**：通过 `puc2_strategy_register` 自动锚点定位函数与结构偏移，先校验整表再双向热同步改写末档 `target_vbat`，关钩子或卸载时恢复原值；校验或表满 fail-closed 停写（状态见 `puc_stat`）。
-   - **WARM 温区改写（`warm_hook` / `svooc_warm_hook`，按设备 Profile）**：跨 C14–C17 自动扫描 UFCS/PPS（`monitor_work` / `normal_range` / `init+reset` + `gauge_update_work` / `pps_charge_allow_check`）与 SVOOC（VOOC/VPHY 双层）滞回指纹，四重连续字段值域校验后抬升 WARM 门槛；通用机型默认 `49.5°C`，realme GT7 Pro（`RMX5010`）使用 `54.0°C`（保留原厂 `OVER_HIGH` 过温强杀），消除 `44.5°C` `SWITCH_TEMP_RANGE` 与 `43.0°C` `BATT_TEMP_VOTER` 锁 5V；关闭/高温/拔线/卸载原子恢复 `44.0°C`。
+   - **WARM 温区改写（`warm_hook` / `svooc_warm_hook`，按设备 Profile）**：跨 C14–C17 自动扫描 UFCS/PPS（`monitor_work` / `normal_range` / `init+reset` + `gauge_update_work` / `pps_charge_allow_check`）与 SVOOC（VOOC/VPHY 双层）滞回指纹，四重连续字段值域校验后抬升 WARM 门槛；通用机型默认 `49.5°C`，realme GT7 Pro（`RMX5010`）使用 `54.0°C`（GT7 Pro WARM 目标为 `54.0°C`，不再按原厂 `50.0°C` 门槛截断；仍受设备策略与内核指纹校验约束），消除 `44.5°C` `SWITCH_TEMP_RANGE` 与 `43.0°C` `BATT_TEMP_VOTER` 锁 5V；关闭/高温/拔线/卸载原子恢复 `44.0°C`。
    - **UFCS PDO 就绪位自愈（`pdo_hook`）**：跨 C15–C17 零硬编码扫描 `oplus_chg_adsp_ufcs_pdo_set`，在 UFCS 接管期拦截 `ufcs_power_ready` 超时竞态死锁并自动复位就绪位，同时用户态对 `UFCS_CURR` 实施 50 mA 量化去重，根治温控微步刷写导致 `ibat` 冻结撞高压掉 5V。
    - **SVOOC AP 去阶梯与高电量首帧解锁（`svooc_ibus_ma` / `svooc_init_cap_ma` / `svooc_full_hook`）**：仅作用于 AP VOOCPHY 机型（ADSP 机型 `ap_seen=0` 零侵入），提供 100 mA 细步进直控（含 PCC 旁路与副 CP 3A 故障限流）、首帧 `ASK_CURRENT_LEVEL` 握手解锁与确定性协议回落、以及 `0x5a -> 0x58` 满充退出拦截（状态见 18 列 `svooc_stat`）。
    - **保护板电量计温度只读探针（`tfg_stat`）**：只读挂载 `oplus_mms_gauge_real_temp`，输出 `ok temp01 seq` 供用户态在 `72.0–77.5°C` 提前平滑降流，绝不干扰原厂 `80.0°C` `TFG_VOTER`。
@@ -73,13 +73,13 @@ cvchg/
 | 协议开关 | `VOOC_ENABLE` | `1` | `0` / `1`（`1` 时默认启用 SVOOC 加速；`0` 禁用 SVOOC） |
 | 协议开关 | `PPS_ENABLE` | `1` | `0` / `1`（三协议不可全关） |
 | 协议开关 | `SVOOC_CV_ENABLE` | `1` | `0` / `1`（默认 `1` 随 `VOOC_ENABLE` 统一启用；仅作配置文件旁路回退口） |
-| 闭环温控 | `THERMAL_TARGET` | `450` | `300..495`（`0.1°C`，默认 `45.0°C`） |
+| 闭环温控 | `THERMAL_TARGET` | `450` | `300..设备策略上限`（`0.1°C`；GT7 Pro 上限 `540`） |
 | 闭环温控 | `DERATE_FLOOR_MA` | `910` | `300..2000`（mA，温控最低电流天花板） |
-| 壳温注入 | `SHELL_TEMP_INJECT` | `1` | `0` / `1`（默认开启 + 温度门控：UFCS/PPS ≥37°C、SVOOC ≥33°C 自动写入，低温保持原厂） |
+| 壳温注入 | `SHELL_TEMP_INJECT` | `1` | `0` / `1`（默认开启，覆盖 GT7 Pro；按温度门控：UFCS/PPS ≥37°C、SVOOC ≥33°C 自动写入，低温保持原厂） |
 | 壳温注入 | `SHELL_TEMP_INJECT_VAL` | `360` | `350..450`（`0.1°C`，默认 `36.0°C`；满足内核 `\|壳温-电芯温\| <= 14.9°C` 校验） |
 | 旁路增强 | `BYPASS_FORCE_BUCK` | `0` | `0` / `1`（默认关闭；1=同步 `PLC_FORCE_BUCK` 强制旁路走 5V Buck 0W 真断充，不改正常快充） |
-| 高温交还 | `ENGAGE_MAX_TEMP` | `495` | `350..495`（`0.1°C`，全机型/全协议统一安全上限，达到即交还原厂） |
-| 高温交还 | `ENGAGE_RESUME_TEMP` | `475` | `300..< ENGAGE_MAX_TEMP`（滞回恢复门限） |
+| 高温交还 | `ENGAGE_MAX_TEMP` | 按 Profile | `350..设备策略上限`（`0.1°C`；GT7 Pro 上限 `540`，达到即交还原厂） |
+| 高温交还 | `ENGAGE_RESUME_TEMP` | 按 Profile | `300..< ENGAGE_MAX_TEMP`（滞回恢复门限；GT7 Pro 默认 `520`） |
 | 电流上限 | `UFCS_CAP_MAX` | `9100` | `500..13700`（mA，仅控制 UFCS；按机型 DTBO 标定，向后兼容旧键 `CAP_MAX`） |
 | 电流上限 | `PPS_CAP_MAX` | `5000` | `500..6000`（mA，独立控制 PPS 电流上限，与机型表解耦） |
 | 电流上限 | `SVOOC_CAP_MAX` | `9100` | `500..12700`（mA，独立控制 SVOOC 11V 总线电流上限，100mA 步进） |
@@ -98,7 +98,7 @@ cvchg/
 | CV_ONLY | `SOC_CV_ONLY` | `85` | `0..100`（`%`） |
 | CV_ONLY | `VBAT_CV_ONLY` | `4560` | `4000..4600`（mV） |
 | 内核钩子 | `FULL_HOOK_ENABLE` | `1` | `0` / `1`（接管期启用 UFCS/PPS/SVOOC(AP) 满充票拦截） |
-| 内核钩子 | `FULL_HOOK_MAX_TEMP` | `495` | `300..495`（`0.1°C`，钩子温度安全阀） |
+| 内核钩子 | `FULL_HOOK_MAX_TEMP` | 按 Profile | `300..设备策略上限`（`0.1°C`，钩子温度安全阀） |
 | 内核钩子 | `LADDER_HOOK_ENABLE` | `1` | `0` / `1`（接管期改写阶梯末档电压） |
 | 内核钩子 | `LADDER_MV_MARGIN` | `15` | `0..40`（mV，末档 = `min(eff_setpoint + margin, FAILSAFE-5)`，钳在 `4400..4590`） |
 | Timer Reset | `TIMER_RESET_ENABLE` | `1` | `0` / `1`（UFCS 走 `mmi_chg`；AP-SVOOC 走 `VOOC_DISABLE`；禁止 PPS） |

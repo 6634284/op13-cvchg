@@ -17,11 +17,11 @@
  *     svooc_full_hook=1 时独立扩展至 VOOC_DISABLE / VOOC_NOT_ALLOW；
  *     绝不误伤 CHG_DISABLE 及 BATT_TEMP/BTB_TEMP/IBAT_OVER 等安全 voter。
  *
- *  C) WARM 温区门槛运行期改写（warm_hook，按设备 Profile 抬升 44.0℃）
+ *  C) WARM 温区门槛运行期改写（warm_hook，按设备 Profile 抬升 44.0℃，GT7 Pro 至 54.0℃）
  *     跨 C14~C17 动态扫描 oplus_ufcs_monitor_work / oplus_pps_monitor_work 中的 ±1.0℃ 滞回
  *     指纹（辅以 normal_range / init+reset 回退及 gauge_update_work / pps_charge_allow_check
  *     覆盖 5V 冷插电重入检查），定位堆上 default_*_normal_high_temp 与 *_normal_high_temp；
- *     写前四重连续值域指纹校验（保留原厂 50.0/51.0℃+ OVER_HIGH 过温保护），消除 44.5℃
+ *     写前四重连续值域指纹校验（GT7 Pro WARM 目标 54.0℃，不按原厂 50.0℃门槛截断），消除 44.5℃
  *     SWITCH_TEMP_RANGE 强退与 43.0℃ BATT_TEMP_VOTER 重入锁死；warm_hook=0 或 rmmod 时持锁
  *     原子写回原值 440。
  *
@@ -36,7 +36,7 @@
  *
  *  E) SVOOC AP/ADSP 钩子组（svooc_ibus_ma / svooc_init_cap_ma / svooc_full_hook / svooc_warm_hook）
  *     AP VOOCPHY 机型支持 100mA 细步进去阶梯直控（含 PCC 旁路与副 CP 3A 故障限流）、首帧
- *     ASK_CURRENT_LEVEL 解锁、0x5a->0x58 满充退出拦截及 VOOC/VPHY 双层 44.0->49.5℃ WARM 抬升；
+ *     ASK_CURRENT_LEVEL 解锁、0x5a->0x58 满充退出拦截及 VOOC/VPHY 双层 Profile WARM 门槛抬升；
  *     高通 ADSP 机型 AP 直控钩子零侵入（ap_seen=0），协同启用设备 Profile 温区。
  *
  *  F) 保护板电量计温度只读探针（tfg_stat）
@@ -989,7 +989,7 @@ module_param_cb(puc_stat, &puc_stat_ops, NULL, 0444);
 MODULE_PARM_DESC(puc_stat, "read: calls patched kprobe_ok poisoned ladder_src desc_off skipped skip_reason");
 
 /* ============================================================================
- * 钩子 C：WARM 温区门槛运行期可逆改写（warm_hook，按设备 Profile 抬升 44.0℃）
+ * 钩子 C：WARM 温区门槛运行期可逆改写（warm_hook，按设备 Profile 抬升 44.0℃，GT7 Pro 至 54.0℃）
  *
  * 背景（反汇编 C14~C17 多代 oplus_chg_v2.ko 确认）：
  *   - UFCS / PPS 的 44.5℃ 触发 SWITCH_TEMP_RANGE(0x13)、44.5℃ 进入 WARM(0x11) 投
@@ -999,7 +999,7 @@ MODULE_PARM_DESC(puc_stat, "read: calls patched kprobe_ok poisoned ladder_src de
  *       *_batt_over_high_temp = 500/510/530，紧邻 -4 为 *_normal_low_temp = 350)。
  *   - oplus_chg_v2.ko 在 vendor_dlkm 极早期即完成 probe()，运行期不再调用 OF 读取函数，
  *     因此无法在用户态启动后靠 kretprobe(of_property_read_variable_u32_array) 拦截；
- *     改为运行期直接定位并改写堆上该对字段，同时保留 50.0/51.0℃+ 原厂过温强杀，且支持
+ *     改为运行期直接定位并改写堆上该对字段；GT7 Pro 按 Profile 将 WARM 门槛抬升至 54.0℃，并支持
  *     warm_hook=0 / 高温达到设备上限交还 / rmmod 时持锁原子写回原值 440（零残留）。
  *
  * 跨版本零硬编码自定位（全代高通/天玑固件静态验证零误判）：
@@ -1014,7 +1014,7 @@ MODULE_PARM_DESC(puc_stat, "read: calls patched kprobe_ok poisoned ladder_src de
  *      - PPS ：oplus_pps_charge_allow_check（重入前执行）中 ldr+sub #10 最大偏移；
  *      用同一 delta 推出 def_off，与 monitor_work 共享同一个协议槽位（指向同一堆地址）。
  * ==========================================================================*/
-#define WARM_TARGET_TEMP_DEFAULT 495	/* 默认 49.5℃；用户态按设备 Profile 写入运行期目标 */
+#define WARM_TARGET_TEMP_DEFAULT 540	/* 默认 54.0℃；用户态按设备 Profile 写入运行期目标 */
 #define WARM_SCAN_MAX_INSNS   6144	/* 0x6000B，覆盖高通/天玑 C14~C17 超长 monitor_work（实测最高 4961 条）*/
 #define WARM_SUB10_MAX_INSNS  256	/* 0x400B，覆盖 gauge_update / allow_check */
 #define WARM_MAX_CANDS        16
@@ -1065,7 +1065,7 @@ MODULE_PARM_DESC(warm_hook, "1 = raise UFCS/PPS WARM threshold per warm_target_t
 
 static int warm_target_temp = WARM_TARGET_TEMP_DEFAULT;
 module_param(warm_target_temp, int, 0644);
-MODULE_PARM_DESC(warm_target_temp, "WARM hook target in 0.1C units (device policy, default 495)");
+MODULE_PARM_DESC(warm_target_temp, "WARM hook target in 0.1C units (device policy, default 540)");
 
 static inline s32 warm_target_for_over_high(s32 over_high)
 {
@@ -1690,7 +1690,7 @@ static int warm_apply_slot_locked(struct warm_slot *s, unsigned long def_a,
 		v_nh  = (s32)puc_rd_u32((const void *)nh_a);
 		v_hi  = (s32)puc_rd_u32((const void *)hi_a);
 		v_def = (s32)puc_rd_u32((const void *)def_a);
-		/* 按设备策略写入目标，始终保留原厂 OVER_HIGH 前 0.5℃ 的独立保护 */
+		/* 按设备策略写入目标；目标仍必须严格低于识别出的 OVER_HIGH */
 		tgt = warm_target_for_over_high(v_hi);
 
 		/* 四重连续字段指纹校验（fail-closed）：
