@@ -2551,82 +2551,7 @@ impl ControlEngine {
         self.note_win_voter(&mut ev, out.win_voter, out.target_current, out.should_write);
         self.csv(&mut ev, &format!("adj={} err={} int={}", out.adjust, error, integral));
 
-        // Stage 4 post-`VOOC_DISABLE` verification runs AFTER all protection cuts & `pid.step()`
-        // so same-tick `CP_HEADROOM`/`HW_TRIP`/`EMERG`/`HARD_RED` and PID raise limiters cannot falsely latch.
-        if proto == FastProto::Svooc {
-            if let Some(mut v) = self.session.svooc_tr_verify.take() {
-                let req = v.req_ibus_ma();
-                let (cur_tgt, ratchet_cap_ma, freeze_raise, ir_drop_hold) = self
-                    .active()
-                    .map(|a| {
-                        (
-                            a.target.0,
-                            a.pid.ratchet.cap.map(|c| c.0),
-                            a.pid.freeze_raise,
-                            a.pid.ir_drop_hold,
-                        )
-                    })
-                    .unwrap_or((0, None, false, false));
-                let vbus_hold_raise = trip_armed
-                    || (v_high
-                        && !self.batt.discharging
-                        && ibat_ibus.0 >= 500
-                        && is_cp_vbus_in_11v_band(self.batt.wired_vbus_mv)
-                        && self.batt.wired_vbus_mv >= vbus_warn);
-                let raise_limited_below_req = cur_tgt < req
-                    && (freeze_raise
-                        || ir_drop_hold
-                        || vbus_hold_raise
-                        || self.batt.vbat_mv >= self.eff.warn);
-                let own_limited = !v_high
-                    || self.batt.discharging
-                    || cv_only
-                    || self.batt.vbat_mv >= self.eff.stop
-                    || eff_cap < req
-                    || eff_thermal_ceil.0 < req
-                    || ratchet_cap_ma.is_some_and(|c| c < req)
-                    || kernel_safety.is_some_and(|k| k.0 < req)
-                    || tfg_protect.is_some_and(|t| t.0 < req)
-                    || raise_limited_below_req;
-                match v.step(now, ibat_ibus, own_limited) {
-                    SvoocTrVerifyOutcome::Pending => self.session.svooc_tr_verify = Some(v),
-                    SvoocTrVerifyOutcome::Passed => {
-                        Self::log(
-                            &mut ev,
-                            format!("SVOOC_TR_VERIFY ok ibus={} req>={}mA (60s sustained)", ibat_ibus.0, req),
-                        );
-                    }
-                    SvoocTrVerifyOutcome::Cancelled => {
-                        Self::log(
-                            &mut ev,
-                            format!(
-                                "SVOOC_TR_VERIFY cancelled (own_limit) ibus={} tgt={} ceil={} cap={} ratchet={} vbat={} warn={} stop={} fr={} ir={} vh={} cv={}",
-                                ibat_ibus.0,
-                                cur_tgt,
-                                eff_thermal_ceil.0,
-                                eff_cap,
-                                ratchet_cap_ma.unwrap_or(-1),
-                                self.batt.vbat_mv,
-                                self.eff.warn,
-                                self.eff.stop,
-                                u8::from(freeze_raise),
-                                u8::from(ir_drop_hold),
-                                u8::from(vbus_hold_raise),
-                                u8::from(cv_only)
-                            ),
-                        );
-                    }
-                    SvoocTrVerifyOutcome::LatchFailed(why) => {
-                        self.session.svooc_tr_latched = true;
-                        Self::log(
-                            &mut ev,
-                            format!("SVOOC_TR_LATCH reason={} ibus={} req>={}mA", why, ibat_ibus.0, req),
-                        );
-                        self.csv(&mut ev, "SVOOC_TR_LATCH");
-                    }
-                }
-            }
-        }
+        self.step_svooc_tr_verify(now, &ctx, &mut ev);
 
         let mut sleep_ms = proto.cv_poll_ms(self.batt.vbat_mv, &self.eff);
         if trip_armed
@@ -2639,6 +2564,99 @@ impl ControlEngine {
             sleep_ms = sleep_ms.min(500);
         }
         self.finish_tick(obs, ev, sleep_ms, out.force_write)
+    }
+
+    /// Stage 4 post-`VOOC_DISABLE` verification: runs AFTER all protection cuts & `pid.step()`
+    /// so same-tick `CP_HEADROOM`/`HW_TRIP`/`EMERG`/`HARD_RED` and PID raise limiters cannot falsely latch.
+    fn step_svooc_tr_verify(&mut self, now: u64, ctx: &ActiveTickCtx, ev: &mut Vec<TickEvent>) {
+        if ctx.proto != FastProto::Svooc {
+            return;
+        }
+        let Some(mut v) = self.session.svooc_tr_verify.take() else {
+            return;
+        };
+        let req = v.req_ibus_ma();
+        let eff_thermal_ceil = match ctx.tfg_protect {
+            Some(tc) => BusMa(ctx.ceiling.0.min(tc.0)),
+            None => ctx.ceiling,
+        };
+        let (vbus_warn, _) = cp_vbus_headroom_bounds();
+        let (cur_tgt, ratchet_cap_ma, freeze_raise, ir_drop_hold, trip_armed) = self
+            .active()
+            .map(|a| {
+                (
+                    a.target.0,
+                    a.pid.ratchet.cap.map(|c| c.0),
+                    a.pid.freeze_raise,
+                    a.pid.ir_drop_hold,
+                    a.pid.hw_trip.is_armed(),
+                )
+            })
+            .unwrap_or((0, None, false, false, false));
+        let vbus_hold_raise = trip_armed
+            || (ctx.v_high
+                && !self.batt.discharging
+                && ctx.ibat_ibus.0 >= 500
+                && is_cp_vbus_in_11v_band(self.batt.wired_vbus_mv)
+                && self.batt.wired_vbus_mv >= vbus_warn);
+        let raise_limited_below_req = cur_tgt < req
+            && (freeze_raise
+                || ir_drop_hold
+                || vbus_hold_raise
+                || self.batt.vbat_mv >= self.eff.warn);
+        let own_limited = !ctx.v_high
+            || self.batt.discharging
+            || ctx.cv_only
+            || self.batt.vbat_mv >= self.eff.stop
+            || ctx.eff_cap < req
+            || eff_thermal_ceil.0 < req
+            || ratchet_cap_ma.is_some_and(|c| c < req)
+            || ctx.kernel_safety.is_some_and(|k| k.0 < req)
+            || ctx.tfg_protect.is_some_and(|t| t.0 < req)
+            || raise_limited_below_req;
+        match v.step(now, ctx.ibat_ibus, own_limited) {
+            SvoocTrVerifyOutcome::Pending => self.session.svooc_tr_verify = Some(v),
+            SvoocTrVerifyOutcome::Passed => {
+                Self::log(
+                    ev,
+                    format!(
+                        "SVOOC_TR_VERIFY ok ibus={} req>={}mA (60s sustained)",
+                        ctx.ibat_ibus.0, req
+                    ),
+                );
+            }
+            SvoocTrVerifyOutcome::Cancelled => {
+                Self::log(
+                    ev,
+                    format!(
+                        "SVOOC_TR_VERIFY cancelled (own_limit) ibus={} tgt={} ceil={} cap={} ratchet={} vbat={} warn={} stop={} fr={} ir={} vh={} cv={}",
+                        ctx.ibat_ibus.0,
+                        cur_tgt,
+                        eff_thermal_ceil.0,
+                        ctx.eff_cap,
+                        ratchet_cap_ma.unwrap_or(-1),
+                        self.batt.vbat_mv,
+                        self.eff.warn,
+                        self.eff.stop,
+                        u8::from(freeze_raise),
+                        u8::from(ir_drop_hold),
+                        u8::from(vbus_hold_raise),
+                        u8::from(ctx.cv_only)
+                    ),
+                );
+            }
+            SvoocTrVerifyOutcome::LatchFailed(why) => {
+                self.session.svooc_tr_latched = true;
+                Self::log(
+                    ev,
+                    format!(
+                        "SVOOC_TR_LATCH reason={} ibus={} req>={}mA",
+                        why, ctx.ibat_ibus.0, req
+                    ),
+                );
+                self.csv(ev, "SVOOC_TR_LATCH");
+            }
+        }
     }
 
     fn try_bus_drop(
