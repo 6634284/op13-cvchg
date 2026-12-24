@@ -56,8 +56,11 @@ pub use pid::{
 pub use proto::CurrentActuator;
 #[cfg(test)]
 pub use proto::{
-    compute_pps_envelope, FastProto, PpsEnvContext, PpsEnvInput, TimerResetStrategy,
-    PPS_HOLD_MAX_MS, PPS_PRE_WARN_HIGH_R_MARGIN_MV, PPS_PRE_WARN_MARGIN_MV, PPS_RAMP_SETTLE_MS,
+    compute_pps_envelope, FastProto, PpsEnvContext, PpsEnvInput, PpsVbusFloorGuard,
+    TimerResetStrategy, PPS_FLOOR_RELIEF_OFFSET_CELL_MA, PPS_HOLD_MAX_MS,
+    PPS_KERNEL_DEADBAND_CELL_MA, PPS_PRE_WARN_HIGH_R_MARGIN_MV, PPS_PRE_WARN_MARGIN_MV,
+    PPS_RAMP_SETTLE_MS, PPS_STOP_BRAKE_CELL_MA, PPS_VBUS_FLOOR_DROP_RESET_MV,
+    PPS_VBUS_FLOOR_HOLD_MS, PPS_VBUS_FLOOR_MARGIN_MV,
 };
 use proto::TimerResetStrategy as TrStrategy;
 #[cfg(test)]

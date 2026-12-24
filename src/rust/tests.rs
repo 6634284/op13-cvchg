@@ -80,6 +80,7 @@ fn compute_pps_envelope_with_ctx(
         eff,
         gauge,
         proto,
+        series: CellSeries::S2,
         vbat: CellMv(vbat_mv),
         ibat_ibus: BusMa(ibat_ibus_ma),
         soc,
@@ -4838,18 +4839,24 @@ fn test_pkx110_1s_pps_ibus_guard_and_wide_r_zero_fp() {
     assert_eq!(ibus_0958, BusMa(4380));
     assert_eq!(ibus_1631, BusMa(3197));
 
-    let env_stop = compute_pps_envelope_with_ctx(
-        &eff_pkx,
-        &g,
-        8,
-        4551,
-        ibus_0958.0,
-        67,
-        false,
-        true,
-        PpsEnvContext::default(),
+    let env_stop = compute_pps_env_new(PpsEnvInput {
+        eff: &eff_pkx,
+        gauge: &g,
+        proto: FastProto::Pps,
+        series: CellSeries::S1,
+        vbat: CellMv(4551),
+        ibat_ibus: ibus_0958,
+        soc: 67,
+        discharging: false,
+        v_high_ok: true,
+        ctx: PpsEnvContext::default(),
+    })
+    .map(|v| v.0)
+    .unwrap_or(0);
+    assert_eq!(
+        env_stop, 4255,
+        "1S STOP_ZONE fast-rise must clamp to cell-side -250mA (ibus-125 = 4255mA), not ibus-250 or 8511mA"
     );
-    assert_eq!(env_stop, 4130, "1S STOP_ZONE fast-rise must clamp to ibus-250 (4130mA), not 8511mA");
 
     let cut = TwoStageArbiter::build_hard_red_cut(FastProto::Pps, false, ibus_1631, BusMa(4464), BusMa(4464));
     assert!(
@@ -7546,3 +7553,352 @@ fn test_svooc_tr_audit_fixes_restore_retry_pre_ap_seen_and_self_limits() {
     let _ = set_disable_node(&env, "VOOC_DISABLE", 0);
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn test_pps_stop_brake_series_scaling_and_vbus_floor_guard() {
+    use crate::control::{
+        PpsVbusFloorGuard, PPS_FLOOR_RELIEF_OFFSET_CELL_MA, PPS_KERNEL_DEADBAND_CELL_MA,
+        PPS_STOP_BRAKE_CELL_MA, PPS_VBUS_FLOOR_DROP_RESET_MV, PPS_VBUS_FLOOR_HOLD_MS,
+        PPS_VBUS_FLOOR_MARGIN_MV,
+    };
+
+    let cfg = Config::default();
+    let eff_pps = compute_eff_thresholds(&cfg, 8); // setpoint=4550, stop=4530, warn=4495
+
+    // 1. compute_pps_envelope fast-brake scales with CellSeries (cell-side -250mA):
+    //    2S 1:1 -> ibus - 250, 1S 2:1 CP -> ibus - 125 (avoids 1S cell -500mA fast-cut trip).
+    let mut g = GaugeTracker::default();
+    g.update_sample(CellMv(4530), CellMa(2000), CellSeries::S2, true, 1000);
+    g.update_sample(CellMv(4542), CellMa(2000), CellSeries::S2, true, 2000); // dv=+12, 4542+12>=4550
+    let env_2s = compute_pps_env_new(PpsEnvInput {
+        eff: &eff_pps,
+        gauge: &g,
+        proto: FastProto::Pps,
+        series: CellSeries::S2,
+        vbat: CellMv(4542),
+        ibat_ibus: BusMa(2000),
+        soc: 85,
+        discharging: false,
+        v_high_ok: true,
+        ctx: PpsEnvContext::default(),
+    });
+    assert_eq!(env_2s, Some(BusMa(2000 - PPS_STOP_BRAKE_CELL_MA)));
+
+    let env_1s = compute_pps_env_new(PpsEnvInput {
+        eff: &eff_pps,
+        gauge: &g,
+        proto: FastProto::Pps,
+        series: CellSeries::S1,
+        vbat: CellMv(4542),
+        ibat_ibus: BusMa(2000),
+        soc: 85,
+        discharging: false,
+        v_high_ok: true,
+        ctx: PpsEnvContext::default(),
+    });
+    assert_eq!(env_1s, Some(BusMa(2000 - PPS_STOP_BRAKE_CELL_MA / 2)));
+
+    // 2. PpsVbusFloorGuard 2S & 1S direct unit verification
+    let mut g_steady = GaugeTracker::default();
+    g_steady.update_sample(CellMv(4447), CellMa(1190), CellSeries::S2, true, 10_000);
+    g_steady.update_sample(CellMv(4448), CellMa(1200), CellSeries::S2, true, 11_000); // seen_fresh=true, dv=+1, !stale
+
+    let pjd_cfg = Config {
+        setpoint: 4470,
+        pps_setpoint: 4460,
+        stop_zone: 4440,
+        warn_zone: 4410,
+        volt_max: 4475,
+        hard_red: 4480,
+        failsafe: 4490,
+        ..Config::default()
+    };
+    let eff_pjd = compute_eff_thresholds(&pjd_cfg, 8);
+    assert_eq!(eff_pjd.setpoint, 4460);
+
+    #[allow(clippy::too_many_arguments)]
+    fn mk_reg<'a>(
+        cfg: &'a Config,
+        eff: &'a EffThresholds,
+        gauge: &'a GaugeTracker,
+        series: CellSeries,
+        vbat: i64,
+        vbus: i64,
+        ibat_ibus: i64,
+        target: i64,
+        cv_only: bool,
+        thermal: i64,
+        ks: Option<BusMa>,
+    ) -> RegInput<'a> {
+        RegInput {
+            cfg,
+            eff,
+            gauge,
+            proto: FastProto::Pps,
+            series,
+            vbat: CellMv(vbat),
+            vbus_mv: vbus,
+            ibat_ibus: BusMa(ibat_ibus),
+            soc: 93,
+            discharging: false,
+            v_high_ok: true,
+            cv_only,
+            cap: BusMa(5000),
+            tfg_protect: None,
+            thermal_ceil: BusMa(thermal),
+            pps_env: Some(BusMa(ibat_ibus + 100)),
+            kernel_safety: ks,
+            dt_ms: 500,
+            target: BusMa(target),
+            last_written: BusMa(target),
+            cool_mode: false,
+        }
+    }
+
+    // 2a. 2S: armed at tick 0, accumulates 2000ms (4 x 500ms), aligns to ibat_ibus - 100
+    let mut guard = PpsVbusFloorGuard::default();
+    let inp_2s = mk_reg(&pjd_cfg, &eff_pjd, &g_steady, CellSeries::S2, 4448, 8896, 1200, 890, true, 5000, None);
+    assert_eq!(guard.evaluate(&inp_2s, 500, false, None), None); // arm (elapsed=0)
+    assert!(guard.armed);
+    assert_eq!(guard.evaluate(&inp_2s, 500, false, None), None); // 500ms
+    assert_eq!(guard.evaluate(&inp_2s, 500, false, None), None); // 1000ms
+    assert_eq!(guard.evaluate(&inp_2s, 500, false, None), None); // 1500ms
+    let r2s = guard.evaluate(&inp_2s, 500, false, None); // 2000ms -> fire!
+    assert_eq!(r2s, Some(BusMa(1200 - PPS_FLOOR_RELIEF_OFFSET_CELL_MA)));
+    assert!(!guard.armed, "guard must clear after issuing relief");
+
+    // 2b. 1S 2:1 CP: bus deadband is 100mA (>100mA triggers), relief offset is 50mA
+    let inp_1s_in_db = mk_reg(
+        &pjd_cfg,
+        &eff_pjd,
+        &g_steady,
+        CellSeries::S1,
+        4448,
+        8896,
+        1000,
+        1000 - PPS_KERNEL_DEADBAND_CELL_MA / 2, // diff == 100mA (inside deadband, must NOT arm)
+        true,
+        5000,
+        None,
+    );
+    assert_eq!(guard.evaluate(&inp_1s_in_db, 500, false, None), None);
+    assert!(!guard.armed, "1S diff == 100mA bus (200mA cell) is inside deadband");
+
+    let inp_1s_stuck = mk_reg(&pjd_cfg, &eff_pjd, &g_steady, CellSeries::S1, 4448, 8896, 1000, 870, true, 5000, None);
+    assert_eq!(guard.evaluate(&inp_1s_stuck, 500, false, None), None); // arm
+    assert_eq!(
+        guard.evaluate(&inp_1s_stuck, PPS_VBUS_FLOOR_HOLD_MS as i64, false, None),
+        Some(BusMa(1000 - PPS_FLOOR_RELIEF_OFFSET_CELL_MA / 2))
+    );
+
+    // 2c. VBUS actively dropping >= 30mV resets elapsed timer & re-anchors (not stuck!)
+    let inp_hi = mk_reg(&pjd_cfg, &eff_pjd, &g_steady, CellSeries::S2, 4448, 8950, 1200, 890, true, 5000, None);
+    assert_eq!(guard.evaluate(&inp_hi, 500, false, None), None); // arm @ 8950
+    assert_eq!(guard.evaluate(&inp_hi, 1500, false, None), None); // 1500ms
+    let inp_dropped = mk_reg(
+        &pjd_cfg,
+        &eff_pjd,
+        &g_steady,
+        CellSeries::S2,
+        4448,
+        8950 - PPS_VBUS_FLOOR_DROP_RESET_MV,
+        1200,
+        890,
+        true,
+        5000,
+        None,
+    );
+    assert_eq!(guard.evaluate(&inp_dropped, 600, false, None), None); // reset!
+    assert_eq!(guard.elapsed_ms, 0, "actual VBUS drop >= 30mV must reset floor-stall timer");
+    assert_eq!(guard.anchor_vbus_mv, 8920);
+
+    // 2d. Strict gate invariants: !cv_only, vbat > setpoint-5, vbus > 2*vbat+60, rising_to_sp, SoftRatchet
+    guard.clear();
+    let inp_no_cv = mk_reg(&pjd_cfg, &eff_pjd, &g_steady, CellSeries::S2, 4448, 8896, 1200, 890, false, 5000, None);
+    assert_eq!(guard.evaluate(&inp_no_cv, 2500, false, None), None);
+    assert!(!guard.armed, "must not arm outside CV_ONLY");
+
+    let inp_near_sp = mk_reg(&pjd_cfg, &eff_pjd, &g_steady, CellSeries::S2, 4456, 8912, 1200, 890, true, 5000, None);
+    assert_eq!(guard.evaluate(&inp_near_sp, 2500, false, None), None);
+    assert!(!guard.armed, "must not arm inside CV_DEADBAND_MV (4456 > 4455)");
+
+    let inp_vbus_headroom = mk_reg(
+        &pjd_cfg,
+        &eff_pjd,
+        &g_steady,
+        CellSeries::S2,
+        4448,
+        4448 * 2 + PPS_VBUS_FLOOR_MARGIN_MV + 1,
+        1200,
+        890,
+        true,
+        5000,
+        None,
+    );
+    assert_eq!(guard.evaluate(&inp_vbus_headroom, 2500, false, None), None);
+    assert!(!guard.armed, "must not arm when VBUS has >60mV headroom above 2*vbat");
+
+    let mut g_rise = GaugeTracker::default();
+    g_rise.update_sample(CellMv(4440), CellMa(1200), CellSeries::S2, true, 10_000);
+    g_rise.update_sample(CellMv(4452), CellMa(1200), CellSeries::S2, true, 11_000); // dv=+12, 4452+12>=4460
+    let inp_rise = mk_reg(&pjd_cfg, &eff_pjd, &g_rise, CellSeries::S2, 4452, 8904, 1200, 890, true, 5000, None);
+    assert_eq!(guard.evaluate(&inp_rise, 2500, false, None), None);
+    assert!(!guard.armed, "must not arm on rising edge toward setpoint");
+
+    // SoftRatchet cap <= target blocks relief
+    guard.clear();
+    assert_eq!(guard.evaluate(&inp_2s, 500, false, Some(BusMa(890))), None);
+    assert_eq!(
+        guard.evaluate(&inp_2s, 2500, false, Some(BusMa(890))),
+        None,
+        "SoftRatchet cap <= target must suppress floor relief"
+    );
+
+    // 3. Stage B safety/thermal ceiling strictly dominates PidState::step() floor relief
+    let mut pid = PidState::default();
+    let inp_th = mk_reg(&pjd_cfg, &eff_pjd, &g_steady, CellSeries::S2, 4448, 8896, 1200, 890, true, 890, None);
+    let _ = pid.step(&inp_th); // arm
+    let out_th = pid.step(&RegInput { dt_ms: 2500, ..inp_th });
+    assert_eq!(out_th.target_current, BusMa(890), "thermal ceiling must still cap relief");
+    assert!(!out_th.pps_floor_relief, "suppressed relief must not report pps_floor_relief");
+    assert!(!out_th.should_write, "unchanged thermal-capped target must not rewrite");
+
+    let inp_ks = mk_reg(&pjd_cfg, &eff_pjd, &g_steady, CellSeries::S2, 4448, 8896, 1200, 890, true, 5000, Some(BusMa(800)));
+    let _ = pid.step(&inp_ks);
+    let out_ks = pid.step(&RegInput { dt_ms: 2500, ..inp_ks });
+    assert_eq!(out_ks.target_current, BusMa(800), "KernelSafety must strictly win over relief");
+    assert!(!out_ks.pps_floor_relief);
+}
+
+#[test]
+fn test_pjd110_pps_cv_only_vbus_floor_deadlock_relief_end_to_end() {
+    use crate::control::{ControlEngine, StartupObs, TickEvent};
+
+    // Reproduces the exact real-device PJD110 (4470mV / pps_sp=4460 / stop=4440) tail sequence
+    // from cvchg-diag-PJD110-20261224-063543/csv/cvchg-run-1798065065.csv rows [812..948]:
+    // 1) Enters CV_ONLY at vbat=4460mV;
+    // 2) Brief load dip -> rebound triggers PPS_ENV fast-brake (1240 -> 899 -> 890mA);
+    // 3) VBUS is pinned at 8894..8898mV (vbus_min = 2*vbat) with ibat=1181..1214mA (>890+200mA);
+    // 4) After 2.0s stuck at floor, ControlEngine emits PPS_FLOOR_RELIEF aligning target to
+    //    ibat - 100 = 1114mA (inside kernel ±200mA deadband, preventing 5x request vbus too low).
+    let prof = lookup_profile("PJD110").expect("PJD110 profile");
+    let policy = DevicePolicy::from_profile(prof, "6.1-android14-11-4k");
+    let mut cfg = Config::default_for(&policy);
+    cfg.pps_cap_max = 6000;
+    let caps = PlatformCaps {
+        has_ufcs_curr: true,
+        has_pps_curr: true,
+        has_vooc_curr: true,
+        has_ap_voocphy: false,
+        ap_voocphy_known_adsp: true,
+        has_ufcs_disable: true,
+        has_vooc_disable: true,
+        has_pps_disable: true,
+        has_fv_max: true,
+        has_cool_down: true,
+        has_gauge_update: true,
+        has_chg_disable: true,
+        has_plc_force_buck: true,
+        has_shell_back_tz: true,
+    };
+    let (mut engine, _) = ControlEngine::new(cfg, policy, caps, true);
+    let _ = engine.init_session(&StartupObs {
+        now_ms: 500,
+        dry_run: false,
+        cvchg_loaded: true,
+        init_temp: Some(353),
+        ht_hold_exists: false,
+        plc_on: false,
+        plc_status: "0".to_string(),
+        warm_stat: None,
+        svooc_stat: None,
+    });
+
+    let mk_obs = |now_ms: u64, soc: i64, vbat: i64, ibat: i64, vbus: i64| TickObs {
+        now_ms,
+        usb_online: Some(true),
+        batt: Some(BatteryLog {
+            batt_temp: 353,
+            shell_temp: 353,
+            vbat_mv: vbat,
+            ibat_ma: ibat,
+            discharging: false,
+            ui_soc: soc,
+            wired_online: 1,
+            charge_type: 8,
+            wired_vbus_mv: vbus,
+            led_on: false,
+            batt_rm: 3940,
+            batt_fcc: 4420,
+            batt_soh: 90,
+            ..BatteryLog::default()
+        }),
+        adapter_power: 55_000,
+        cpa_power: 55_000,
+        cvchg_loaded: true,
+        ..TickObs::default()
+    };
+
+    // Engage at SOC 92, then touch vbat=4460 to enter CV_ONLY
+    let _ = engine.step_tick(&mk_obs(1_000, 92, 4445, 1320, 8910));
+    let _ = engine.step_tick(&mk_obs(2_000, 92, 4450, 1327, 8915));
+    let _ = engine.step_tick(&mk_obs(3_000, 92, 4460, 1327, 8925));
+    assert!(
+        engine.active().is_some_and(|a| a.cv_stage.is_cv_only()),
+        "must enter CV_ONLY at vbat=4460"
+    );
+
+    // Load dip to 4423 / 920mA followed by rebound to 4447 / 1181mA -> PPS_ENV fast-brake cuts target
+    let _ = engine.step_tick(&mk_obs(4_000, 92, 4423, 920, 8884));
+    let _ = engine.step_tick(&mk_obs(5_000, 93, 4447, 1181, 8894));
+    let cut_tgt = engine.active().unwrap().target.0;
+    assert!(
+        cut_tgt <= 950,
+        "rebound fast-brake should cut target into <=950mA (creating >200mA floor stall), got {}",
+        cut_tgt
+    );
+
+    // Hold 200ms ticks stuck at vbus=8894..8898mV (2*vbat=8894..8898mV) with ibat=1181..1214mA
+    let mut saw_relief_log = false;
+    let mut relief_at_ms = 0u64;
+    for step in 1..=15u64 {
+        let t = 5_000 + step * 200;
+        let (vbat, ibat, vbus) = if step < 6 {
+            (4447, 1181, 8894)
+        } else if step < 11 {
+            (4448, 1179, 8898)
+        } else {
+            (4449, 1214, 8896)
+        };
+        let out = engine.step_tick(&mk_obs(t, 93, vbat, ibat, vbus));
+        for ev in &out.events {
+            if let TickEvent::Log(msg) = ev {
+                if msg.contains("PPS_FLOOR_RELIEF") {
+                    saw_relief_log = true;
+                    relief_at_ms = t;
+                }
+            }
+        }
+        if saw_relief_log {
+            break;
+        }
+    }
+
+    assert!(saw_relief_log, "engine must emit PPS_FLOOR_RELIEF after >=2s stuck at 2*vbat floor");
+    assert!(
+        (7_000..=7_600).contains(&relief_at_ms),
+        "relief should fire right after 2.0s hold (expected 7000..7600ms, got {}ms)",
+        relief_at_ms
+    );
+    let new_tgt = engine.active().unwrap().target.0;
+    assert_eq!(
+        new_tgt, 1114,
+        "relief target must align inside kernel deadband at ibat(1214) - 100 = 1114mA"
+    );
+    assert!(
+        1214 - new_tgt <= 200 && new_tgt < 1214,
+        "new_tgt={} must clear >200mA kernel request-vbus-too-low without rising above ibat=1214",
+        new_tgt
+    );
+}
+

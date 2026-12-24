@@ -10,7 +10,8 @@ use crate::control::arbiter::{
     CandidateKind, StageACandidate, StageBVotes, TwoStageArbiter, VoteSource,
 };
 use crate::control::proto::{
-    FastProto, PpsHoldGuard, PPS_PRE_WARN_HIGH_R_MARGIN_MV, PPS_PRE_WARN_MARGIN_MV,
+    FastProto, PpsHoldGuard, PpsVbusFloorGuard, PPS_PRE_WARN_HIGH_R_MARGIN_MV,
+    PPS_PRE_WARN_MARGIN_MV,
 };
 use crate::control::thresholds::{ibat_to_ibus_ma, EffThresholds};
 use crate::units::{BusMa, CellMa, CellMv, CellSeries};
@@ -560,6 +561,7 @@ pub struct PidOutput {
     pub force_write: bool,
     pub target_current: BusMa,
     pub win_voter: VoteSource,
+    pub pps_floor_relief: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -576,6 +578,7 @@ pub struct PidState {
     pub dcir: DcirMonitor,
     pub hw_trip: HwTripDetector,
     pub pps_hold: PpsHoldGuard,
+    pub pps_floor: PpsVbusFloorGuard,
 }
 
 impl PidState {
@@ -597,6 +600,7 @@ impl PidState {
         self.dcir.reset_windows();
         self.hw_trip.reset();
         self.pps_hold.clear();
+        self.pps_floor.clear();
     }
 
     pub fn observe_dynamics(
@@ -624,6 +628,7 @@ impl PidState {
     pub fn latch_overvolt_soft_cap(&mut self, cut_target: BusMa, permanent_cv: bool) {
         self.integral = 0;
         self.freeze_raise = true;
+        self.pps_floor.clear();
         self.ratchet.latch_emerg(cut_target, permanent_cv);
     }
 
@@ -635,12 +640,13 @@ impl PidState {
     ) -> bool {
         self.integral = 0;
         self.freeze_raise = true;
+        self.pps_floor.clear();
         self.ratchet.latch_hard_red(cut_target, permanent_cv, now_t)
     }
 
     /// Generate the Stage A stateful candidate for this tick.
     /// Callers must invoke `observe_dynamics()` exactly once per tick before calling this method.
-    pub fn generate_stage_a_candidate(&mut self, inp: &RegInput<'_>) -> StageACandidate {
+    fn generate_stage_a_candidate(&mut self, inp: &RegInput<'_>) -> (StageACandidate, bool) {
         let dt_ms = inp.dt_ms.max(1);
         let (vbat, target, eff, g) = (inp.vbat.0, inp.target.0, inp.eff, inp.gauge);
         let pps_env = inp.pps_env.map(|v| v.0).unwrap_or(0);
@@ -737,26 +743,35 @@ impl PidState {
 
         if inp.cv_only && target < 300 && vbat < eff.setpoint && adjust == 0 {
             self.pps_hold.clear();
-            return StageACandidate {
-                kind: CandidateKind::PidStep,
-                target: BusMa(300),
-                adjust,
-                wants_write: true,
-                force_write: false,
-            };
+            self.pps_floor.clear();
+            return (
+                StageACandidate {
+                    kind: CandidateKind::PidStep,
+                    target: BusMa(300),
+                    adjust,
+                    wants_write: true,
+                    force_write: false,
+                },
+                false,
+            );
         }
 
         if let Some(force_write) = self.pps_hold.should_hold(inp, adjust, dt_ms, self.ir_drop_hold) {
-            return StageACandidate {
-                kind: CandidateKind::PpsHold,
-                target: BusMa(target.max(0)),
-                adjust,
-                wants_write: true,
-                force_write,
-            };
+            self.pps_floor.clear();
+            return (
+                StageACandidate {
+                    kind: CandidateKind::PpsHold,
+                    target: BusMa(target.max(0)),
+                    adjust,
+                    wants_write: true,
+                    force_write,
+                },
+                false,
+            );
         }
 
         if adjust != 0 {
+            self.pps_floor.clear();
             let near_warn_or_hi_soc =
                 vbat >= eff.warn - COARSE_NEAR_WARN_MARGIN_MV || inp.soc >= COARSE_HIGH_SOC_THRESH;
             let post_warn_near =
@@ -827,45 +842,74 @@ impl PidState {
             if adjust > 0 {
                 self.pps_hold.arm_after_raise(inp, next, self.ir_drop_hold);
             }
-            return StageACandidate {
-                kind: CandidateKind::PidStep,
-                target: BusMa(next.max(0)),
-                adjust,
-                wants_write: true,
-                force_write: false,
-            };
+            return (
+                StageACandidate {
+                    kind: CandidateKind::PidStep,
+                    target: BusMa(next.max(0)),
+                    adjust,
+                    wants_write: true,
+                    force_write: false,
+                },
+                false,
+            );
         }
 
         let hyst = PpsHoldGuard::hyst_ma(inp, self.ir_drop_hold);
         if pps_env > 0 && target > pps_env + hyst {
-            return StageACandidate {
-                kind: CandidateKind::PidStep,
-                target: BusMa(pps_env.max(0)),
-                adjust,
-                wants_write: true,
-                force_write: false,
-            };
+            self.pps_floor.clear();
+            return (
+                StageACandidate {
+                    kind: CandidateKind::PidStep,
+                    target: BusMa(pps_env.max(0)),
+                    adjust,
+                    wants_write: true,
+                    force_write: false,
+                },
+                false,
+            );
+        }
+        if let Some(relief) = self
+            .pps_floor
+            .evaluate(inp, dt_ms, vbus_hold_raise, self.ratchet.cap)
+        {
+            self.pps_hold.clear();
+            return (
+                StageACandidate {
+                    kind: CandidateKind::PidStep,
+                    target: relief,
+                    adjust,
+                    wants_write: true,
+                    force_write: false,
+                },
+                true,
+            );
         }
         if inp.last_written.0 < 0 {
-            return StageACandidate {
-                kind: CandidateKind::PidStep,
+            return (
+                StageACandidate {
+                    kind: CandidateKind::PidStep,
+                    target: BusMa(target.max(0)),
+                    adjust,
+                    wants_write: true,
+                    force_write: true,
+                },
+                false,
+            );
+        }
+        (
+            StageACandidate {
+                kind: if pps_env > 0 { CandidateKind::PpsHold } else { CandidateKind::PidStep },
                 target: BusMa(target.max(0)),
                 adjust,
-                wants_write: true,
-                force_write: true,
-            };
-        }
-        StageACandidate {
-            kind: if pps_env > 0 { CandidateKind::PpsHold } else { CandidateKind::PidStep },
-            target: BusMa(target.max(0)),
-            adjust,
-            wants_write: false,
-            force_write: false,
-        }
+                wants_write: false,
+                force_write: false,
+            },
+            false,
+        )
     }
 
     pub fn step(&mut self, inp: &RegInput<'_>) -> PidOutput {
-        let cand = self.generate_stage_a_candidate(inp);
+        let (cand, raw_floor_relief) = self.generate_stage_a_candidate(inp);
         let votes = StageBVotes {
             cap: Some(inp.cap),
             tfg_protect: inp.tfg_protect,
@@ -880,6 +924,7 @@ impl PidState {
             force_write: dec.force_write,
             target_current: dec.target,
             win_voter: dec.win_voter,
+            pps_floor_relief: raw_floor_relief && dec.target.0 > inp.target.0,
         }
     }
 }

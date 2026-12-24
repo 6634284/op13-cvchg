@@ -2466,14 +2466,16 @@ impl ControlEngine {
             self.policy.cell_series,
             CellMv(self.batt.vbat_mv),
         );
-        let (out, new_ir, new_hr, r_mohm, dv, di, di_ibus, integral, trip_armed) = {
+        let (out, pre_target, new_ir, new_hr, r_mohm, dv, di, di_ibus, integral, trip_armed) = {
             let ChargePhase::Active(a) = &mut self.phase else { unreachable!() };
-            let (was_ir, was_hr) = (a.pid.ir_drop_hold, a.pid.dcir.high_r_mode);
+            let (was_ir, was_hr, pre_target) =
+                (a.pid.ir_drop_hold, a.pid.dcir.high_r_mode, a.target.0);
             a.pid.observe_dynamics(&self.eff, &a.gauge, series, vbat, v_high, self.batt.led_on);
             let pps_env = compute_pps_envelope(PpsEnvInput {
                 eff: &self.eff,
                 gauge: &a.gauge,
                 proto,
+                series,
                 vbat,
                 ibat_ibus,
                 soc: self.batt.ui_soc,
@@ -2514,6 +2516,7 @@ impl ControlEngine {
             a.target = out.target_current;
             (
                 out,
+                pre_target,
                 !was_ir && a.pid.ir_drop_hold,
                 !was_hr && a.pid.dcir.high_r_mode,
                 a.pid.dcir.last_r_mohm,
@@ -2531,6 +2534,19 @@ impl ControlEngine {
         if new_hr {
             Self::log(&mut ev, format!("HIGH_R_MODE r_mohm={} vbat={} dv={} di_cell={} temp={} -> conservative ramp & early PPS buffer", r_mohm, self.batt.vbat_mv, dv, di, self.batt.batt_temp));
             self.csv(&mut ev, "HIGH_R_MODE");
+        }
+        if out.pps_floor_relief {
+            Self::log(
+                &mut ev,
+                format!(
+                    "PPS_FLOOR_RELIEF vbat={} vbus={} ibat_ibus={} target={} -> {}mA (deadband align)",
+                    self.batt.vbat_mv,
+                    self.batt.wired_vbus_mv,
+                    ibat_ibus.0,
+                    pre_target,
+                    out.target_current.0
+                ),
+            );
         }
         self.note_win_voter(&mut ev, out.win_voter, out.target_current, out.should_write);
         self.csv(&mut ev, &format!("adj={} err={} int={}", out.adjust, error, integral));
@@ -2869,6 +2885,7 @@ impl ControlEngine {
                 CutKind::CpHeadroom => {
                     a.pid.last_vbus_cut_ms = now;
                     a.pid.integral = 0;
+                    a.pid.pps_floor.clear();
                     a.pid.ratchet.latch_emerg(new_tgt, perm_cv);
                     false
                 }

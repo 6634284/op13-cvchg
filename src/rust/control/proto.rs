@@ -4,10 +4,11 @@
 // polling cadence, coarse ramp curve, overvolt pullback floor, and PPS ±40mV/500ms step-aware envelope.
 
 use crate::control::pid::{
-    GaugeTracker, RegInput, HIGH_R_COARSE_CAP_MA, HIGH_SOC_GENTLE_COARSE_CAP_MA,
+    is_cp_vbus_in_11v_band, GaugeTracker, RegInput, CV_DEADBAND_MV, HIGH_R_COARSE_CAP_MA,
+    HIGH_SOC_GENTLE_COARSE_CAP_MA,
 };
 use crate::control::thresholds::EffThresholds;
-use crate::units::{BusMa, CellMv};
+use crate::units::{BusMa, CellMa, CellMv, CellSeries};
 
 /// Scheme C+ PPS voltage-margin layering below `eff.warn` and bounded hold timers.
 pub const PPS_PRE_WARN_MARGIN_MV: i64 = 60;
@@ -15,6 +16,15 @@ pub const PPS_PRE_WARN_HIGH_R_MARGIN_MV: i64 = 120;
 pub const PPS_PRE_WARN_TIGHT_MARGIN_MV: i64 = 30;
 pub const PPS_HOLD_MAX_MS: u64 = 2500;
 pub const PPS_RAMP_SETTLE_MS: u64 = 2000;
+
+/// OEM `oplus_third_pps_target_voltage_check` cell-side current deadband (`±200 mA`) and
+/// `vbus_min = 2 * vbat` floor-stall relief parameters (identical across 2S 1:1 & 1S 2:1 CP).
+pub const PPS_STOP_BRAKE_CELL_MA: i64 = 250;
+pub const PPS_KERNEL_DEADBAND_CELL_MA: i64 = 200;
+pub const PPS_FLOOR_RELIEF_OFFSET_CELL_MA: i64 = 100;
+pub const PPS_VBUS_FLOOR_MARGIN_MV: i64 = 60;
+pub const PPS_VBUS_FLOOR_DROP_RESET_MV: i64 = 30;
+pub const PPS_VBUS_FLOOR_HOLD_MS: u64 = 2000;
 
 /// Hardware current-control channel for an active fast-charging protocol.
 /// Decouples `HwReconciler` from protocol-specific branching (`Votable` vs kernel module param).
@@ -459,6 +469,88 @@ impl PpsHoldGuard {
     }
 }
 
+/// PPS-only `CV_ONLY` VBUS-floor deadlock relief guard.
+/// Detects when OEM `oplus_third_pps_target_voltage_check` is stuck refusing `-40 mV` drops at
+/// `vbus_min = 2 * vbat` while `ibat_cell - target_cell > 200 mA` (which trips `request vbus too low`
+/// x5 -> `IBAT_OVER_VOTER` + `force_exit`), and issues a single bounded realignment into the kernel
+/// deadband (`ibat_cell - 100 mA`: 2S `ibat_ibus - 100`, 1S 2:1 CP `ibat_ibus - 50`) without raising VBUS.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PpsVbusFloorGuard {
+    pub armed: bool,
+    pub elapsed_ms: u64,
+    pub anchor_vbus_mv: i64,
+}
+
+impl PpsVbusFloorGuard {
+    pub fn clear(&mut self) {
+        self.armed = false;
+        self.elapsed_ms = 0;
+        self.anchor_vbus_mv = 0;
+    }
+
+    pub fn evaluate(
+        &mut self,
+        inp: &RegInput<'_>,
+        dt_ms: i64,
+        vbus_hold_raise: bool,
+        ratchet_cap: Option<BusMa>,
+    ) -> Option<BusMa> {
+        let vbat = inp.vbat.0;
+        let g = inp.gauge;
+        let rising_to_sp = g.fresh && g.dv_mv >= 8 && vbat + g.dv_mv >= inp.eff.setpoint;
+        let deadband_bus = inp
+            .series
+            .cell_to_bus(CellMa(PPS_KERNEL_DEADBAND_CELL_MA), inp.v_high_ok)
+            .0;
+        let vbus_near_floor = is_cp_vbus_in_11v_band(inp.vbus_mv)
+            && inp.vbus_mv <= vbat.saturating_mul(2) + PPS_VBUS_FLOOR_MARGIN_MV;
+        let qualifying = inp.proto == FastProto::Pps
+            && inp.cv_only
+            && inp.v_high_ok
+            && !inp.discharging
+            && g.seen_fresh
+            && !g.stale
+            && !vbus_hold_raise
+            && vbat <= inp.eff.setpoint - CV_DEADBAND_MV
+            && !rising_to_sp
+            && vbus_near_floor
+            && inp.ibat_ibus.0 - inp.target.0 > deadband_bus;
+        if !qualifying {
+            self.clear();
+            return None;
+        }
+
+        if !self.armed {
+            self.armed = true;
+            self.elapsed_ms = 0;
+            self.anchor_vbus_mv = inp.vbus_mv;
+            return None;
+        }
+        if self.anchor_vbus_mv - inp.vbus_mv >= PPS_VBUS_FLOOR_DROP_RESET_MV {
+            // Kernel is actively stepping VBUS down; re-anchor and keep waiting.
+            self.elapsed_ms = 0;
+            self.anchor_vbus_mv = inp.vbus_mv;
+            return None;
+        }
+        self.anchor_vbus_mv = self.anchor_vbus_mv.max(inp.vbus_mv);
+        self.elapsed_ms = self.elapsed_ms.saturating_add(dt_ms.max(1) as u64);
+        if self.elapsed_ms < PPS_VBUS_FLOOR_HOLD_MS {
+            return None;
+        }
+
+        let offset_bus = inp
+            .series
+            .cell_to_bus(CellMa(PPS_FLOOR_RELIEF_OFFSET_CELL_MA), inp.v_high_ok)
+            .0;
+        let mut relief = (inp.ibat_ibus.0 - offset_bus).max(300);
+        if let Some(sc) = ratchet_cap {
+            relief = relief.min(sc.0);
+        }
+        self.clear();
+        (relief > inp.target.0).then_some(BusMa(relief))
+    }
+}
+
 /// Runtime context for voltage-margin & impedance-aware PPS envelope evaluation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PpsEnvContext {
@@ -476,6 +568,7 @@ pub struct PpsEnvInput<'a> {
     pub eff: &'a EffThresholds,
     pub gauge: &'a GaugeTracker,
     pub proto: FastProto,
+    pub series: CellSeries,
     pub vbat: CellMv,
     pub ibat_ibus: BusMa,
     pub soc: i64,
@@ -492,7 +585,11 @@ pub fn compute_pps_envelope(inp: PpsEnvInput<'_>) -> Option<BusMa> {
     let (vbat, ibus, eff, g) = (inp.vbat.0, inp.ibat_ibus.0, inp.eff, inp.gauge);
     if vbat >= eff.stop && ibus >= 300 && g.fresh && g.dv_mv >= 10 && vbat + g.dv_mv >= eff.setpoint
     {
-        return Some(BusMa((ibus - 250).max(500)));
+        let brake_bus = inp
+            .series
+            .cell_to_bus(CellMa(PPS_STOP_BRAKE_CELL_MA), inp.v_high_ok)
+            .0;
+        return Some(BusMa((ibus - brake_bus).max(500)));
     }
     if g.slow_mode && vbat >= eff.warn {
         return (ibus >= 300).then_some(BusMa(ibus + 100));
