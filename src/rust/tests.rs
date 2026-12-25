@@ -29,7 +29,9 @@ use crate::device::{
     select_ko_for_kernel, DevicePolicy, KoSelection, PlatformCaps, ProtoDisableMode, SocVendor,
 };
 use crate::netlink::uevent_is_power_supply;
-use crate::power::{cap_for_proto_with_imax, cap_from_power};
+use crate::power::{
+    cap_for_proto_req_with_vbus, cap_for_proto_with_imax, cap_from_power, ProtoCapReq,
+};
 use crate::service::{
     cgroup_needs_detach, ko_guard_signature, plan_ko_load, should_skip_insmod,
     wait_child_interruptible, KoLoadPlan,
@@ -453,6 +455,22 @@ fn test_op13_power_cap_100w_150w_ufcs_and_55w_pps() {
     assert_eq!(cap_from_power(120_000), 10909);
     assert_eq!(cap_from_power(150_000), 13636);
     assert_eq!(cap_from_power(55_000), 5000);
+
+    let req = ProtoCapReq {
+        chgtype: 15,
+        adp_mw: 120_000,
+        cpa_mw: 120_000,
+        ufcs_cap_max: 13_700,
+        pps_cap_max: 5000,
+        svooc_cap_max: 12_700,
+        adapter_imax: 0,
+    };
+    let gt7_120w = cap_for_proto_req_with_vbus(req, 8_702).unwrap();
+    assert_eq!(gt7_120w.cap_ma, 13_700);
+    let gt7_120w_high_bus = cap_for_proto_req_with_vbus(req, 9_200).unwrap();
+    assert_eq!(gt7_120w_high_bus.cap_ma, 13_043);
+    let gt7_vbus_invalid = cap_for_proto_req_with_vbus(req, 5_000).unwrap();
+    assert_eq!(gt7_vbus_invalid.cap_ma, 10_909);
 
     let ufcs_100 = cap_for_proto_with_imax(15, 100_000, 100_000, 13700, 5000, 9100).unwrap();
     assert_eq!(ufcs_100.cap_ma, 9100);

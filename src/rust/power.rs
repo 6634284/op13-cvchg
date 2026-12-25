@@ -128,6 +128,16 @@ pub const fn desired_svooc_init_cap_ma(
 /// Guardrail for SVOOC(14): uses `svooc_cap_max` (decoupled from low-UFCS `ufcs_cap_max`),
 /// hard-caps at SVOOC_CAP_MAX_LIMIT (12700 mA), and quantizes to 100 mA wire steps.
 pub fn cap_for_proto_req(req: ProtoCapReq) -> Option<ProtoCap> {
+    cap_for_proto_req_with_cap(req, None)
+}
+
+/// Compute a protocol current cap using the measured bus voltage instead of the nominal 11V mapping.
+pub fn cap_for_proto_req_with_vbus(req: ProtoCapReq, vbus_mv: i64) -> Option<ProtoCap> {
+    let measured_vbus = (6_500..=10_500).contains(&vbus_mv).then_some(vbus_mv);
+    cap_for_proto_req_with_cap(req, measured_vbus)
+}
+
+fn cap_for_proto_req_with_cap(req: ProtoCapReq, vbus_mv: Option<i64>) -> Option<ProtoCap> {
     let max_cap_ma = proto_max_cap_full(
         req.chgtype,
         req.ufcs_cap_max,
@@ -138,7 +148,10 @@ pub fn cap_for_proto_req(req: ProtoCapReq) -> Option<ProtoCap> {
         return None;
     }
     let power_mw = req.adp_mw.min(req.cpa_mw);
-    let mut cap = cap_from_power(power_mw);
+    let mut cap = vbus_mv.map_or_else(
+        || cap_from_power(power_mw),
+        |vbus| power_mw.saturating_mul(1000) / vbus,
+    );
     if cap > max_cap_ma {
         cap = max_cap_ma;
     }

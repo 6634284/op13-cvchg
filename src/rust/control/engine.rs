@@ -22,7 +22,7 @@ use crate::control::thresholds::{
     SvoocTrVerifyOutcome, TempBounds, TfgStat, WarmStat,
 };
 use crate::device::{DevicePolicy, PlatformCaps};
-use crate::power::{cap_for_proto_req, ProtoCapReq};
+use crate::power::{cap_for_proto_req, cap_for_proto_req_with_vbus, ProtoCapReq};
 use crate::sys::{is_valid_cell_vbat_mv, BatteryLog, MODULE_VERSION};
 use crate::units::{BusMa, CellMa, CellMv, Temp01C};
 
@@ -1142,7 +1142,7 @@ impl ControlEngine {
         } else {
             0
         };
-        match cap_for_proto_req(ProtoCapReq {
+        let cap_req = ProtoCapReq {
             chgtype: self.batt.charge_type,
             adp_mw: obs.adapter_power,
             cpa_mw: obs.cpa_power,
@@ -1150,7 +1150,13 @@ impl ControlEngine {
             pps_cap_max: self.cfg.pps_cap_max,
             svooc_cap_max: self.cfg.svooc_cap_max,
             adapter_imax,
-        }) {
+        };
+        let cap = if self.policy.is_gt7_pro() && self.batt.charge_type == 15 {
+            cap_for_proto_req_with_vbus(cap_req, self.batt.wired_vbus_mv)
+        } else {
+            cap_for_proto_req(cap_req)
+        };
+        match cap {
             Some(pc) => {
                 self.cap_current = pc.cap_ma;
                 if self.cap_current != self.cap_logged {
