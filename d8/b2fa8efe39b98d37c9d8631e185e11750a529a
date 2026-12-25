@@ -1,0 +1,18 @@
+src/rust/control/engine.rs
+  h_e6a7cc95575228 25,1145,1153-1159
+src/rust/power.rs
+  h_e6a7cc95575228 131-140,151-154
+src/rust/tests.rs
+  h_e6a7cc95575228 32-34,459-474
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "d8b2fa8efe39b98d37c9d8631e185e11750a529a",
+  "prompts": {},
+  "humans": {
+    "h_e6a7cc95575228": {
+      "author": "Codex <codex@local.invalid>"
+    }
+  }
+}
