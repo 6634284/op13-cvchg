@@ -1801,12 +1801,12 @@ fn test_gt7_pro_defaults_are_device_scoped() {
     let policy = DevicePolicy::resolve(&env, 0);
     let cfg = Config::default_for(&policy);
     assert!(policy.is_gt7_pro());
-    assert_eq!(policy.ufcs_cap_max, BusMa(10900));
+    assert_eq!(policy.ufcs_cap_max, BusMa(13700));
     assert_eq!(cfg.thermal_target, 530);
     assert_eq!(cfg.engage_max_temp, 540);
     assert_eq!(cfg.engage_resume_temp, 520);
     assert_eq!(cfg.vbat_cv_only, 4495);
-    assert_eq!(cfg.ufcs_cap_max, 10900);
+    assert_eq!(cfg.ufcs_cap_max, 13700);
     assert_eq!(cfg.timer_reset_enable, 1);
     assert_eq!(cfg.shell_temp_inject, 1);
     let mut high_temp_cfg = cfg.clone();
@@ -1818,7 +1818,7 @@ fn test_gt7_pro_defaults_are_device_scoped() {
     assert!(render_default_conf_for_policy(&policy).contains("THERMAL_TARGET=530"));
     assert!(render_default_conf_for_policy(&policy).contains("ENGAGE_MAX_TEMP=540"));
     assert!(render_default_conf_for_policy(&policy).contains("VBAT_CV_ONLY=4495"));
-    assert!(render_default_conf_for_policy(&policy).contains("UFCS_CAP_MAX=10900"));
+    assert!(render_default_conf_for_policy(&policy).contains("UFCS_CAP_MAX=13700"));
     assert!(render_default_conf_for_policy(&policy).contains("TIMER_RESET_ENABLE=1"));
     let _ = fs::remove_dir_all(&base);
 }
@@ -4076,12 +4076,12 @@ fn test_scheme_c_plus_low_temp_cool_mode_and_online_high_r_replays() {
 fn test_dtbo_ufcs_cap_calibration_platform_gate_svooc_warn_and_idle_target_clear() {
     use crate::device::BUILTIN_PROFILES;
 
-    // 1. All 59 DTBO-calibrated profiles have valid UFCS cap_max (3000..=10950) & SVOOC rating (>=67W)
+    // 1. All 59 DTBO-calibrated profiles have valid UFCS cap_max (3000..=13700) & SVOOC rating (>=67W)
     assert_eq!(BUILTIN_PROFILES.len(), 59);
     let mut low_ufcs_count = 0usize;
     for p in BUILTIN_PROFILES {
         assert!(
-            (3000..=10950).contains(&p.ufcs_cap_max_ma),
+            (3000..=13700).contains(&p.ufcs_cap_max_ma),
             "model={} ufcs_cap_max_ma={} out of DTBO range",
             p.model,
             p.ufcs_cap_max_ma
@@ -4105,9 +4105,9 @@ fn test_dtbo_ufcs_cap_calibration_platform_gate_svooc_warn_and_idle_target_clear
     let op15 = lookup_profile("PLK110").unwrap();
     assert_eq!((op15.ufcs_cap_max_ma, op15.vooc_max_w), (10900, 120));
     let gt7 = lookup_profile("RMX5010").unwrap();
-    assert_eq!((gt7.ufcs_cap_max_ma, gt7.vooc_max_w), (10900, 120));
+    assert_eq!((gt7.ufcs_cap_max_ma, gt7.vooc_max_w), (13700, 120));
     let gt7_policy = DevicePolicy::from_profile(gt7, "6.6-android15-8-4k");
-    assert_eq!(gt7_policy.ufcs_max_w(), 120);
+    assert_eq!(gt7_policy.ufcs_max_w(), 151);
     assert!(!gt7_policy.ufcs_below_svooc());
     let op12 = lookup_profile("PJD110").unwrap();
     assert_eq!((op12.ufcs_cap_max_ma, op12.vooc_max_w), (3000, 100));
