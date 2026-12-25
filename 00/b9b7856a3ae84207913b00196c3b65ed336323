@@ -1,0 +1,18 @@
+src/rust/device.rs
+  h_e6a7cc95575228 314
+src/rust/tests.rs
+  h_e6a7cc95575228 1804,1809,1821,4079,4084,4108,4110
+产物/cvchg/cvchg.conf
+  h_e6a7cc95575228 37
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "00b9b7856a3ae84207913b00196c3b65ed336323",
+  "prompts": {},
+  "humans": {
+    "h_e6a7cc95575228": {
+      "author": "Codex <codex@local.invalid>"
+    }
+  }
+}
